@@ -1,17 +1,16 @@
 import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 test("an NFT preview retries a temporarily unavailable referenced image", () => {
-  const result = Bun.spawnSync([process.execPath, "--eval", `
-    import assert from "node:assert/strict";
-    import { mock } from "bun:test";
-    import sharp from "sharp";
-    import { mkdtempSync, rmSync } from "node:fs";
-    import { tmpdir } from "node:os";
-    import { join } from "node:path";
+  const cacheDir = mkdtempSync(join(tmpdir(), "iq-render-retry-"));
+  try {
+    const result = Bun.spawnSync([process.execPath, "--eval", `
+      import assert from "node:assert/strict";
+      import { mock } from "bun:test";
+      import sharp from "sharp";
 
-    const cacheDir = mkdtempSync(join(tmpdir(), "iq-render-retry-"));
-    process.env.CACHE_DIR = cacheDir;
-    try {
       const chain = await import("./src/chain/solana");
       const imageSig = "2".repeat(88);
       const metaSig = "3".repeat(88);
@@ -49,8 +48,10 @@ test("an NFT preview retries a temporarily unavailable referenced image", () => 
       const cached = await renderRouter.request("/" + metaSig, { headers: { "If-None-Match": response.headers.get("ETag") } });
       assert.equal(cached.status, 304);
       assert.equal(imageReads, 2);
-    } finally { rmSync(cacheDir, { recursive: true, force: true }); }
-  `], { stdout: "pipe", stderr: "pipe" });
-  expect(result.stderr.toString()).toBe("");
-  expect(result.exitCode).toBe(0);
+    `], { env: { ...process.env, CACHE_DIR: cacheDir }, stdout: "pipe", stderr: "pipe" });
+    expect(result.stderr.toString()).toBe("");
+    expect(result.exitCode).toBe(0);
+  } finally {
+    rmSync(cacheDir, { recursive: true, force: true });
+  }
 });
