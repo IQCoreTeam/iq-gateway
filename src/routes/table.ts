@@ -161,23 +161,112 @@ function buildRowsResponse(tablePda: string, rows: Record<string, unknown>[], li
  *  sig-order sort pins them to the page bottom, so fall back through
  *  `signature`, then the stored cursor, before concluding end-of-history.
  *  Never null a valid scan cursor because of a decoded-row shape. */
+function rowSignature(row: Row): string | undefined {
+  const sig = (row as { __txSignature?: unknown; signature?: unknown }).__txSignature
+    ?? (row as { signature?: unknown }).signature;
+  return typeof sig === "string" && sig.length > 0 ? sig : undefined;
+}
+
 function updateHeadCursor(entry: RowsCacheEntry, limit: number): string | null {
   const rows = entry.rows ?? [];
   if (rows.length === limit) {
-    const last = rows[rows.length - 1] as { __txSignature?: string; signature?: string };
-    entry.nextCursor = last.__txSignature ?? last.signature ?? entry.nextCursor ?? null;
+    entry.nextCursor = rowSignature(rows[rows.length - 1]) ?? entry.nextCursor ?? null;
   }
   return entry.nextCursor ?? null;
 }
 
-/** Rebuild a cache entry from a serialized /rows body (disk promote, stale
- *  fallback). Head pages keep `rows` and the scan-derived `nextCursor` so
- *  in-place rebuilds work; lastTimestamp stays undefined and gets stamped on
- *  the first refresh pass. */
-function entryFromJson(json: string, isHead: boolean): RowsCacheEntry {
-  if (!isHead) return { json };
-  const body = JSON.parse(json) as { rows?: Row[]; nextCursor?: string | null };
-  return { json, rows: body.rows ?? [], nextCursor: body.nextCursor ?? null };
+function queueRowMetaWrite(sig: string, row: Row, writes: Promise<void>[]): void {
+  const rk = cacheKey("row", sig);
+  if (sliceCache.get(rk)) return;
+  const rowJson = JSON.stringify(row);
+  sliceCache.set(rk, rowJson, SLICE_ROW_TTL);
+  writes.push(setDiskCache("meta", rk, rowJson));
+}
+
+/** Persist a /rows page to disk as a compact v2 signature reference instead of
+ *  duplicating full row payloads across every limit/before page. Each row stays
+ *  stored once under immutable per-signature `meta` cache entries. */
+async function persistRowsDiskPage(
+  key: string,
+  tablePda: string,
+  rows: Row[],
+  limit: number,
+  before: string | undefined,
+  nextCursor: string | null,
+  pendingMetaWrites: Promise<void>[] = [],
+): Promise<void> {
+  if (rows.length === 0) return;
+  const signatures: string[] = [];
+  const metaWrites: Promise<void>[] = [...pendingMetaWrites];
+  for (const row of rows) {
+    const sig = rowSignature(row);
+    if (!sig) {
+      // Fall back to legacy full-body snapshot only if a row lacks any tx signature.
+      const json = JSON.stringify(buildRowsResponse(tablePda, rows, limit, before, nextCursor));
+      await setDiskCache("rows", key, json);
+      return;
+    }
+    signatures.push(sig);
+    queueRowMetaWrite(sig, row, metaWrites);
+  }
+  if (metaWrites.length > 0) await Promise.all(metaWrites);
+  const ref = JSON.stringify({
+    v: 2,
+    tablePda,
+    limit,
+    before: before || null,
+    nextCursor,
+    signatures,
+  });
+  await setDiskCache("rows", key, ref);
+}
+
+/** Hydrate a /rows disk entry (compact v2 signature reference or legacy full-row
+ *  JSON) into a RowsCacheEntry. Returns null if a v2 entry references a missing
+ *  row so the caller transparently refetches from chain. */
+async function hydrateRowsDiskPage(rawJson: string, isHead: boolean): Promise<RowsCacheEntry | null> {
+  const body = JSON.parse(rawJson) as {
+    v?: number;
+    tablePda?: string;
+    limit?: number;
+    before?: string | null;
+    nextCursor?: string | null;
+    signatures?: string[];
+    rows?: Row[];
+  };
+
+  if (body.v === 2 && Array.isArray(body.signatures) && typeof body.tablePda === "string" && typeof body.limit === "number") {
+    const rows: Row[] = [];
+    for (const sig of body.signatures) {
+      const rk = cacheKey("row", sig);
+      let rowJson = sliceCache.get(rk);
+      if (!rowJson) {
+        const disk = await getDiskCache("meta", rk);
+        if (!disk) return null;
+        rowJson = disk.toString("utf8");
+        sliceCache.set(rk, rowJson, SLICE_ROW_TTL);
+      }
+      if (rowJson === "null") continue;
+      rows.push(JSON.parse(rowJson) as Row);
+    }
+    const nextCursor = body.nextCursor ?? null;
+    const json = JSON.stringify(buildRowsResponse(body.tablePda, rows, body.limit, body.before ?? undefined, nextCursor));
+    return isHead ? { json, rows, nextCursor } : { json };
+  }
+
+  // Legacy full-row disk entry: keep serving cleanly and backfill per-sig meta entries
+  // so subsequent write-throughs (e.g. /notify) can safely store compact v2 refs.
+  const rows = Array.isArray(body.rows) ? body.rows : [];
+  if (rows.length > 0) {
+    const backfills: Promise<void>[] = [];
+    for (const row of rows) {
+      const sig = rowSignature(row);
+      if (sig) queueRowMetaWrite(sig, row, backfills);
+    }
+    if (backfills.length > 0) await Promise.all(backfills);
+  }
+  if (!isHead) return { json: rawJson };
+  return { json: rawJson, rows, nextCursor: body.nextCursor ?? null };
 }
 
 const HEAD_TTL = 60_000; // 60s memory TTL for head page
@@ -212,20 +301,22 @@ async function resolveRowsFromSignatures(signatures: string[]): Promise<Record<s
 
   if (uncached.length > 0) {
     const fetched = await readMultipleRows(uncached);
+    const metaWrites: Promise<void>[] = [];
     for (const sig of uncached) {
       const row = fetched.get(sig) ?? null;
       const rowKey = cacheKey("row", sig);
       if (row) {
-        const txSig = (row as { __txSignature?: string }).__txSignature || sig;
+        const txSig = rowSignature(row) || sig;
         const rowJson = JSON.stringify(row);
         const rk = cacheKey("row", txSig);
         sliceCache.set(rk, rowJson, SLICE_ROW_TTL);
-        setDiskCache("meta", rk, rowJson).catch(() => {});
+        metaWrites.push(setDiskCache("meta", rk, rowJson).catch(() => {}));
         rows.push(row);
       } else {
         sliceCache.set(rowKey, "null", SLICE_ROW_TTL);
       }
     }
+    if (metaWrites.length > 0) await Promise.all(metaWrites);
   }
 
   const sigOrder = new Map(signatures.map((s, i) => [s, i]));
@@ -282,7 +373,7 @@ async function fetchRowsCold(
   // A successful chain read starts the refresh window too. Otherwise the
   // first cache hit immediately repeats the scan we just completed.
   if (!before) lastRefresh.set(key, Date.now());
-  if (rows.length > 0) setDiskCache("rows", key, json).catch(() => {});
+  if (rows.length > 0) persistRowsDiskPage(key, tablePda, rows, limit, before, nextCursor).catch(() => {});
   console.log(`[rows] ${tablePda.slice(0,8)} sigs=${signatures.length} rows=${rows.length}`);
 
   // Lazy catalog ingest: cold fetches mean these rows weren't in our search
@@ -357,6 +448,7 @@ async function backgroundRefresh(
 
   const newRowsMap = await readMultipleRows(trulyNew);
   const newRows: Row[] = [];
+  const metaWrites: Promise<void>[] = [];
   for (const sig of trulyNew) {
     const row = newRowsMap.get(sig);
     if (row) {
@@ -364,7 +456,7 @@ async function backgroundRefresh(
       const rowJson = JSON.stringify(row);
       const rk = cacheKey("row", sig);
       sliceCache.set(rk, rowJson, SLICE_ROW_TTL);
-      setDiskCache("meta", rk, rowJson).catch(() => {});
+      metaWrites.push(setDiskCache("meta", rk, rowJson).catch(() => {}));
     }
   }
 
@@ -372,9 +464,10 @@ async function backgroundRefresh(
 
   entry.rows = [...newRows, ...entry.rows].slice(0, limit);
   if (overlapFound && meta) entry.lastTimestamp = meta.lastTimestamp;
-  entry.json = JSON.stringify(buildRowsResponse(tablePda, entry.rows, limit, undefined, updateHeadCursor(entry, limit)));
+  const nextCursor = updateHeadCursor(entry, limit);
+  entry.json = JSON.stringify(buildRowsResponse(tablePda, entry.rows, limit, undefined, nextCursor));
   rowsCache.set(key, entry, ttl);
-  setDiskCache("rows", key, entry.json).catch(() => {});
+  persistRowsDiskPage(key, tablePda, entry.rows, limit, undefined, nextCursor, metaWrites).catch(() => {});
   console.log(`[rows:bg] ${tablePda.slice(0,8)} +${newRows.length} rows`);
 }
 
@@ -403,16 +496,17 @@ tableRouter.get("/:tablePda/rows", async (c) => {
       return respondWithEtag(c, { ...JSON.parse(mem.json), cached: true }, etagFor(mem.json));
     }
 
-    // Disk cache hit — promote to memory, then serve.
+    // Disk cache hit: hydrate compact v2 ref (or legacy page) and promote to memory.
     const disk = await getDiskCache("rows", key);
     if (disk) {
-      const json = disk.toString("utf8");
-      const entry = entryFromJson(json, isHead);
-      rowsCache.set(key, entry, ttl);
-      // Lazy ingest on disk promote: the FTS5 index lives in a separate
-      // table that disk-cache promotion alone doesn't touch.
-      if (isHead && entry.rows) lazyIngestRows(tablePda, entry.rows);
-      return respondWithEtag(c, { ...JSON.parse(json), cached: true }, etagFor(json));
+      const entry = await hydrateRowsDiskPage(disk.toString("utf8"), isHead).catch(() => null);
+      if (entry) {
+        rowsCache.set(key, entry, ttl);
+        // Lazy ingest on disk promote: the FTS5 index lives in a separate
+        // table that disk-cache promotion alone doesn't touch.
+        if (isHead && entry.rows) lazyIngestRows(tablePda, entry.rows);
+        return respondWithEtag(c, { ...JSON.parse(entry.json), cached: true }, etagFor(entry.json));
+      }
     }
   }
 
@@ -433,11 +527,12 @@ tableRouter.get("/:tablePda/rows", async (c) => {
     // Serve stale disk cache on RPC failure instead of 500
     const stale = await getDiskCache("rows", key);
     if (stale) {
-      const json = stale.toString("utf8");
-      const entry = entryFromJson(json, isHead);
-      rowsCache.set(key, entry, ttl);
-      console.warn(`[table] RPC failed for ${tablePda}, serving stale cache`);
-      return respondWithEtag(c, { ...JSON.parse(json), cached: true }, etagFor(json));
+      const entry = await hydrateRowsDiskPage(stale.toString("utf8"), isHead).catch(() => null);
+      if (entry) {
+        rowsCache.set(key, entry, ttl);
+        console.warn(`[table] RPC failed for ${tablePda}, serving stale cache`);
+        return respondWithEtag(c, { ...JSON.parse(entry.json), cached: true }, etagFor(entry.json));
+      }
     }
     console.error(`[table] failed to read ${tablePda}:`, message);
     return c.json({ error: "failed to read table" }, 500);
@@ -922,17 +1017,17 @@ tableRouter.post("/:tablePda/notify", async (c) => {
     return c.json({ ok: true, cached: false });
   }
 
-  // Cache the individual row
+  // Cache the individual row on memory and disk before persisting page refs.
   const rowJson = JSON.stringify(row);
   const rowKey = cacheKey("row", txSig);
   sliceCache.set(rowKey, rowJson, SLICE_ROW_TTL);
-  setDiskCache("meta", rowKey, rowJson).catch(() => {});
+  await setDiskCache("meta", rowKey, rowJson).catch(() => {});
 
   // Prepend row to all cached head-page entries for this table. Mutates the
   // entry's `rows` array (used by backgroundRefresh) and re-stringifies json
-  // for the next HTTP response. lastTimestamp is left alone — the next
-  // backgroundRefresh will stamp it when it sees the chain ts matches.
-  const touchedKeys: string[] = [];
+  // for the next HTTP response. lastTimestamp is left alone so the next
+  // backgroundRefresh stamps it when it sees the chain ts matches.
+  const touched: Array<{ key: string; limit: number }> = [];
   for (const limit of [50, 100, 20, 10, 5]) {
     const key = cacheKey(tablePda, String(limit), "");
     let existing = rowsCache.get(key);
@@ -944,24 +1039,28 @@ tableRouter.post("/:tablePda/notify", async (c) => {
       const disk = await getDiskCache("rows", key);
       if (!disk) continue;
       try {
-        existing = entryFromJson(disk.toString("utf8"), true);
+        existing = await hydrateRowsDiskPage(disk.toString("utf8"), true);
       } catch {
         deleteDiskCache("rows", key).catch(() => {});
         continue;
       }
+      if (!existing || !existing.rows) continue;
     }
     const pageRows = existing.rows ?? [];
-    if (pageRows.some((r) => (r as { __txSignature?: string }).__txSignature === txSig)) continue;
+    if (pageRows.some((r) => rowSignature(r) === txSig)) continue;
     existing.rows = [row, ...pageRows].slice(0, limit);
     existing.json = JSON.stringify(buildRowsResponse(tablePda, existing.rows, limit, undefined, updateHeadCursor(existing, limit)));
     rowsCache.set(key, existing, HEAD_TTL);
-    touchedKeys.push(key);
+    touched.push({ key, limit });
   }
 
-  // Write-through: the disk copy is what a restart or eviction promotes, so
-  // it has to carry the prepended row too.
-  for (const key of touchedKeys) {
-    setDiskCache("rows", key, rowsCache.get(key)!.json).catch(() => {});
+  // Write-through as compact v2 signature refs: the disk copy is what a restart
+  // or eviction promotes, so it has to carry the prepended row too.
+  for (const { key, limit } of touched) {
+    const entry = rowsCache.get(key);
+    if (entry?.rows) {
+      persistRowsDiskPage(key, tablePda, entry.rows, limit, undefined, entry.nextCursor ?? null).catch(() => {});
+    }
   }
 
   // Set refresh timestamp to NOW so background refresh doesn't overwrite
