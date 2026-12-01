@@ -2,12 +2,19 @@
 // Single pass: scan program txs, decode everything, cache full content.
 // After backfill, all historical data is served from disk — zero RPC needed.
 
-import { isHeliusEnabled, HELIUS_RPC, heliusGetTransactionsForAddress, enqueueRpc } from "./chain/solana";
+import { isHeliusEnabled, HELIUS_RPC, heliusGetTransactionsForAddress, heliusGetTransactionsForAddressPage } from "./chain/solana";
 import { getDiskCache, setDiskCache } from "./cache";
 import { existsSync, readFileSync, writeFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 
 const PROGRAM_ID = "9KLLchQVJpGkw4jPuUmnvqESdR7mtNCYr3qS4iQLabs";
+const CODE_IN_INSTRUCTIONS = new Set([
+  "user_inventory_code_in",
+  "db_code_in",
+  "db_instruction_code_in",
+  "wallet_connection_code_in",
+  "user_inventory_code_in_for_free",
+]);
 const BACKFILL_FROM_SLOT = process.env.BACKFILL_FROM_SLOT;
 const CHECKPOINT_PATH = join(process.env.CACHE_DIR || "./cache", "backfill-checkpoint.json");
 
@@ -29,6 +36,127 @@ function decodeIqInstruction(ixData: string): { name: string; data: Record<strin
   } catch {
     return null;
   }
+}
+
+function normalizeKey(key: unknown): string {
+  if (typeof key === "string") return key;
+  if (key && typeof key === "object" && "pubkey" in key && typeof (key as { pubkey: unknown }).pubkey === "string") {
+    return (key as { pubkey: string }).pubkey;
+  }
+  if (key && typeof key === "object" && "toBase58" in key && typeof (key as { toBase58: () => string }).toBase58 === "function") {
+    return (key as { toBase58: () => string }).toBase58();
+  }
+  return "";
+}
+
+function extractTxKeys(tx: any): { staticKeys: string[]; allKeys: string[] } {
+  const msg = tx?.transaction?.message;
+  const rawStatic = msg?.accountKeys ?? msg?.staticAccountKeys ?? [];
+  const staticKeys: string[] = Array.isArray(rawStatic) ? rawStatic.map(normalizeKey) : [];
+  const loaded = tx?.meta?.loadedAddresses;
+  const writable: string[] = Array.isArray(loaded?.writable) ? loaded.writable.map(normalizeKey) : [];
+  const readonly: string[] = Array.isArray(loaded?.readonly) ? loaded.readonly.map(normalizeKey) : [];
+  return {
+    staticKeys,
+    allKeys: writable.length > 0 || readonly.length > 0 ? [...staticKeys, ...writable, ...readonly] : staticKeys,
+  };
+}
+
+function extractTxInstructions(tx: any): Array<{ programIdIndex: number; data: string }> {
+  const msg = tx?.transaction?.message;
+  return msg?.instructions ?? msg?.compiledInstructions ?? [];
+}
+
+/** Match SDK 0.3.7 signer verification: writer must appear in the first numRequiredSignatures static keys. */
+export function isTxSignedBy(tx: any, writer: string): boolean {
+  const msg = tx?.transaction?.message;
+  const nSig = msg?.header?.numRequiredSignatures ?? 0;
+  if (nSig <= 0) return false;
+  const { staticKeys } = extractTxKeys(tx);
+  for (let i = 0; i < nSig && i < staticKeys.length; i++) {
+    if (staticKeys[i] === writer) return true;
+  }
+  return false;
+}
+
+/** Decode an outer inscription tx, skipping failed transactions. */
+export function decodeBackfillOuterTx(
+  tx: any,
+  decodeIx: (ixData: string) => { name: string; data: Record<string, any> } | null = decodeIqInstruction,
+): { onChainPath: string; metadata: string; inlineData: string | null; writer?: string; expectedTotalChunks?: number } | null {
+  if (tx?.meta?.err) return null;
+  const { staticKeys, allKeys } = extractTxKeys(tx);
+  const ixs = extractTxInstructions(tx);
+  const writer = staticKeys[0] || undefined;
+
+  let foundCodeIn = false;
+  let onChainPath = "";
+  let metadata = "";
+  let inlineData: string | null = null;
+  let expectedTotalChunks: number | undefined;
+
+  for (const ix of ixs) {
+    if (allKeys[ix.programIdIndex] !== PROGRAM_ID) continue;
+    const decoded = decodeIx(ix.data);
+    if (!decoded || !CODE_IN_INSTRUCTIONS.has(decoded.name)) continue;
+
+    foundCodeIn = true;
+    onChainPath = decoded.data.on_chain_path ?? "";
+    metadata = decoded.data.metadata ?? "";
+
+    try {
+      const parsed = JSON.parse(metadata);
+      if (!onChainPath && parsed && typeof parsed === "object" && parsed.data !== undefined && parsed.data !== null) {
+        inlineData = typeof parsed.data === "string" ? parsed.data : JSON.stringify(parsed.data);
+      }
+      const rawTotal = parsed?.total_chunks;
+      if (typeof rawTotal === "number" && Number.isInteger(rawTotal) && rawTotal > 0) {
+        expectedTotalChunks = rawTotal;
+      } else if (typeof rawTotal === "string") {
+        const parsedTotal = Number.parseInt(rawTotal, 10);
+        if (Number.isInteger(parsedTotal) && parsedTotal > 0) expectedTotalChunks = parsedTotal;
+      }
+    } catch {}
+  }
+
+  if (!foundCodeIn) return null;
+  return { onChainPath, metadata, inlineData, writer, expectedTotalChunks };
+}
+
+/** Reassemble session chunks from gTFA results, rejecting failed txs and non-writer chunks. */
+export function reassembleSessionChunks(
+  sessionTxs: any[],
+  writer?: string,
+  expectedTotalChunks?: number,
+  decodeIx: (ixData: string) => { name: string; data: Record<string, any> } | null = decodeIqInstruction,
+): string | null {
+  const chunkMap = new Map<number, string>();
+
+  for (const stx of sessionTxs) {
+    if (stx?.meta?.err) continue;
+    if (writer && !isTxSignedBy(stx, writer)) continue;
+
+    const { allKeys } = extractTxKeys(stx);
+    const sIxs = extractTxInstructions(stx);
+    for (const ix of sIxs) {
+      if (allKeys[ix.programIdIndex] !== PROGRAM_ID) continue;
+      const decoded = decodeIx(ix.data);
+      if (decoded?.name === "post_chunk") {
+        chunkMap.set(decoded.data.index, decoded.data.chunk);
+      }
+    }
+  }
+
+  if (chunkMap.size === 0) return null;
+  const ordered = Array.from(chunkMap.entries()).sort(([a], [b]) => a - b);
+  if (
+    (expectedTotalChunks !== undefined && ordered.length !== expectedTotalChunks) ||
+    ordered[0][0] !== 0 ||
+    ordered[ordered.length - 1][0] !== ordered.length - 1
+  ) {
+    return null;
+  }
+  return ordered.map(([, chunk]) => chunk).join("");
 }
 
 export async function startBackfill() {
@@ -78,31 +206,18 @@ async function backfill(fromSlot: number) {
   const startTime = Date.now();
 
   while (true) {
-    const json = await enqueueRpc("background", async () => {
-      const res = await fetch(HELIUS_RPC!, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: 1,
-          method: "getTransactionsForAddress",
-          params: [PROGRAM_ID, {
-            limit: 100,
-            transactionDetails: "full",
-            sortOrder: "asc",
-            ...(paginationToken ? { paginationToken } : {}),
-          }],
-        }),
-      });
-      if (!res.ok) throw new Error(`gTFA HTTP ${res.status}`);
-      return await res.json() as { result?: { data?: any[]; paginationToken?: string } };
+    const page = await heliusGetTransactionsForAddressPage(PROGRAM_ID, {
+      limit: 100,
+      sortOrder: "asc",
+      paginationToken,
+      priority: "background",
     }).catch((e) => {
       console.error(`[backfill] gTFA failed: ${e instanceof Error ? e.message : e}`);
       return null;
     });
-    if (!json) break;
+    if (!page) break;
 
-    const data = json.result?.data ?? [];
+    const data = page.data as any[];
     if (data.length === 0) break;
     scanned += data.length;
 
@@ -120,63 +235,32 @@ async function backfill(fromSlot: number) {
         continue;
       }
 
-      // Decode IQ Labs instructions
-      const keys: string[] = tx.transaction?.message?.accountKeys ?? [];
-      const ixs = tx.transaction?.message?.instructions ?? [];
-      let onChainPath = "";
-      let metadata = "";
-      let inlineData: string | null = null;
+      const outer = decodeBackfillOuterTx(tx, decodeIqInstruction);
+      if (!outer) continue;
 
-      for (const ix of ixs) {
-        if (keys[ix.programIdIndex] !== PROGRAM_ID) continue;
-        const decoded = decodeIqInstruction(ix.data);
-        if (!decoded) continue;
-
-        if (decoded.name === "user_inventory_code_in" || decoded.name === "db_code_in" ||
-            decoded.name === "db_instruction_code_in" || decoded.name === "wallet_connection_code_in" ||
-            decoded.name === "user_inventory_code_in_for_free") {
-          onChainPath = decoded.data.on_chain_path ?? "";
-          metadata = decoded.data.metadata ?? "";
-
-          if (!onChainPath) {
-            try {
-              const parsed = JSON.parse(metadata);
-              inlineData = parsed.data ?? null;
-            } catch {}
-          }
-        }
-      }
+      let { inlineData } = outer;
+      const { onChainPath, metadata, writer, expectedTotalChunks } = outer;
 
       // For session files: read all chunks via gTFA on the session PDA
       if (onChainPath && onChainPath.length < 80) {
         try {
           const sessionTxs = await heliusGetTransactionsForAddress(onChainPath, 10000, "background");
-          const chunkMap = new Map<number, string>();
-
-          for (const stx of sessionTxs) {
-            const sKeys: string[] = (stx as any).transaction?.message?.accountKeys ?? [];
-            const sIxs = (stx as any).transaction?.message?.instructions ?? [];
-            for (const ix of sIxs) {
-              if (sKeys[ix.programIdIndex] !== PROGRAM_ID) continue;
-              const decoded = decodeIqInstruction(ix.data);
-              if (decoded?.name === "post_chunk") {
-                chunkMap.set(decoded.data.index, decoded.data.chunk);
-              }
-            }
-          }
-
-          if (chunkMap.size > 0) {
-            inlineData = Array.from(chunkMap.entries())
-              .sort(([a], [b]) => a - b)
-              .map(([, chunk]) => chunk)
-              .join("");
+          const reassembled = reassembleSessionChunks(
+            sessionTxs,
+            writer,
+            expectedTotalChunks,
+            decodeIqInstruction,
+          );
+          if (reassembled !== null) {
+            inlineData = reassembled;
             sessions++;
           }
-        } catch { /* session read failed, cache metadata only */ }
+        } catch { /* session read failed, defer to on-demand fetch */ }
       }
 
-      // For linked-list files: skip full read (would need sequential walk, not worth blocking backfill)
-      // They'll be read on-demand and cached then
+      // Skip caching unresolved off-tx payloads (failed session or linked-list)
+      // so on-demand /data/:sig fetches them from chain instead of serving null.
+      if (onChainPath && inlineData === null) continue;
 
       await setDiskCache("meta", cacheKey, Buffer.from(JSON.stringify({
         data: inlineData,
@@ -187,7 +271,7 @@ async function backfill(fromSlot: number) {
       if (!firstSig) firstSig = sig;
     }
 
-    paginationToken = json.result?.paginationToken;
+    paginationToken = page.paginationToken;
     const lastSlot = data[data.length - 1]?.slot ?? 0;
     const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
     console.log(`[backfill] ${scanned} scanned, ${cached} cached (${sessions} sessions), ${skipped} hit, slot ${lastSlot}, ${elapsed}s`);
