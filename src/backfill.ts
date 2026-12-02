@@ -1,6 +1,6 @@
 // Backfill historical IQ Labs transactions using Helius gTFA.
 // Single pass: scan program txs, decode everything, cache full content.
-// After backfill, all historical data is served from disk — zero RPC needed.
+// After backfill, all historical data is served from disk with zero RPC needed.
 
 import { isHeliusEnabled, HELIUS_RPC, heliusGetTransactionsForAddress, heliusGetTransactionsForAddressPage } from "./chain/solana";
 import { getDiskCache, setDiskCache } from "./cache";
@@ -8,6 +8,11 @@ import { existsSync, readFileSync, writeFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 
 const PROGRAM_ID = "9KLLchQVJpGkw4jPuUmnvqESdR7mtNCYr3qS4iQLabs";
+const SIG_MIN_LEN = 80;
+const LINKED_LIST_GENESIS = "Genesis";
+export const MAX_LINKED_LIST_DEPTH = 4096;
+const MAX_BUFFERED_SEND_CODE_CHUNKS = 20_000;
+const MAX_PENDING_LINKED_LISTS = 2_000;
 const CODE_IN_INSTRUCTIONS = new Set([
   "user_inventory_code_in",
   "db_code_in",
@@ -17,6 +22,15 @@ const CODE_IN_INSTRUCTIONS = new Set([
 ]);
 const BACKFILL_FROM_SLOT = process.env.BACKFILL_FROM_SLOT;
 const CHECKPOINT_PATH = join(process.env.CACHE_DIR || "./cache", "backfill-checkpoint.json");
+
+export interface SendCodeChunk {
+  signature: string;
+  writer: string;
+  chunk: string;
+  beforeTx: string;
+  method: number;
+  decodeBreak: number;
+}
 
 let coder: any = null;
 let decode58: (s: string) => Uint8Array;
@@ -159,6 +173,94 @@ export function reassembleSessionChunks(
   return ordered.map(([, chunk]) => chunk).join("");
 }
 
+/** Decode a valid send_code chunk transaction across Legacy, V0, and txv1, rejecting failed or unsigned txs. */
+export function decodeBackfillSendCodeTx(
+  tx: any,
+  decodeIx: (ixData: string) => { name: string; data: Record<string, any> } | null = decodeIqInstruction,
+): SendCodeChunk | null {
+  if (tx?.meta?.err) return null;
+  const signature = tx?.transaction?.signatures?.[0];
+  if (typeof signature !== "string" || signature.length === 0) return null;
+
+  const { staticKeys, allKeys } = extractTxKeys(tx);
+  const writer = staticKeys[0] || "";
+  if (!writer || !isTxSignedBy(tx, writer)) return null;
+
+  for (const ix of extractTxInstructions(tx)) {
+    if (allKeys[ix.programIdIndex] !== PROGRAM_ID) continue;
+    const decoded = decodeIx(ix.data);
+    if (decoded?.name !== "send_code") continue;
+    if (typeof decoded.data.code !== "string" || typeof decoded.data.before_tx !== "string") continue;
+    return {
+      signature,
+      writer,
+      chunk: decoded.data.code,
+      beforeTx: decoded.data.before_tx,
+      method: Number(decoded.data.method ?? 0),
+      decodeBreak: Number(decoded.data.decode_break ?? 0),
+    };
+  }
+  return null;
+}
+
+/** Walk send_code links backward from tailSig to "Genesis", enforcing writer anti-poisoning, cycle detection, and depth limits. */
+export function reassembleLinkedListChunks(
+  tailSig: string,
+  chunksBySig: ReadonlyMap<string, SendCodeChunk>,
+  writer?: string,
+  expectedTotalChunks?: number,
+): string | null {
+  if (!tailSig || tailSig === LINKED_LIST_GENESIS || tailSig.length < SIG_MIN_LEN) return null;
+
+  const chunks: string[] = [];
+  const visited = new Set<string>();
+  let cursor = tailSig;
+
+  while (cursor && cursor !== LINKED_LIST_GENESIS) {
+    if (chunks.length >= MAX_LINKED_LIST_DEPTH) return null;
+    if (visited.has(cursor)) return null;
+    visited.add(cursor);
+
+    const node = chunksBySig.get(cursor);
+    if (!node) return null;
+    if (writer !== undefined && node.writer !== writer) return null;
+
+    chunks.push(node.chunk);
+    cursor = node.beforeTx;
+  }
+
+  if (cursor !== LINKED_LIST_GENESIS || chunks.length === 0) return null;
+  if (expectedTotalChunks !== undefined && chunks.length !== expectedTotalChunks) return null;
+
+  return chunks.reverse().join("");
+}
+
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number) {
+  if (map.size >= maxSize && !map.has(key)) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
+async function cacheBackfillEntry(entry: {
+  sig: string;
+  data: string | null;
+  metadata: string;
+  writer?: string;
+  blockTime?: number | null;
+  slot?: number;
+}) {
+  await setDiskCache("meta", `data:${entry.sig}`, Buffer.from(JSON.stringify({
+    data: entry.data,
+    metadata: entry.metadata,
+    signature: entry.sig,
+    ...(entry.writer ? { signer: entry.writer } : {}),
+    ...(entry.blockTime !== undefined ? { blockTime: entry.blockTime } : {}),
+    ...(typeof entry.slot === "number" ? { slot: entry.slot } : {}),
+  })));
+}
+
 export async function startBackfill() {
   if (!BACKFILL_FROM_SLOT || !isHeliusEnabled() || !HELIUS_RPC) return;
 
@@ -180,7 +282,7 @@ export async function startBackfill() {
           startSlot = cp.lastSlot + 1;
           console.log(`[backfill] Resuming from checkpoint slot ${startSlot} (${cp.totalCached} previously cached)`);
         } else {
-          console.log(`[backfill] Checkpoint found but cache DB missing — rescanning from ${fromSlot}`);
+          console.log(`[backfill] Checkpoint found but cache DB missing - rescanning from ${fromSlot}`);
           unlinkSync(CHECKPOINT_PATH);
         }
       }
@@ -188,12 +290,12 @@ export async function startBackfill() {
   }
 
   console.log(`[backfill] Scanning from slot ${startSlot}`);
-  backfill(startSlot).catch((e) => {
+  runBackfill(startSlot).catch((e) => {
     console.error("[backfill] Failed:", e instanceof Error ? e.message : e);
   });
 }
 
-async function backfill(fromSlot: number) {
+export async function runBackfill(fromSlot: number) {
   await initDecoder();
 
   // Seed pagination token from slot so gTFA starts there (format: "slot:position")
@@ -202,8 +304,19 @@ async function backfill(fromSlot: number) {
   let cached = 0;
   let skipped = 0;
   let sessions = 0;
+  let linkedLists = 0;
   let firstSig = "";
   const startTime = Date.now();
+  const sendCodeChunks = new Map<string, SendCodeChunk>();
+  const pendingLinkedLists = new Map<string, {
+    sig: string;
+    onChainPath: string;
+    metadata: string;
+    writer: string;
+    expectedTotalChunks?: number;
+    blockTime?: number | null;
+    slot?: number;
+  }>();
 
   while (true) {
     const page = await heliusGetTransactionsForAddressPage(PROGRAM_ID, {
@@ -222,10 +335,18 @@ async function backfill(fromSlot: number) {
     scanned += data.length;
 
     for (const tx of data) {
+      const sendCode = decodeBackfillSendCodeTx(tx, decodeIqInstruction);
+      if (sendCode) {
+        setBounded(sendCodeChunks, sendCode.signature, sendCode, MAX_BUFFERED_SEND_CODE_CHUNKS);
+      }
+
       if ((tx.slot as number) < fromSlot) continue;
 
       const sig = tx.transaction?.signatures?.[0] as string;
       if (!sig) continue;
+
+      const outer = decodeBackfillOuterTx(tx, decodeIqInstruction);
+      if (!outer) continue;
 
       const cacheKey = `data:${sig}`;
       const existing = await getDiskCache("meta", cacheKey);
@@ -235,14 +356,11 @@ async function backfill(fromSlot: number) {
         continue;
       }
 
-      const outer = decodeBackfillOuterTx(tx, decodeIqInstruction);
-      if (!outer) continue;
-
       let { inlineData } = outer;
       const { onChainPath, metadata, writer, expectedTotalChunks } = outer;
 
       // For session files: read all chunks via gTFA on the session PDA
-      if (onChainPath && onChainPath.length < 80) {
+      if (onChainPath && onChainPath.length < SIG_MIN_LEN) {
         try {
           const sessionTxs = await heliusGetTransactionsForAddress(onChainPath, 10000, "background");
           const reassembled = reassembleSessionChunks(
@@ -256,25 +374,78 @@ async function backfill(fromSlot: number) {
             sessions++;
           }
         } catch { /* session read failed, defer to on-demand fetch */ }
+      } else if (onChainPath && onChainPath.length >= SIG_MIN_LEN) {
+        // For linked-list files: walk buffered send_code links with zero extra RPC calls.
+        if (!writer) continue;
+        const reassembled = reassembleLinkedListChunks(
+          onChainPath,
+          sendCodeChunks,
+          writer,
+          expectedTotalChunks,
+        );
+        if (reassembled !== null) {
+          inlineData = reassembled;
+          linkedLists++;
+        } else {
+          // Defer resolution in case chunks arrive later in reverse or cross-page order;
+          // incomplete or poisoned chains are never cached as data: null.
+          setBounded(pendingLinkedLists, sig, {
+            sig,
+            onChainPath,
+            metadata,
+            writer,
+            expectedTotalChunks,
+            blockTime: tx.blockTime ?? null,
+            slot: tx.slot,
+          }, MAX_PENDING_LINKED_LISTS);
+          continue;
+        }
       }
 
       // Skip caching unresolved off-tx payloads (failed session or linked-list)
       // so on-demand /data/:sig fetches them from chain instead of serving null.
       if (onChainPath && inlineData === null) continue;
 
-      await setDiskCache("meta", cacheKey, Buffer.from(JSON.stringify({
+      await cacheBackfillEntry({
+        sig,
         data: inlineData,
         metadata,
-        signature: sig,
-      })));
+        writer,
+        blockTime: tx.blockTime ?? null,
+        slot: tx.slot,
+      });
       cached++;
       if (!firstSig) firstSig = sig;
+    }
+
+    if (pendingLinkedLists.size > 0) {
+      for (const [pendingSig, pending] of pendingLinkedLists) {
+        const reassembled = reassembleLinkedListChunks(
+          pending.onChainPath,
+          sendCodeChunks,
+          pending.writer,
+          pending.expectedTotalChunks,
+        );
+        if (reassembled === null) continue;
+        await cacheBackfillEntry({
+          sig: pendingSig,
+          data: reassembled,
+          metadata: pending.metadata,
+          writer: pending.writer,
+          blockTime: pending.blockTime,
+          slot: pending.slot,
+        });
+        pendingLinkedLists.delete(pendingSig);
+        cached++;
+        linkedLists++;
+        if (!firstSig) firstSig = pendingSig;
+      }
     }
 
     paginationToken = page.paginationToken;
     const lastSlot = data[data.length - 1]?.slot ?? 0;
     const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
-    console.log(`[backfill] ${scanned} scanned, ${cached} cached (${sessions} sessions), ${skipped} hit, slot ${lastSlot}, ${elapsed}s`);
+    console.log(`[backfill] ${scanned} scanned, ${cached} cached (${sessions} sessions, ${linkedLists} linked-lists), ${skipped} hit, slot ${lastSlot}, ${elapsed}s`);
 
     // Save checkpoint after each batch
     try {
@@ -286,5 +457,6 @@ async function backfill(fromSlot: number) {
   }
 
   const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
-  console.log(`[backfill] Complete: ${scanned} scanned, ${cached} new (${sessions} sessions decoded), ${skipped} already cached, ${elapsed}s`);
+  console.log(`[backfill] Complete: ${scanned} scanned, ${cached} new (${sessions} sessions, ${linkedLists} linked-lists decoded), ${skipped} already cached, ${elapsed}s`);
+  return { scanned, cached, skipped, sessions, linkedLists };
 }
