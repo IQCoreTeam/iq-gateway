@@ -247,9 +247,7 @@ describe("helius gTFA sends maxSupportedTransactionVersion: 1", () => {
       };
       const { heliusGetTransactionsForAddressPage, heliusGetTransactionsForAddress } = await import("./src/chain/solana/helius");
       const page1 = await heliusGetTransactionsForAddressPage("9KLLchQVJpGkw4jPuUmnvqESdR7mtNCYr3qS4iQLabs", {
-        limit: 100,
         sortOrder: "asc",
-        priority: "background",
       });
       assert.equal(page1.data.length, 100);
       assert.equal(page1.paginationToken, "tok-2");
@@ -333,8 +331,6 @@ describe("send_code linked-list backfill decoding and verification", () => {
       writer: WRITER,
       chunk: "<body>hello-v0</body>",
       beforeTx: sig0,
-      method: 2,
-      decodeBreak: 1,
     });
 
     const outer = decodeBackfillOuterTx(outerTx, decodeIx);
@@ -414,12 +410,12 @@ describe("send_code linked-list backfill decoding and verification", () => {
     const sigGenesis = makeSig(305);
 
     const map = new Map<string, SendCodeChunk>([
-      [sigA, { signature: sigA, writer: WRITER, chunk: "A", beforeTx: sigB, method: 0, decodeBreak: 0 }],
-      [sigB, { signature: sigB, writer: WRITER, chunk: "B", beforeTx: sigA, method: 0, decodeBreak: 0 }],
-      [sigSelf, { signature: sigSelf, writer: WRITER, chunk: "S", beforeTx: sigSelf, method: 0, decodeBreak: 0 }],
-      [sigMissingPrev, { signature: sigMissingPrev, writer: WRITER, chunk: "M", beforeTx: makeSig(399), method: 0, decodeBreak: 0 }],
-      [sigEmptyPrev, { signature: sigEmptyPrev, writer: WRITER, chunk: "E", beforeTx: "", method: 0, decodeBreak: 0 }],
-      [sigGenesis, { signature: sigGenesis, writer: WRITER, chunk: "G", beforeTx: "Genesis", method: 0, decodeBreak: 0 }],
+      [sigA, { signature: sigA, writer: WRITER, chunk: "A", beforeTx: sigB }],
+      [sigB, { signature: sigB, writer: WRITER, chunk: "B", beforeTx: sigA }],
+      [sigSelf, { signature: sigSelf, writer: WRITER, chunk: "S", beforeTx: sigSelf }],
+      [sigMissingPrev, { signature: sigMissingPrev, writer: WRITER, chunk: "M", beforeTx: makeSig(399) }],
+      [sigEmptyPrev, { signature: sigEmptyPrev, writer: WRITER, chunk: "E", beforeTx: "" }],
+      [sigGenesis, { signature: sigGenesis, writer: WRITER, chunk: "G", beforeTx: "Genesis" }],
     ]);
 
     expect(reassembleLinkedListChunks(sigA, map, WRITER)).toBeNull();
@@ -437,7 +433,7 @@ describe("send_code linked-list backfill decoding and verification", () => {
     let overLimitSig = "";
     for (let i = 1; i <= MAX_LINKED_LIST_DEPTH + 1; i++) {
       const sig = makeSig(10_000 + i);
-      deepMap.set(sig, { signature: sig, writer: WRITER, chunk: "x", beforeTx: prev, method: 0, decodeBreak: 0 });
+      deepMap.set(sig, { signature: sig, writer: WRITER, chunk: "x", beforeTx: prev });
       if (i === MAX_LINKED_LIST_DEPTH) atLimitSig = sig;
       if (i === MAX_LINKED_LIST_DEPTH + 1) overLimitSig = sig;
       prev = sig;

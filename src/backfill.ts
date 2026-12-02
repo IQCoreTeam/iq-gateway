@@ -28,8 +28,6 @@ export interface SendCodeChunk {
   writer: string;
   chunk: string;
   beforeTx: string;
-  method: number;
-  decodeBreak: number;
 }
 
 let coder: any = null;
@@ -196,8 +194,6 @@ export function decodeBackfillSendCodeTx(
       writer,
       chunk: decoded.data.code,
       beforeTx: decoded.data.before_tx,
-      method: Number(decoded.data.method ?? 0),
-      decodeBreak: Number(decoded.data.decode_break ?? 0),
     };
   }
   return null;
@@ -320,10 +316,8 @@ export async function runBackfill(fromSlot: number) {
 
   while (true) {
     const page = await heliusGetTransactionsForAddressPage(PROGRAM_ID, {
-      limit: 100,
       sortOrder: "asc",
       paginationToken,
-      priority: "background",
     }).catch((e) => {
       console.error(`[backfill] gTFA failed: ${e instanceof Error ? e.message : e}`);
       return null;
@@ -335,7 +329,7 @@ export async function runBackfill(fromSlot: number) {
     scanned += data.length;
 
     for (const tx of data) {
-      const sendCode = decodeBackfillSendCodeTx(tx, decodeIqInstruction);
+      const sendCode = decodeBackfillSendCodeTx(tx);
       if (sendCode) {
         setBounded(sendCodeChunks, sendCode.signature, sendCode, MAX_BUFFERED_SEND_CODE_CHUNKS);
       }
@@ -345,7 +339,7 @@ export async function runBackfill(fromSlot: number) {
       const sig = tx.transaction?.signatures?.[0] as string;
       if (!sig) continue;
 
-      const outer = decodeBackfillOuterTx(tx, decodeIqInstruction);
+      const outer = decodeBackfillOuterTx(tx);
       if (!outer) continue;
 
       const cacheKey = `data:${sig}`;
@@ -367,7 +361,6 @@ export async function runBackfill(fromSlot: number) {
             sessionTxs,
             writer,
             expectedTotalChunks,
-            decodeIqInstruction,
           );
           if (reassembled !== null) {
             inlineData = reassembled;

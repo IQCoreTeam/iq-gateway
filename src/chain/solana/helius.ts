@@ -64,7 +64,6 @@ async function rpc(body: object, priority: Priority): Promise<any> {
 export async function heliusGetTransactionsForAddressPage(
   address: string,
   opts: {
-    limit?: number;
     paginationToken?: string;
     sortOrder?: "asc" | "desc";
     priority?: Priority;
@@ -75,7 +74,7 @@ export async function heliusGetTransactionsForAddressPage(
     id: 1,
     method: "getTransactionsForAddress",
     params: [address, {
-      limit: opts.limit ?? 100,
+      limit: 100,
       transactionDetails: "full",
       maxSupportedTransactionVersion: 1,
       ...(opts.sortOrder ? { sortOrder: opts.sortOrder } : {}),
@@ -101,7 +100,6 @@ export async function heliusGetTransactionsForAddress(
 
   while (all.length < maxTxs) {
     const page = await heliusGetTransactionsForAddressPage(address, {
-      limit: 100,
       paginationToken,
       priority,
     });
