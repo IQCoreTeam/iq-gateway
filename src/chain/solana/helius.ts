@@ -61,6 +61,35 @@ async function rpc(body: object, priority: Priority): Promise<any> {
 // Combines getSignaturesForAddress + getTransaction into one fast call.
 // Paid plans only.
 
+export async function heliusGetTransactionsForAddressPage(
+  address: string,
+  opts: {
+    paginationToken?: string;
+    sortOrder?: "asc" | "desc";
+    priority?: Priority;
+  } = {},
+): Promise<{ data: VersionedTransactionResponse[]; paginationToken?: string }> {
+  const json = await rpc({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "getTransactionsForAddress",
+    params: [address, {
+      limit: 100,
+      transactionDetails: "full",
+      maxSupportedTransactionVersion: 1,
+      ...(opts.sortOrder ? { sortOrder: opts.sortOrder } : {}),
+      ...(opts.paginationToken ? { paginationToken: opts.paginationToken } : {}),
+    }],
+  }, opts.priority ?? "background");
+
+  const result = json.result;
+  if (!result) return { data: [] };
+  return {
+    data: (result.data ?? []) as VersionedTransactionResponse[],
+    paginationToken: result.paginationToken,
+  };
+}
+
 export async function heliusGetTransactionsForAddress(
   address: string,
   maxTxs = 10000,
@@ -70,26 +99,16 @@ export async function heliusGetTransactionsForAddress(
   let paginationToken: string | undefined;
 
   while (all.length < maxTxs) {
-    const json = await rpc({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "getTransactionsForAddress",
-      params: [address, {
-        limit: 100,
-        transactionDetails: "full",
-        ...(paginationToken ? { paginationToken } : {}),
-      }],
-    }, priority);
+    const page = await heliusGetTransactionsForAddressPage(address, {
+      paginationToken,
+      priority,
+    });
 
-    const result = json.result;
-    if (!result) break;
+    if (page.data.length === 0) break;
 
-    const txs: VersionedTransactionResponse[] = result.data ?? [];
-    if (txs.length === 0) break;
-
-    all.push(...txs);
-    paginationToken = result.paginationToken;
-    if (!paginationToken || txs.length < 100) break;
+    all.push(...page.data);
+    paginationToken = page.paginationToken;
+    if (!paginationToken || page.data.length < 100) break;
   }
 
   return all;

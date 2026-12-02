@@ -8,7 +8,7 @@
         "@bonfida/spl-name-service": "^3.0.21",
         "@coral-xyz/anchor": "^0.32.1",
         "@iqlabs-official/ethereum-sdk": "^0.4.1",
-        "@iqlabs-official/solana-sdk": "0.3.6",
+        "@iqlabs-official/solana-sdk": "0.3.7",
         "@metaplex-foundation/mpl-token-metadata": "^3.4.0",
         "@metaplex-foundation/umi": "^1.4.1",
         "@metaplex-foundation/umi-bundle-defaults": "^1.4.1",
@@ -45,7 +45,7 @@
 
     "@iqlabs-official/ethereum-sdk": ["@iqlabs-official/ethereum-sdk@0.4.1", "", { "dependencies": { "@noble/curves": "^2.0.1", "dotenv": "^17.4.1", "ethers": "^6.16.0" } }, "sha512-+KRYOGr5dRHi3hLjZIpxpaviXzDDBJUQzc4qBu3j2rWybzmprzDFl0MuR/XH3FSrdpIOaC0Se7EtUvSR4kBZzA=="],
 
-    "@iqlabs-official/solana-sdk": ["@iqlabs-official/solana-sdk@0.3.6", "", { "dependencies": { "@coral-xyz/anchor": "^0.32.1", "@noble/curves": "^2.0.1", "@noble/hashes": "^1.8.0", "@solana/web3.js": "^1.99.0" } }, "sha512-WtvkdQ30xxacEQsxJYyPKGpM34Cx5DJKZA8yMtnDT6InO2iSZK8oh7WNUM7ymXDZsJaHiofUzdMWGJeIWcjQOg=="],
+    "@iqlabs-official/solana-sdk": ["@iqlabs-official/solana-sdk@0.3.7", "", { "dependencies": { "@coral-xyz/anchor": "^0.32.1", "@noble/curves": "^2.0.1", "@noble/hashes": "^1.8.0", "@solana/web3.js": "^1.99.0" } }, "sha512-Bz6tnpP46dGwd3+SyV/6/GZnGaUEtgZL/WtzdHqcjyEDZodnIZ7rq9DARZFHyXRNRTTBuiP+asXKWrMkhtWRbQ=="],
 
     "@metaplex-foundation/mpl-token-metadata": ["@metaplex-foundation/mpl-token-metadata@3.4.0", "", { "dependencies": { "@metaplex-foundation/mpl-toolbox": "^0.10.0" }, "peerDependencies": { "@metaplex-foundation/umi": ">= 0.8.2 <= 1" } }, "sha512-AxBAYCK73JWxY3g9//z/C9krkR0t1orXZDknUPS4+GjwGH2vgPfsk04yfZ31Htka2AdS9YE/3wH7sMUBHKn9Rg=="],
 
