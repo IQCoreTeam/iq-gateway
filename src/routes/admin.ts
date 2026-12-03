@@ -5,14 +5,17 @@
 // allow everything). Bearer auth via Authorization header.
 
 import { Hono } from "hono";
+import { timingSafeEqual } from "node:crypto";
 import { getQueueStats, setQueueConfig } from "../chain/rpc-queue";
 import { isNetworkMode } from "../chain/evm/networks";
 
-const ADMIN_TOKEN = process.env.ADMIN_TOKEN;
-
 export function checkAdminAuth(authHeader: string | undefined): boolean {
+  const token = process.env.ADMIN_TOKEN;
   const presented = authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : "";
-  return !!ADMIN_TOKEN && presented === ADMIN_TOKEN;
+  if (!token || !presented) return false;
+  const a = Buffer.from(presented, "utf8");
+  const b = Buffer.from(token, "utf8");
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 
 export const adminRouter = new Hono();
@@ -97,5 +100,5 @@ adminRouter.post("/evm-index", async (c) => {
 });
 
 export function isAdminEnabled(): boolean {
-  return !!ADMIN_TOKEN;
+  return !!process.env.ADMIN_TOKEN;
 }
