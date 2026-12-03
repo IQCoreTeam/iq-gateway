@@ -271,8 +271,10 @@ viewRouter.get("/:sig", async (c) => {
     }
   }
 
-  const proto = c.req.header("X-Forwarded-Proto") || "https";
-  const host = c.req.header("Host") || "gateway.iqlabs.dev";
+  const rawProto = c.req.header("X-Forwarded-Proto")?.trim().toLowerCase();
+  const proto = rawProto === "http" ? "http" : "https";
+  const rawHost = c.req.header("Host")?.trim() || "";
+  const host = /^[a-z0-9.\-:\[\]]+$/i.test(rawHost) ? rawHost : "gateway.iqlabs.dev";
   const baseUrl = `${proto}://${host}${process.env.BASE_PATH || ""}`;
 
   const screen = screenFor(sig, baseUrl, buf);

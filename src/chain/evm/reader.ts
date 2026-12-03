@@ -18,7 +18,7 @@
 // the SDK. Per-call SDK context (no global) is the later optimization that lifts
 // this serialization — see PR #11 thread.
 
-import { JsonRpcProvider, isAddress, formatEther } from "ethers";
+import { JsonRpcProvider, isAddress, formatEther, id as keccakId } from "ethers";
 import { createHash } from "node:crypto";
 import iqlabs from "@iqlabs-official/ethereum-sdk";
 import { NetworkMode, NETWORKS, isNetworkMode } from "./networks";
@@ -27,6 +27,48 @@ import { recordSignerSig } from "./signer-index";
 import { enqueueRpc, getQueueStats, type Priority } from "../rpc-queue";
 
 type Row = Record<string, unknown>;
+
+export class EvmTxVerificationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "EvmTxVerificationError";
+  }
+}
+
+const DB_CODE_FNS = new Set(["dbCodeIn", "dbInstructionCodeIn", "walletConnectionCodeIn"]);
+
+// ABI layouts from @iqlabs-official/ethereum-sdk CODEIN_ABI:
+//   dbCodeIn(bytes32 dbRootId, bytes32 tableSeed, string onChainPath, string metadata, string beforeDataTx)
+//   dbInstructionCodeIn(bytes32 dbRootId, bytes32 tableSeed, string targetTx, string onChainPath, string metadata, string beforeDataTx)
+//   walletConnectionCodeIn(address otherParty, bytes32 dbRootId, bytes32 connectionSeed, string onChainPath, string metadata, string beforeDataTx)
+function extractDbCodeArgs(parsed: { name: string; args: readonly unknown[] }): {
+  onChainPath: string;
+  metadata: string;
+  dbRootIdHash?: string;
+  tableSeedHash?: string;
+} {
+  if (parsed.name === "dbCodeIn") {
+    return {
+      dbRootIdHash: String(parsed.args[0] ?? "").toLowerCase(),
+      tableSeedHash: String(parsed.args[1] ?? "").toLowerCase(),
+      onChainPath: String(parsed.args[2] ?? ""),
+      metadata: String(parsed.args[3] ?? ""),
+    };
+  }
+  if (parsed.name === "dbInstructionCodeIn") {
+    return {
+      dbRootIdHash: String(parsed.args[0] ?? "").toLowerCase(),
+      tableSeedHash: String(parsed.args[1] ?? "").toLowerCase(),
+      onChainPath: String(parsed.args[3] ?? ""),
+      metadata: String(parsed.args[4] ?? ""),
+    };
+  }
+  return {
+    dbRootIdHash: String(parsed.args[1] ?? "").toLowerCase(),
+    onChainPath: String(parsed.args[3] ?? ""),
+    metadata: String(parsed.args[4] ?? ""),
+  };
+}
 
 // ─── Process-wide SDK mutex ──────────────────────────────────────────────────
 // Serializes setNetwork+SDK-call across all EVM instances so the package global
@@ -126,6 +168,7 @@ export function createEvmReader(network: NetworkMode, rpcOverride?: string) {
           try {
             return await fn();
           } catch (e) {
+            if (e instanceof EvmTxVerificationError) throw e;
             const msg = e instanceof Error ? e.message : String(e);
             if ((msg.includes("429") || msg.includes("rate") || msg.includes("Too Many")) && i < maxRetries) {
               const delay = 1000 * 2 ** i;
@@ -168,6 +211,13 @@ export function createEvmReader(network: NetworkMode, rpcOverride?: string) {
       return withRetry(async () => {
         const tx = await provider.getTransaction(txHash);
         if (!tx) throw new Error("transaction not found");
+        if (tx.to?.toLowerCase() !== config.contractAddress.toLowerCase()) {
+          throw new EvmTxVerificationError("transaction target does not match IQ contract");
+        }
+        const receipt = await provider.getTransactionReceipt(txHash);
+        if (!receipt || receipt.status !== 1) {
+          throw new EvmTxVerificationError("transaction reverted or unconfirmed");
+        }
         const signer = tx.from;
         const blockTime = tx.blockNumber ? (await provider.getBlock(tx.blockNumber))?.timestamp : undefined;
         const blockNumber = tx.blockNumber ?? null;
@@ -181,20 +231,13 @@ export function createEvmReader(network: NetworkMode, rpcOverride?: string) {
         const contract = iqlabs.contract.getContract(provider);
         const parsed = contract.interface.parseTransaction({ data: tx.data });
         if (!parsed) throw new Error("unknown transaction type");
-        const DB_CODE_FNS = new Set(["dbCodeIn", "dbInstructionCodeIn", "walletConnectionCodeIn"]);
         if (!DB_CODE_FNS.has(parsed.name)) throw new Error(`Unexpected function: ${parsed.name}`);
-        const onChainPath: string = parsed.args[2] ?? "";
-        const data: string = parsed.args[3] ?? "";
-        if (onChainPath && onChainPath !== "" && onChainPath !== "0x") {
-          // Linked-list row (a chunked image/file whose header carries only the
-          // pointer, e.g. {"total_chunks":N}). Reassemble the chunk chain the
-          // same way readTableRows resolves each row (readSendCodeChain walks
-          // onChainPath to genesis), so single-asset endpoints (/img, /render)
-          // can serve a big multi-tx inscription, not just /table/.../rows.
+        const { onChainPath, metadata } = extractDbCodeArgs(parsed);
+        if (!iqlabs.reader.isEnd(onChainPath) && onChainPath !== "0x") {
           const full = await iqlabs.reader.readSendCodeChain(onChainPath);
           return { data: full, metadata: {} as Record<string, string>, signer, blockTime, blockNumber };
         }
-        return { data, metadata: {} as Record<string, string>, signer, blockTime, blockNumber };
+        return { data: metadata, metadata: {} as Record<string, string>, signer, blockTime, blockNumber };
       });
     },
 
@@ -244,30 +287,56 @@ export function createEvmReader(network: NetworkMode, rpcOverride?: string) {
       });
     },
 
-    readSingleRow(txHash: string): Promise<Row | null> {
+    readSingleRow(
+      txHash: string,
+      expectedTable?: { dbRootId: string; tableName: string },
+    ): Promise<Row | null> {
       return withRetry(async () => {
         const tx = await provider.getTransaction(txHash);
         if (!tx) return null;
+        if (tx.to?.toLowerCase() !== config.contractAddress.toLowerCase()) {
+          if (expectedTable) throw new EvmTxVerificationError("transaction target does not match IQ contract");
+          return null;
+        }
+        const receipt = await provider.getTransactionReceipt(txHash);
+        if (!receipt || receipt.status !== 1) {
+          if (expectedTable) throw new EvmTxVerificationError("transaction reverted or unconfirmed");
+          return null;
+        }
         const signer = tx.from;
         const blockTime = tx.blockNumber ? (await provider.getBlock(tx.blockNumber))?.timestamp : undefined;
-        try {
-          const codeIn = await iqlabs.reader.readCodeIn(txHash);
-          return formatRow(txHash, codeIn.data, codeIn.metadata, signer, blockTime, tx.blockNumber);
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          if (!msg.includes("Unexpected function")) throw err;
+        if (!expectedTable) {
+          try {
+            const codeIn = await iqlabs.reader.readCodeIn(txHash);
+            return formatRow(txHash, codeIn.data, codeIn.metadata, signer, blockTime, tx.blockNumber);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (!msg.includes("Unexpected function")) throw err;
+          }
         }
         let parsed;
         try {
           const contract = iqlabs.contract.getContract(provider);
           parsed = contract.interface.parseTransaction({ data: tx.data });
         } catch {
+          if (expectedTable) throw new EvmTxVerificationError("transaction calldata is not an IQ table write");
           return null;
         }
-        if (!parsed || !["dbCodeIn", "dbInstructionCodeIn", "walletConnectionCodeIn"].includes(parsed.name)) return null;
-        const onChainPath: string = parsed.args[2] ?? "";
-        const metadata: string = parsed.args[3] ?? "";
-        const data = iqlabs.reader.isEnd(onChainPath)
+        if (!parsed || !DB_CODE_FNS.has(parsed.name)) {
+          if (expectedTable) throw new EvmTxVerificationError("transaction is not an IQ table write");
+          return null;
+        }
+        const { dbRootIdHash, tableSeedHash, onChainPath, metadata } = extractDbCodeArgs(parsed);
+        if (expectedTable) {
+          if (
+            (parsed.name !== "dbCodeIn" && parsed.name !== "dbInstructionCodeIn") ||
+            dbRootIdHash !== keccakId(expectedTable.dbRootId).toLowerCase() ||
+            tableSeedHash !== keccakId(expectedTable.tableName).toLowerCase()
+          ) {
+            throw new EvmTxVerificationError("transaction does not belong to requested table");
+          }
+        }
+        const data = iqlabs.reader.isEnd(onChainPath) || onChainPath === "0x"
           ? metadata
           : await iqlabs.reader.readSendCodeChain(onChainPath);
         return formatRow(txHash, data, null, signer, blockTime, tx.blockNumber);
@@ -324,7 +393,9 @@ export function readConnection(d: string, a: string, b: string) { return _defaul
 export function getTablelistFromRoot(d: string) { return _default.getTablelistFromRoot(d); }
 export function fetchTableMeta(d: string, t: string) { return _default.fetchTableMeta(d, t); }
 export function readTableRows(d: string, t: string, o?: { limit?: number }) { return _default.readTableRows(d, t, o); }
-export function readSingleRow(txHash: string) { return _default.readSingleRow(txHash); }
+export function readSingleRow(txHash: string, expectedTable?: { dbRootId: string; tableName: string }) {
+  return _default.readSingleRow(txHash, expectedTable);
+}
 export function getNativeBalance(address: string) { return _default.getNativeBalance(address); }
 
 export { iqlabs };

@@ -14,7 +14,7 @@ import { Hono } from "hono";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
-import { lstat, open, realpath, rename, stat } from "node:fs/promises";
+import { lstat, open, realpath, rename, rm, stat } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
 import { metaCache, imageCache, userStateCache } from "../cache/memory";
 import { snsCache, snsInflight } from "../chain/solana/sns";
@@ -68,7 +68,14 @@ function dbPath(): string {
 function openReadonlyDb(): Database | null {
   const p = dbPath();
   if (!existsSync(p)) return null;
-  return new Database(p, { readonly: true });
+  const db = new Database(p, { readonly: true });
+  try {
+    db.run("PRAGMA busy_timeout = 5000");
+    return db;
+  } catch (e) {
+    db.close();
+    throw e;
+  }
 }
 
 function parseLimit(raw: string | undefined): number {
@@ -297,21 +304,24 @@ function hasExplorerSearchIndex(): boolean {
 cacheRouter.get("/info", (c) => {
   const db = openReadonlyDb();
   if (!db) return c.json({ entries: 0, totalSize: 0, byType: {} });
-  const total = db.query<{ n: number; bytes: number }, []>(
-    "SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes FROM cache_entries",
-  ).get();
-  const byType: Record<string, { entries: number; bytes: number }> = {};
-  for (const row of db.query<{ type: string; n: number; bytes: number }, []>(
-    "SELECT type, COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes FROM cache_entries GROUP BY type ORDER BY n DESC",
-  ).all()) {
-    byType[row.type] = { entries: row.n, bytes: row.bytes };
+  try {
+    const total = db.query<{ n: number; bytes: number }, []>(
+      "SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes FROM cache_entries",
+    ).get();
+    const byType: Record<string, { entries: number; bytes: number }> = {};
+    for (const row of db.query<{ type: string; n: number; bytes: number }, []>(
+      "SELECT type, COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes FROM cache_entries GROUP BY type ORDER BY n DESC",
+    ).all()) {
+      byType[row.type] = { entries: row.n, bytes: row.bytes };
+    }
+    return c.json({
+      entries: total?.n ?? 0,
+      totalSize: total?.bytes ?? 0,
+      byType,
+    });
+  } finally {
+    db.close();
   }
-  db.close();
-  return c.json({
-    entries: total?.n ?? 0,
-    totalSize: total?.bytes ?? 0,
-    byType,
-  });
 });
 
 cacheRouter.get("/entries", (c) => {
@@ -485,13 +495,11 @@ cacheRouter.get("/memory", (c) => {
 // Stage CACHE_DIR's blobs + a fresh VACUUM-INTO cache.db into a tmp dir.
 // Caller is responsible for `rm -rf` of the returned path. Returns null
 // on setup failure (with stderr already logged).
-async function buildSnapshotStage(): Promise<{ stage: string } | { error: string }> {
+async function buildSnapshotStage(): Promise<{ stage: string } | { error: string; status: 500 | 503 }> {
   const tag = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const stage = `/tmp/cache-snapshot-${tag}`;
 
-  // Excludes the live DB (we VACUUM INTO a fresh one below) and the
-  // backups/ subdirectory (otherwise each backup would nest the previous
-  // one — quadratic growth across redeploys).
+  // Excludes the live DB (we VACUUM INTO a fresh one below) and backups/.
   const setup = await runShell([
     "set -e",
     `mkdir -p ${stage}`,
@@ -499,44 +507,122 @@ async function buildSnapshotStage(): Promise<{ stage: string } | { error: string
     `find . -mindepth 1 -maxdepth 1 -not -name 'cache.db' -not -name 'cache.db-shm' -not -name 'cache.db-wal' -not -name 'backups' -exec cp -r {} ${stage}/ \\;`,
   ].join(" && "));
   if (setup.exitCode !== 0) {
-    await runShell(`rm -rf ${stage}`);
-    return { error: setup.stderr };
+    await rm(stage, { recursive: true, force: true }).catch(() => {});
+    return { error: setup.stderr, status: 500 };
   }
 
   const liveDb = dbPath();
   if (existsSync(liveDb)) {
+    let db: Database | null = null;
     try {
-      const db = new Database(liveDb, { readonly: true });
-      const stageDb = join(stage, "cache.db").replace(/'/g, "''");
-      db.run(`VACUUM INTO '${stageDb}'`);
-      db.close();
+      db = openReadonlyDb();
+      if (db) {
+        const stageDb = join(stage, "cache.db").replace(/'/g, "''");
+        db.run(`VACUUM INTO '${stageDb}'`);
+      }
     } catch (e) {
-      console.error("[cache] VACUUM INTO failed, copying live db as-is:", e);
-      await runShell(`cp ${liveDb} ${join(stage, "cache.db")}`);
+      console.error("[cache] VACUUM INTO failed:", e);
+      await rm(stage, { recursive: true, force: true }).catch(() => {});
+      return {
+        error: e instanceof Error ? e.message : "sqlite snapshot failed",
+        status: 503,
+      };
+    } finally {
+      db?.close();
     }
   }
   return { stage };
 }
 
+let snapshotRunning = false;
+
 cacheRouter.get("/snapshot", async (c) => {
-  const built = await buildSnapshotStage();
-  if ("error" in built) return c.json({ error: "snapshot setup failed", stderr: built.error }, 500);
+  if (!checkAdminAuth(c.req.header("authorization"))) {
+    return c.json({ error: "forbidden" }, 403);
+  }
+  if (snapshotRunning) {
+    return c.json({ error: "snapshot already in progress" }, 429);
+  }
+  snapshotRunning = true;
+  let stage: string | null = null;
+  let handoffToStream = false;
+  try {
+    if (c.req.raw.signal.aborted) {
+      return new Response(null, { status: 499 });
+    }
+    const built = await buildSnapshotStage();
+    if ("error" in built) {
+      return c.json({ error: "snapshot setup failed", stderr: built.error }, built.status);
+    }
+    stage = built.stage;
+    if (c.req.raw.signal.aborted) {
+      return new Response(null, { status: 499 });
+    }
 
-  // Stream tar's stdout directly to the client. Bytes start flowing
-  // immediately — no buffer-to-file step. Avoids Cloudflare 100s
-  // timeouts on large caches and keeps memory low.
-  const tar = Bun.spawn(
-    ["sh", "-c", `cd ${built.stage} && tar -czf - . ; status=$? ; rm -rf ${built.stage} ; exit $status`],
-    { stdout: "pipe", stderr: "pipe" },
-  );
+    const tar = Bun.spawn(["tar", "-czf", "-", "-C", stage, "."], {
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    const stageDir = stage;
+    let cleanupPromise: Promise<void> | null = null;
+    const cleanup = (killProc: boolean): Promise<void> => {
+      if (cleanupPromise) return cleanupPromise;
+      cleanupPromise = (async () => {
+        try {
+          if (killProc) {
+            try { tar.kill(); } catch { /* already exited */ }
+          }
+          await tar.exited.catch(() => {});
+        } finally {
+          await rm(stageDir, { recursive: true, force: true }).catch(() => {});
+          snapshotRunning = false;
+        }
+      })();
+      return cleanupPromise;
+    };
 
-  return new Response(tar.stdout, {
-    headers: {
-      "content-type": "application/gzip",
-      "content-disposition": 'attachment; filename="cache-snapshot.tar.gz"',
-      "x-cache-snapshot-version": "2",
-    },
-  });
+    const onAbort = () => { void cleanup(true); };
+    c.req.raw.signal.addEventListener("abort", onAbort, { once: true });
+
+    const reader = tar.stdout.getReader();
+    const stream = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        try {
+          const { done, value } = await reader.read();
+          if (done) {
+            c.req.raw.signal.removeEventListener("abort", onAbort);
+            await cleanup(false);
+            controller.close();
+            return;
+          }
+          controller.enqueue(value);
+        } catch (err) {
+          c.req.raw.signal.removeEventListener("abort", onAbort);
+          await cleanup(true);
+          controller.error(err);
+        }
+      },
+      async cancel() {
+        c.req.raw.signal.removeEventListener("abort", onAbort);
+        await reader.cancel().catch(() => {});
+        await cleanup(true);
+      },
+    });
+
+    handoffToStream = true;
+    return new Response(stream, {
+      headers: {
+        "content-type": "application/gzip",
+        "content-disposition": 'attachment; filename="cache-snapshot.tar.gz"',
+        "x-cache-snapshot-version": "2",
+      },
+    });
+  } finally {
+    if (!handoffToStream) {
+      if (stage) await rm(stage, { recursive: true, force: true }).catch(() => {});
+      snapshotRunning = false;
+    }
+  }
 });
 
 // POST /cache/backup — write a tar.gz to BACKUP_DIR/latest.tar.gz. Operators
@@ -565,20 +651,22 @@ cacheRouter.post("/backup", async (c) => {
     return c.json({ error: "backup already in progress" }, 409);
   }
   backupRunning = true;
+  let stage: string | null = null;
   try {
     mkdirSync(BACKUP_DIR, { recursive: true });
     const built = await buildSnapshotStage();
-    if ("error" in built) return c.json({ error: "snapshot setup failed", stderr: built.error }, 500);
+    if ("error" in built) return c.json({ error: "snapshot setup failed", stderr: built.error }, built.status);
+    stage = built.stage;
 
     const tmp = `${BACKUP_FILE}.tmp`;
-    const tar = Bun.spawn(
-      ["sh", "-c", `cd ${built.stage} && tar -czf ${tmp} . ; status=$? ; rm -rf ${built.stage} ; exit $status`],
-      { stdout: "pipe", stderr: "pipe" },
-    );
+    const tar = Bun.spawn(["tar", "-czf", tmp, "-C", stage, "."], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
     const exit = await tar.exited;
     if (exit !== 0) {
       const stderr = await new Response(tar.stderr).text();
-      await runShell(`rm -f ${tmp}`);
+      await rm(tmp, { force: true }).catch(() => {});
       return c.json({ error: "tar failed", stderr }, 500);
     }
 
@@ -590,6 +678,7 @@ cacheRouter.post("/backup", async (c) => {
       writtenAt: Date.now(),
     });
   } finally {
+    if (stage) await rm(stage, { recursive: true, force: true }).catch(() => {});
     backupRunning = false;
   }
 });

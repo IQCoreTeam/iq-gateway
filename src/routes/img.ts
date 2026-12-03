@@ -62,9 +62,15 @@ imgRouter.get("/:sig", async (c) => {
   const etag = generateETag(buf);
   if (c.req.header("If-None-Match") === etag) return c.body(null, 304);
 
-  return c.body(new Uint8Array(buf), 200, {
+  const headers: Record<string, string> = {
     "Content-Type": contentType,
     "Cache-Control": "public, max-age=31536000, immutable",
+    "X-Content-Type-Options": "nosniff",
     ETag: etag,
-  });
+  };
+  if (contentType === "image/svg+xml") {
+    headers["Content-Security-Policy"] = "default-src 'none'; sandbox";
+  }
+
+  return c.body(new Uint8Array(buf), 200, headers);
 });

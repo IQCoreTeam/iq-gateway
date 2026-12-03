@@ -150,8 +150,10 @@ viewRouter.get("/:txHash", async (c) => {
   if (chain.detectImageType(buf)) return c.redirect(`/img/${txHash}`, 302);
 
   const text = buf.toString("utf-8");
-  const proto = c.req.header("X-Forwarded-Proto") || "https";
-  const host = c.req.header("Host") || "localhost:3000";
+  const rawProto = c.req.header("X-Forwarded-Proto")?.trim().toLowerCase();
+  const proto = rawProto === "http" ? "http" : "https";
+  const rawHost = c.req.header("Host")?.trim() || "";
+  const host = /^[a-z0-9.\-:\[\]]+$/i.test(rawHost) ? rawHost : "localhost:3000";
   const basePath = process.env.BASE_PATH || "";
   const baseUrl = `${proto}://${host}${basePath}`;
   const explorerTxUrl = `${NETWORKS[network as NetworkMode].explorer}/tx/${txHash}`;

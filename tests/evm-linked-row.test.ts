@@ -14,15 +14,30 @@ afterEach(() => { for (const undo of restore.splice(0).reverse()) undo(); });
 for (const method of ["dbCodeIn", "dbInstructionCodeIn", "walletConnectionCodeIn"]) {
   test(`${method} reconstructs linked rows using the SDK`, async () => {
     const fragment = abi.getFunction(method)!;
-    const args = fragment.inputs.map(input => input.type === "bytes32" ? root : input.type === "address" ? "0x" + "12".repeat(20) : "");
-    args[2] = hash;
-    args[3] = '{"total_chunks":2}';
+    const args = fragment.inputs.map((input) => {
+      if (input.name === "onChainPath") return hash;
+      if (input.name === "metadata") return '{"total_chunks":2}';
+      if (input.type === "bytes32") return root;
+      if (input.type === "address") return "0x" + "12".repeat(20);
+      return "";
+    });
     const transaction = spyOn(JsonRpcProvider.prototype, "getTransaction").mockResolvedValue({
-      data: abi.encodeFunctionData(method, args), from: "0x" + "12".repeat(20), blockNumber: null,
+      to: reader.config.contractAddress,
+      data: abi.encodeFunctionData(method, args),
+      from: "0x" + "12".repeat(20),
+      blockNumber: null,
+    } as never);
+    const receipt = spyOn(JsonRpcProvider.prototype, "getTransactionReceipt").mockResolvedValue({
+      status: 1,
     } as never);
     const inventory = spyOn(iqlabs.reader, "readCodeIn").mockRejectedValue(new Error(`Unexpected function: ${method}`));
     const chunks = spyOn(iqlabs.reader, "readSendCodeChain").mockResolvedValue('{"body":"reconstructed media","type":"audio"}');
-    restore.push(() => transaction.mockRestore(), () => inventory.mockRestore(), () => chunks.mockRestore());
+    restore.push(
+      () => transaction.mockRestore(),
+      () => receipt.mockRestore(),
+      () => inventory.mockRestore(),
+      () => chunks.mockRestore(),
+    );
     const row = await reader.readSingleRow(hash);
     expect(row?.body).toBe("reconstructed media");
     expect(row?.__txHash).toBe(hash);
