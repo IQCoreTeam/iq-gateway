@@ -8,7 +8,7 @@ import { fetchSignatureIndex, readRowsBySignatures, fetchRecentSignatures, readM
 import { MemoryCache, TTL, getDiskCache, setDiskCache, deleteDiskCache, deduped } from "../cache";
 import { ingestRow } from "../cache/catalog-ingest";
 import { invalidateUserAssets } from "./user";
-import { isValidPublicKey } from "../utils";
+import { isValidPublicKey, readJsonBodyWithLimit } from "../utils";
 
 export const tableRouter = new Hono();
 
@@ -886,10 +886,13 @@ tableRouter.get("/:tablePda/slice", async (c) => {
 // same trick as the hardcoded /rows limit list below: cover the route default
 // (100), the max (500), and the common small pages.
 const THREADS_NOTIFY_LIMITS = [100, 500, 50, 20, 10, 5];
+const NOTIFY_MAX_BYTES = 64 * 1024;
 
 tableRouter.post("/:tablePda/notify", async (c) => {
   const tablePda = c.req.param("tablePda");
-  const body = await c.req.json().catch(() => null);
+  const parsed = await readJsonBodyWithLimit(c.req.raw, NOTIFY_MAX_BYTES);
+  if (parsed.tooLarge) return c.json({ error: "payload too large" }, 413, { Connection: "close" });
+  const body = parsed.body;
   const txSig = body?.txSignature;
   const signer = body?.signer;
 
