@@ -1,16 +1,17 @@
-// /cache/* — public read-only cache APIs. EVM port: replaces sns cache with
-// ens cache, drops site/site-file cache types.
+// /cache/* EVM port - reuses hardened snapshot builder and SnapshotLifecycleController.
 
 import { Hono } from "hono";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
-import { lstat, open, realpath, rename, stat } from "node:fs/promises";
+import { lstat, open, realpath, rename, rm, stat } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
 import { checkAdminAuth } from "../admin";
+import { buildSnapshotStage } from "../cache-snapshot";
 import { metaCache, imageCache, userStateCache } from "../../cache/memory";
 import { ensCache, ensInflight } from "../../chain/evm/ens";
 import { rowsCache, indexCache, sliceCache, inflight as tableInflight } from "./table";
+import { SnapshotLifecycleController, SNAPSHOT_MIN_BUSY_TIMEOUT_MS } from "../../verified/cache";
 
 const CACHE_DIR = process.env.CACHE_DIR || "./cache";
 const CACHE_ROOT = resolve(CACHE_DIR);
@@ -25,6 +26,7 @@ const CACHE_TYPES = [
   "meta",
   "img",
   "rows",
+  "index",
   "user",
   "render",
   "view",
@@ -33,6 +35,7 @@ const CACHE_TYPES = [
 ] as const;
 
 export const cacheRouter = new Hono();
+const snapshotCtrl = new SnapshotLifecycleController();
 
 type CacheType = typeof CACHE_TYPES[number];
 
@@ -54,7 +57,9 @@ function dbPath(): string { return join(CACHE_DIR, "cache.db"); }
 function openReadonlyDb(): Database | null {
   const p = dbPath();
   if (!existsSync(p)) return null;
-  return new Database(p, { readonly: true });
+  const db = new Database(p, { readonly: true });
+  db.run(`PRAGMA busy_timeout = ${SNAPSHOT_MIN_BUSY_TIMEOUT_MS}`);
+  return db;
 }
 function parseLimit(raw: string | undefined): number {
   const n = Number(raw);
@@ -76,7 +81,6 @@ function isSearchQueryTooLong(raw: string | undefined): boolean { return !!raw &
 function isCacheType(raw: string | undefined): raw is CacheType {
   return !!raw && (CACHE_TYPES as readonly string[]).includes(raw);
 }
-
 function toBase64Url(raw: string): string {
   return Buffer.from(raw, "utf8").toString("base64")
     .replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
@@ -121,8 +125,8 @@ async function realCacheRoot(): Promise<string | null> {
 async function resolveCandidatePath(path: string): Promise<string | null> {
   if (!isInsideCacheDir(path)) return null;
   try {
-    const stat = await lstat(path);
-    if (!stat.isFile()) return null;
+    const st = await lstat(path);
+    if (!st.isFile()) return null;
     const [root, real] = await Promise.all([realCacheRoot(), realpath(path)]);
     if (!root || !isInsideRoot(root, real)) return null;
     return real;
@@ -149,7 +153,7 @@ function publicEntry(row: CacheRow) {
 }
 function contentTypeFor(row: CacheRow): string {
   if (row.type === "img") return "application/octet-stream";
-  if (["meta", "rows", "user", "signer-index", "ens"].includes(row.type)) return "application/json";
+  if (["meta", "rows", "index", "user", "signer-index", "ens"].includes(row.type)) return "application/json";
   if (["render", "view"].includes(row.type)) return "application/octet-stream";
   return "application/octet-stream";
 }
@@ -172,13 +176,13 @@ function summarizeValue(value: unknown, previewBytes = PREVIEW_BYTES) {
 async function previewForPath(path: string) {
   const file = await open(path, "r");
   try {
-    const stat = await file.stat();
-    const length = Math.min(stat.size, PREVIEW_BYTES);
+    const st = await file.stat();
+    const length = Math.min(st.size, PREVIEW_BYTES);
     const buffer = Buffer.alloc(length);
     await file.read(buffer, 0, length, 0);
-    const truncated = stat.size > length;
-    if (buffer.includes(0)) return { kind: "binary", bytes: stat.size, truncated };
-    return { ...summarizeText(buffer.toString("utf8"), truncated), bytes: stat.size };
+    const truncated = st.size > length;
+    if (buffer.includes(0)) return { kind: "binary", bytes: st.size, truncated };
+    return { ...summarizeText(buffer.toString("utf8"), truncated), bytes: st.size };
   } finally { await file.close(); }
 }
 function rowByEncodedId(encodedId: string): CacheRow | null {
@@ -191,12 +195,6 @@ function rowByEncodedId(encodedId: string): CacheRow | null {
       "SELECT key, type, path, size, created_at, last_accessed FROM cache_entries WHERE key = ?",
     ).get(key) ?? null;
   } finally { db.close(); }
-}
-async function runShell(script: string): Promise<{ exitCode: number; stderr: string }> {
-  const proc = Bun.spawn(["sh", "-c", script], { stdout: "pipe", stderr: "pipe" });
-  const exitCode = await proc.exited;
-  const stderr = exitCode === 0 ? "" : await new Response(proc.stderr).text();
-  return { exitCode, stderr };
 }
 function hasExplorerSearchIndex(): boolean {
   const db = openReadonlyDb();
@@ -211,15 +209,18 @@ function hasExplorerSearchIndex(): boolean {
 cacheRouter.get("/info", (c) => {
   const db = openReadonlyDb();
   if (!db) return c.json({ entries: 0, totalSize: 0, byType: {} });
-  const total = db.query<{ n: number; bytes: number }, []>(
-    "SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes FROM cache_entries",
-  ).get();
-  const byType: Record<string, { entries: number; bytes: number }> = {};
-  for (const row of db.query<{ type: string; n: number; bytes: number }, []>(
-    "SELECT type, COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes FROM cache_entries GROUP BY type ORDER BY n DESC",
-  ).all()) byType[row.type] = { entries: row.n, bytes: row.bytes };
-  db.close();
-  return c.json({ entries: total?.n ?? 0, totalSize: total?.bytes ?? 0, byType });
+  try {
+    const total = db.query<{ n: number; bytes: number }, []>(
+      "SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes FROM cache_entries",
+    ).get();
+    const byType: Record<string, { entries: number; bytes: number }> = {};
+    for (const row of db.query<{ type: string; n: number; bytes: number }, []>(
+      "SELECT type, COUNT(*) AS n, COALESCE(SUM(size), 0) AS bytes FROM cache_entries GROUP BY type ORDER BY n DESC",
+    ).all()) byType[row.type] = { entries: row.n, bytes: row.bytes };
+    return c.json({ entries: total?.n ?? 0, totalSize: total?.bytes ?? 0, byType });
+  } finally {
+    db.close();
+  }
 });
 
 cacheRouter.get("/entries", (c) => {
@@ -307,7 +308,7 @@ const memoryCaches = {
 };
 type MemoryCacheName = keyof typeof memoryCaches;
 function isMemoryCacheName(raw: string | undefined): raw is MemoryCacheName {
-  return !!raw && raw in memoryCaches;
+  return !!raw && Object.prototype.hasOwnProperty.call(memoryCaches, raw);
 }
 
 cacheRouter.get("/memory", (c) => {
@@ -359,50 +360,65 @@ cacheRouter.get("/memory", (c) => {
   });
 });
 
-// ─── Shared snapshot builder ─────────────────────────────────────────────────
-// Stages blobs + a VACUUM-INTO cache.db into a tmp dir. Caller owns cleanup.
-
-async function buildSnapshotStage(): Promise<{ stage: string } | { error: string }> {
-  const tag = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  const stage = `/tmp/cache-snapshot-${tag}`;
-
-  const setup = await runShell([
-    "set -e",
-    `mkdir -p ${stage}`,
-    `cd ${CACHE_DIR}`,
-    // Exclude live WAL/SHM and backups/ (to avoid recursive packing)
-    `find . -mindepth 1 -maxdepth 1 -not -name 'cache.db' -not -name 'cache.db-shm' -not -name 'cache.db-wal' -not -name 'backups' -exec cp -r {} ${stage}/ \\;`,
-  ].join(" && "));
-  if (setup.exitCode !== 0) {
-    await runShell(`rm -rf ${stage}`);
-    return { error: setup.stderr };
-  }
-
-  const liveDb = dbPath();
-  if (existsSync(liveDb)) {
-    try {
-      const db = new Database(liveDb, { readonly: true });
-      const stageDb = join(stage, "cache.db").replace(/'/g, "''");
-      db.run(`VACUUM INTO '${stageDb}'`);
-      db.close();
-    } catch (e) {
-      console.error("[cache] VACUUM INTO failed, copying live db as-is:", e);
-      await runShell(`cp ${liveDb} ${join(stage, "cache.db")}`);
-    }
-  }
-  return { stage };
+function isSnapshotAuthorized(authHeader: string | undefined): boolean {
+  if (process.env.PUBLIC_SNAPSHOT_ENABLED === "true") return true;
+  return checkAdminAuth(authHeader);
 }
 
 cacheRouter.get("/snapshot", async (c) => {
-  const built = await buildSnapshotStage();
-  if ("error" in built) return c.json({ error: "snapshot setup failed", stderr: built.error }, 500);
+  const authorized = isSnapshotAuthorized(c.req.header("authorization"));
+  const acquired = snapshotCtrl.tryBegin(authorized, SNAPSHOT_MIN_BUSY_TIMEOUT_MS);
+  if (!acquired.ok) {
+    if (acquired.reason === "unauthorized") return c.json({ error: "unauthorized" }, 401);
+    return c.json({ error: "snapshot already in progress" }, 429);
+  }
 
-  const tar = Bun.spawn(
-    ["sh", "-c", `cd ${built.stage} && tar -czf - . ; status=$? ; rm -rf ${built.stage} ; exit $status`],
-    { stdout: "pipe", stderr: "pipe" },
-  );
+  const built = await buildSnapshotStage(CACHE_DIR);
+  if ("error" in built) {
+    snapshotCtrl.markVacuumFailed();
+    return c.json({ error: built.error }, built.status);
+  }
 
-  return new Response(tar.stdout, {
+  snapshotCtrl.markVacuumComplete();
+  const stage = built.stage;
+  const tar = Bun.spawn(["tar", "-czf", "-", "-C", stage, "."], {
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+
+  let cleaned = false;
+  const cleanup = async () => {
+    if (cleaned) return;
+    cleaned = true;
+    try { tar.kill(); } catch {}
+    await tar.exited.catch(() => {});
+    await rm(stage, { recursive: true, force: true }).catch(() => {});
+    snapshotCtrl.complete();
+  };
+
+  const rawReader = tar.stdout.getReader();
+  const bodyStream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await rawReader.read();
+        if (done) {
+          await cleanup();
+          controller.close();
+          return;
+        }
+        controller.enqueue(value);
+      } catch (err) {
+        await cleanup();
+        controller.error(err);
+      }
+    },
+    async cancel() {
+      try { await rawReader.cancel(); } catch {}
+      await cleanup();
+    },
+  });
+
+  return new Response(bodyStream, {
     headers: {
       "content-type": "application/gzip",
       "content-disposition": 'attachment; filename="cache-snapshot.tar.gz"',
@@ -410,10 +426,6 @@ cacheRouter.get("/snapshot", async (c) => {
     },
   });
 });
-
-// ─── POST /cache/backup — admin-only, writes snapshot to PV ─────────────────
-// Atomic rename so a crashed backup never leaves a half-written file.
-// Mutex prevents concurrent backups racing on the same .tmp path.
 
 const BACKUP_DIR = resolve(process.env.BACKUP_DIR || join(CACHE_DIR, "backups"));
 const BACKUP_FILE = join(BACKUP_DIR, "latest.tar.gz");
@@ -425,26 +437,29 @@ cacheRouter.post("/backup", async (c) => {
   }
   if (backupRunning) return c.json({ error: "backup already in progress" }, 409);
   backupRunning = true;
+  let stage: string | null = null;
+  const tmp = `${BACKUP_FILE}.tmp`;
   try {
     mkdirSync(BACKUP_DIR, { recursive: true });
-    const built = await buildSnapshotStage();
-    if ("error" in built) return c.json({ error: "snapshot setup failed", stderr: built.error }, 500);
+    const built = await buildSnapshotStage(CACHE_DIR);
+    if ("error" in built) return c.json({ error: built.error }, built.status);
+    stage = built.stage;
 
-    const tmp = `${BACKUP_FILE}.tmp`;
-    const tar = Bun.spawn(
-      ["sh", "-c", `cd ${built.stage} && tar -czf ${tmp} . ; status=$? ; rm -rf ${built.stage} ; exit $status`],
-      { stdout: "pipe", stderr: "pipe" },
-    );
+    const tar = Bun.spawn(["tar", "-czf", tmp, "-C", stage, "."], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
     const exit = await tar.exited;
     if (exit !== 0) {
       const stderr = await new Response(tar.stderr).text();
+      await rm(tmp, { force: true }).catch(() => {});
       return c.json({ error: "tar failed", stderr }, 500);
     }
     await rename(tmp, BACKUP_FILE);
     const info = await stat(BACKUP_FILE);
-    console.log(`[cache] backup written: ${BACKUP_FILE} (${info.size} bytes)`);
     return c.json({ ok: true, path: BACKUP_FILE, size: info.size, mtime: info.mtimeMs });
   } finally {
+    if (stage) await rm(stage, { recursive: true, force: true }).catch(() => {});
     backupRunning = false;
   }
 });

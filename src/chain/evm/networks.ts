@@ -1,5 +1,5 @@
-// Network registry — mirrors iq-ethereum-sdk's NETWORKS but lifted here
-// so the gateway can validate config without importing SDK internals.
+// Network registry - mirrors iq-ethereum-sdk's NETWORKS so the gateway can
+// validate config without importing SDK internals.
 
 export type NetworkMode = "sepolia" | "monad" | "monadTestnet" | "robinhood";
 
@@ -33,8 +33,6 @@ export const NETWORKS: Record<NetworkMode, NetworkConfig> = {
     currency: "MON",
     explorer: "https://testnet.monadexplorer.com",
   },
-  // Robinhood Chain mainnet (Arbitrum-stack L2, ETH gas). No testnet contract
-  // is deployed yet; rehearse on monadTestnet/sepolia instead.
   robinhood: {
     chainId: 4663,
     defaultRpc: "https://rpc.mainnet.chain.robinhood.com",
@@ -45,5 +43,5 @@ export const NETWORKS: Record<NetworkMode, NetworkConfig> = {
 };
 
 export function isNetworkMode(s: string | undefined): s is NetworkMode {
-  return !!s && s in NETWORKS;
+  return typeof s === "string" && Object.prototype.hasOwnProperty.call(NETWORKS, s);
 }

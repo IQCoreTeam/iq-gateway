@@ -1,6 +1,9 @@
 import { Hono } from "hono";
 import { readAsset, decodeAssetData, generateETag } from "../chain/solana";
 import { MemoryCache, TTL, getDiskCache, setDiskCache } from "../cache";
+import { isSafePath } from "../site-hosts";
+import { isValidSolanaSignature } from "../utils";
+import { evaluateSiteFileResponse } from "../verified/sites";
 
 export const siteRouter = new Hono();
 
@@ -76,7 +79,9 @@ const MIME_TYPES: Record<string, string> = {
 
 function getMimeType(path: string): string {
   const ext = path.split(".").pop()?.toLowerCase() ?? "";
-  return MIME_TYPES[ext] ?? "application/octet-stream";
+  return Object.prototype.hasOwnProperty.call(MIME_TYPES, ext)
+    ? MIME_TYPES[ext]
+    : "application/octet-stream";
 }
 
 async function fetchManifest(sig: string): Promise<Manifest> {
@@ -205,20 +210,40 @@ export function buildFileResponse(
   range?: string | null,
 ): Response {
   const mime = getMimeType(filePath);
-  const isImmutable = !filePath.endsWith(".html") && !filePath.endsWith(".htm");
+  const wantRange = Boolean(range);
+  const parsed = parseRange(range ?? undefined, buf.length);
+  const spec = evaluateSiteFileResponse({
+    mime,
+    wantRange,
+    rangeStart: parsed ? parsed.start : buf.length,
+    rangeEnd: parsed ? parsed.end : buf.length,
+    assetSize: buf.length,
+    manifestVersion: 1,
+  });
+
+  if (spec.status === 416) {
+    return new Response(null, {
+      status: 416,
+      headers: {
+        "Content-Range": `bytes */${buf.length}`,
+        "Accept-Ranges": "bytes",
+        "Cache-Control": spec.cacheControl,
+        "Access-Control-Allow-Origin": "*",
+        "X-Content-Type-Options": "nosniff",
+      },
+    });
+  }
+
   const headers: Record<string, string> = {
     "Content-Type": mime,
-    "Cache-Control": isImmutable
-      ? "public, max-age=31536000, immutable"
-      : "public, max-age=300",
+    "Cache-Control": spec.cacheControl,
     "Access-Control-Allow-Origin": "*",
-    // Advertise range support so iOS Safari will stream <video>/<audio> sources.
-    // Without this, mobile Safari refuses to play media served as a plain 200.
     "Accept-Ranges": "bytes",
+    "X-Content-Type-Options": "nosniff",
+    ...(spec.cspHeader ? { "Content-Security-Policy": spec.cspHeader } : {}),
     ETag: generateETag(buf),
   };
 
-  const parsed = parseRange(range ?? undefined, buf.length);
   if (parsed) {
     const { start, end } = parsed;
     const slice = buf.subarray(start, end + 1);
@@ -233,7 +258,7 @@ export function resolveFile(manifest: Manifest, filePath: string): string | null
   let p = filePath;
   if (!p || p === "/") p = manifest.indexPath;
   if (p.startsWith("/")) p = p.slice(1);
-  return manifest.files[p] ?? null;
+  return Object.prototype.hasOwnProperty.call(manifest.files, p) ? manifest.files[p] : null;
 }
 
 // Request-scoped helper. No globals. Each call serves files from the manifest
@@ -316,7 +341,7 @@ export async function serveManifestPath(input: {
 // having to parse the two raw manifest formats themselves.
 siteRouter.get("/:sig/manifest", async (c) => {
   const sig = c.req.param("sig");
-  if (sig.length < 80) return c.text("invalid manifest signature", 400);
+  if (!isValidSolanaSignature(sig)) return c.text("invalid manifest signature", 400);
   try {
     const manifest = await fetchManifest(sig);
     return c.json({ manifestSig: sig, ...manifest });
@@ -330,15 +355,17 @@ siteRouter.get("/:sig/manifest", async (c) => {
 
 // GET /site/:manifestSig          -> serves index
 // GET /site/:manifestSig/*path    -> serves file at path
-// SPA fallback on miss matches the legacy behavior.
 siteRouter.get("/:sig{.+}", async (c) => {
   const raw = c.req.param("sig");
   const slashIdx = raw.indexOf("/");
   const manifestSig = slashIdx > 0 ? raw.slice(0, slashIdx) : raw;
   const filePath = slashIdx > 0 ? raw.slice(slashIdx + 1) : "";
 
-  if (manifestSig.length < 80) {
+  if (!isValidSolanaSignature(manifestSig)) {
     return c.text("invalid manifest signature", 400);
+  }
+  if (!isSafePath(filePath)) {
+    return c.text("unsafe path", 400);
   }
 
   const response = await serveManifestPath({
@@ -354,5 +381,5 @@ siteRouter.get("/:sig{.+}", async (c) => {
   const headers: Record<string, string> = {};
   response.headers.forEach((v, k) => { headers[k] = v; });
   const body = await response.arrayBuffer();
-  return c.body(body, response.status as 200 | 206, headers);
+  return c.body(body, response.status as 200 | 206 | 416, headers);
 });

@@ -5,6 +5,7 @@ import { escapeMarkup } from "./render";
 import { isTxHash } from "../../utils";
 import type { EvmEnv } from "../../chain/wrappers";
 import { NETWORKS, type NetworkMode } from "../../chain/evm/networks";
+import { evaluateViewProto, sanitizeHostHeader, VIEW_STRICT_CSP } from "../../verified/sites";
 
 export const viewRouter = new Hono<EvmEnv>();
 
@@ -30,10 +31,10 @@ export function renderHtmlPage(text: string, txHash: string, baseUrl: string, ex
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>IQLabs — ${escapeMarkup(short)}</title>
+<title>IQLabs - ${escapeMarkup(short)}</title>
 <meta property="og:title" content="IQLabs Inscription"/>
 <meta property="og:description" content="${escapeMarkup(text.slice(0, 200))}"/>
-<meta property="og:image" content="${baseUrl}/render/${txHash}"/>
+<meta property="og:image" content="${escapeMarkup(baseUrl)}/render/${escapeMarkup(txHash)}"/>
 <style>
 * { margin:0; padding:0; box-sizing:border-box; }
 body {
@@ -150,11 +151,11 @@ viewRouter.get("/:txHash", async (c) => {
   if (chain.detectImageType(buf)) return c.redirect(`/img/${txHash}`, 302);
 
   const text = buf.toString("utf-8");
-  const proto = c.req.header("X-Forwarded-Proto") || "https";
-  const host = c.req.header("Host") || "localhost:3000";
+  const proto = evaluateViewProto(c.req.header("X-Forwarded-Proto"));
+  const host = sanitizeHostHeader(c.req.header("Host"), "localhost:3000");
   const basePath = process.env.BASE_PATH || "";
   const baseUrl = `${proto}://${host}${basePath}`;
-  const explorerTxUrl = `${NETWORKS[network as NetworkMode].explorer}/tx/${txHash}`;
+  const explorerTxUrl = escapeMarkup(`${NETWORKS[network as NetworkMode].explorer}/tx/${encodeURIComponent(txHash)}`);
   const html = renderHtmlPage(text, txHash, baseUrl, explorerTxUrl);
 
   const etag = chain.generateETag(html);
@@ -162,6 +163,8 @@ viewRouter.get("/:txHash", async (c) => {
 
   return c.html(html, 200, {
     "Cache-Control": "public, max-age=300, must-revalidate",
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": VIEW_STRICT_CSP,
     ETag: etag,
   });
 });

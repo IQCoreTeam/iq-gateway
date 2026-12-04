@@ -48,7 +48,6 @@ mock.module("../src/chain/solana", () => ({
   isHeliusEnabled: () => false,
   HELIUS_RPC: null,
   heliusGetTransactionsForAddress: async () => [],
-  getSignerSigs: async () => [],
   readTableMeta: async () => null,
   getTableMetaCached: async () => null,
 }));

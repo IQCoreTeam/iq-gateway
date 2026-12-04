@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { MemoryCache, userStateCache, TTL, getDiskCache, setDiskCache, deduped } from "../../cache";
+import { MemoryCache, userStateCache, TTL, getDiskCache, setDiskCache, deleteDiskCache, deduped } from "../../cache";
 import { isEvmAddress } from "../../utils";
 import type { EvmEnv } from "../../chain/wrappers";
 
@@ -9,11 +9,32 @@ const assetsCache = new MemoryCache<string>(200);
 const ASSETS_TTL = 2 * 60 * 1000;
 const inflight = new Map<string, Promise<string>>();
 
-export function invalidateUserAssets(addr: string) {
+const trackedAssetDiskKeys = new Map<string, Set<string>>();
+
+export function invalidateUserAssets(addr: string, network?: string) {
   const lower = addr.toLowerCase();
+  const nets = new Set<string>(network ? [network] : ["sepolia", "monad", "monadTestnet", "robinhood"]);
   for (const key of assetsCache.keys()) {
-    // keys are `${network}:assets:${lower}:...` — match the addr across networks.
-    if (key.includes(`assets:${lower}:`)) assetsCache.delete(key);
+    if (key.includes(`assets:${lower}:`)) {
+      assetsCache.delete(key);
+      const colon = key.indexOf(":");
+      if (colon > 0) {
+        const net = key.slice(0, colon);
+        const dk = key.slice(colon + 1);
+        deleteDiskCache("user", dk, net).catch(() => {});
+      }
+    }
+  }
+  for (const net of nets) {
+    const tk = `${net}:${lower}`;
+    const tracked = trackedAssetDiskKeys.get(tk);
+    if (tracked) {
+      for (const dk of tracked) deleteDiskCache("user", dk, net).catch(() => {});
+      trackedAssetDiskKeys.delete(tk);
+    }
+    for (const limit of [20, 50, 100]) {
+      deleteDiskCache("user", `assets:${lower}:${limit}:`, net).catch(() => {});
+    }
   }
 }
 
@@ -27,6 +48,10 @@ userRouter.get("/:address/assets", async (c) => {
   const before = c.req.query("before");
   const diskKey = `assets:${lower}:${limit}:${before || ""}`;
   const cacheKey = `${network}:${diskKey}`;
+  const tk = `${network}:${lower}`;
+  let tracked = trackedAssetDiskKeys.get(tk);
+  if (!tracked) { tracked = new Set(); trackedAssetDiskKeys.set(tk, tracked); }
+  tracked.add(diskKey);
 
   const mem = assetsCache.get(cacheKey);
   if (mem) return c.json(JSON.parse(mem));

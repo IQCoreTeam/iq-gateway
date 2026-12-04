@@ -1,48 +1,44 @@
-// EVM reader — thin caching wrapper around iq-ethereum-sdk + ethers.
-//
-// All gateway HTTP routes call into this module instead of the SDK directly,
-// so we get one place for rate limiting, retry/fallback, and metrics.
-//
-// Multi-chain: `createEvmReader(network, rpc)` builds an independent reader bound
-// to one EVM network (its own provider). The wrapper map (chain/wrappers.ts)
-// builds one per configured network so a single process can serve sepolia +
-// monad + monadTestnet at once. The module-level exports delegate to a default
-// instance for back-compat (boot-time IQ_CHAIN=evm single-network path).
-//
-// SDK GLOBAL HAZARD: iqlabs keeps the active network/RPC in a package-level
-// global (iqlabs.setNetwork). Two instances for different networks calling the
-// SDK concurrently would clobber each other's global. So every SDK-touching job
-// runs under a process-wide mutex (withSdkLock) that does setNetwork+call as one
-// unit. Pure provider reads use the instance's own provider and don't need it,
-// but for simplicity the whole retry job runs under the lock when it may touch
-// the SDK. Per-call SDK context (no global) is the later optimization that lifts
-// this serialization — see PR #11 thread.
+// EVM reader - thin caching wrapper around iq-ethereum-sdk + ethers.
+// Verifies contract address, receipt status, chainId, blockHash consistency,
+// named ABI fields, and (for table writes) DbCodeInEvent log / table ownership.
 
-import { JsonRpcProvider, isAddress, formatEther } from "ethers";
+import { JsonRpcProvider, isAddress, formatEther, id as keccakId } from "ethers";
 import { createHash } from "node:crypto";
 import iqlabs from "@iqlabs-official/ethereum-sdk";
 import { NetworkMode, NETWORKS, isNetworkMode } from "./networks";
 import { isAlchemyEnabled, alchemyRpcUrl } from "./alchemy";
 import { recordSignerSig } from "./signer-index";
 import { enqueueRpc, getQueueStats, type Priority } from "../rpc-queue";
+import { evaluateReadOutcome, getEvmCodeInArgIndices } from "../../verified/chain";
 
 type Row = Record<string, unknown>;
 
-// ─── Process-wide SDK mutex ──────────────────────────────────────────────────
-// Serializes setNetwork+SDK-call across all EVM instances so the package global
-// is never mid-swapped. A promise chain is enough (single-threaded event loop).
+export class EvmVerificationError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "EvmVerificationError";
+    this.code = code;
+  }
+}
+
+export interface EvmTableTarget {
+  dbRootId: string;
+  tableName: string;
+}
+
+// Process-wide SDK mutex (will be lifted to per-network isolation in Commit 3).
 let sdkChain: Promise<unknown> = Promise.resolve();
 function withSdkLock<T>(network: NetworkMode, rpc: string, fn: () => Promise<T>): Promise<T> {
   const run = sdkChain.then(async () => {
     iqlabs.setNetwork(network, rpc);
     return fn();
   });
-  // Keep the chain alive even if this job rejects.
   sdkChain = run.then(() => undefined, () => undefined);
   return run as Promise<T>;
 }
 
-// ─── Pure helpers (chain-agnostic; no network/provider) ──────────────────────
+// Pure helpers (chain-agnostic; no network/provider)
 
 export function generateETag(content: string | Buffer): string {
   return `"${createHash("sha256").update(content).digest("hex").slice(0, 16)}"`;
@@ -66,11 +62,36 @@ export function detectImageType(buf: Buffer): string | null {
   if (buf[0] === 0xff && buf[1] === 0xd8) return "image/jpeg";
   if (buf[0] === 0x47 && buf[1] === 0x49) return "image/gif";
   if (buf.length > 10 && buf[8] === 0x57 && buf[9] === 0x45) return "image/webp";
-  // SVG is text, not magic-byte detectable — sniff the leading <?xml / <svg
-  // (allowing a BOM or whitespace) so it isn't served as image/png and broken.
-  const head = buf.subarray(0, 256).toString("utf8").replace(/^﻿/, "").trimStart();
+  const head = buf.subarray(0, 256).toString("utf8").replace(/^\uFEFF/, "").trimStart();
   if (/^<(\?xml|svg[\s>])/i.test(head) && /<svg[\s>]/i.test(head)) return "image/svg+xml";
   return null;
+}
+
+function toBytes32Seed(value: string): string {
+  if (/^0x[0-9a-fA-F]{64}$/.test(value)) return value.toLowerCase();
+  return keccakId(value).toLowerCase();
+}
+
+function extractCodeInCalldataFields(parsed: { name: string; args: any }): {
+  onChainPath: string;
+  metadata: string;
+} {
+  const { onChainPathIdx, dataIdx } = getEvmCodeInArgIndices(parsed.name);
+  const namedPath = parsed.args?.onChainPath;
+  const namedMeta = parsed.args?.metadata;
+  const onChainPath =
+    typeof namedPath === "string"
+      ? namedPath
+      : onChainPathIdx >= 0 && typeof parsed.args?.[onChainPathIdx] === "string"
+        ? parsed.args[onChainPathIdx]
+        : "";
+  const metadata =
+    typeof namedMeta === "string"
+      ? namedMeta
+      : dataIdx >= 0 && typeof parsed.args?.[dataIdx] === "string"
+        ? parsed.args[dataIdx]
+        : "";
+  return { onChainPath, metadata };
 }
 
 function formatRow(
@@ -80,6 +101,7 @@ function formatRow(
   signer?: string,
   blockTime?: number,
   blockNumber?: number | null,
+  network = "sepolia",
 ): Row {
   const metaStr = typeof metadata === "string" ? metadata : metadata ? JSON.stringify(metadata) : "";
   let row: Row;
@@ -99,15 +121,12 @@ function formatRow(
   if (signer) row.__signer = signer;
   if (typeof blockTime === "number") row.__blockTime = blockTime;
   if (typeof blockNumber === "number") row.__blockNumber = blockNumber;
-  if (signer) recordSignerSig(signer, txHash);
+  if (signer) recordSignerSig(signer, txHash, network);
   return row;
 }
 
-// ─── Per-network reader instance ─────────────────────────────────────────────
+const DB_CODE_FNS = new Set(["dbCodeIn", "dbInstructionCodeIn", "walletConnectionCodeIn"]);
 
-// Return type is inferred from the factory below (so SDK return shapes flow
-// through to callers exactly as the old module-level exports did) and published
-// as `EvmReader` after the definition.
 export function createEvmReader(network: NetworkMode, rpcOverride?: string) {
   const config = NETWORKS[network];
   const primaryRpc = alchemyRpcUrl(network) || rpcOverride || config.defaultRpc;
@@ -117,7 +136,6 @@ export function createEvmReader(network: NetworkMode, rpcOverride?: string) {
   let primary = true;
   const metrics = { totalCalls: 0, errors: 0, fallbacks: 0 };
 
-  // Runs fn inside: rpc-queue admission → SDK mutex (setNetwork) → retry loop.
   async function withRetry<T>(fn: () => Promise<T>, maxRetries = 2, priority: Priority = "interactive"): Promise<T> {
     metrics.totalCalls++;
     return enqueueRpc(priority, () =>
@@ -126,17 +144,22 @@ export function createEvmReader(network: NetworkMode, rpcOverride?: string) {
           try {
             return await fn();
           } catch (e) {
+            if (e instanceof EvmVerificationError) throw e;
             const msg = e instanceof Error ? e.message : String(e);
             if ((msg.includes("429") || msg.includes("rate") || msg.includes("Too Many")) && i < maxRetries) {
               const delay = 1000 * 2 ** i;
               console.warn(`[evm:${network}] 429/rate-limited, retry ${i + 1}/${maxRetries} after ${delay}ms`);
-              await new Promise(r => setTimeout(r, delay));
+              await new Promise((r) => setTimeout(r, delay));
               continue;
             }
-            if (primary && i === 0 && (
-              msg.includes("fetch failed") || msg.includes("ECONNREFUSED") ||
-              msg.includes("503") || msg.includes("could not detect network")
-            )) {
+            if (
+              primary &&
+              i === 0 &&
+              (msg.includes("fetch failed") ||
+                msg.includes("ECONNREFUSED") ||
+                msg.includes("503") ||
+                msg.includes("could not detect network"))
+            ) {
               metrics.fallbacks++;
               console.warn(`[evm:${network}] primary RPC failed (${msg}), trying fallback`);
               iqlabs.setNetwork(network, fallbackRpc);
@@ -158,6 +181,65 @@ export function createEvmReader(network: NetworkMode, rpcOverride?: string) {
     );
   }
 
+  async function verifyTxAndReceipt(
+    txHash: string,
+    tx: any,
+    requireMinedReceipt: boolean,
+  ): Promise<{ receipt: any | null; blockTime: number | undefined; blockNumber: number | null }> {
+    if (!tx.to || tx.to.toLowerCase() !== config.contractAddress.toLowerCase()) {
+      evaluateReadOutcome("evm", "failed", { evmFn: "dbCodeIn" });
+      throw new EvmVerificationError("wrong_contract", "transaction target does not match IQ contract");
+    }
+    if (tx.chainId !== undefined && tx.chainId !== null && BigInt(tx.chainId) !== 0n) {
+      if (BigInt(tx.chainId) !== BigInt(config.chainId)) {
+        evaluateReadOutcome("evm", "failed", { evmFn: "dbCodeIn" });
+        throw new EvmVerificationError("wrong_chain", "transaction chainId mismatch");
+      }
+    }
+
+    const receipt = await provider.getTransactionReceipt(txHash);
+    if (!receipt) {
+      if (requireMinedReceipt) {
+        throw new EvmVerificationError("missing_receipt", "transaction receipt not found");
+      }
+      const blockTime = tx.blockNumber ? (await provider.getBlock(tx.blockNumber))?.timestamp : undefined;
+      return { receipt: null, blockTime, blockNumber: tx.blockNumber ?? null };
+    }
+
+    if (receipt.status !== 1) {
+      evaluateReadOutcome("evm", "failed", { evmFn: "dbCodeIn" });
+      throw new EvmVerificationError("tx_reverted", "transaction reverted on chain");
+    }
+    if (tx.blockHash && receipt.blockHash && receipt.blockHash.toLowerCase() !== tx.blockHash.toLowerCase()) {
+      evaluateReadOutcome("evm", "failed", { evmFn: "dbCodeIn" });
+      throw new EvmVerificationError("block_hash_mismatch", "receipt blockHash does not match transaction blockHash");
+    }
+
+    let blockTime: number | undefined;
+    if (receipt.blockHash) {
+      const block = await provider.getBlock(receipt.blockHash);
+      if (!block) {
+        if (requireMinedReceipt) {
+          throw new EvmVerificationError("missing_block", "block unavailable for receipt blockHash");
+        }
+      } else {
+        blockTime = block.timestamp;
+      }
+    } else if (receipt.blockNumber ?? tx.blockNumber) {
+      const block = await provider.getBlock(receipt.blockNumber ?? tx.blockNumber);
+      if (!block && requireMinedReceipt) {
+        throw new EvmVerificationError("missing_block", "block unavailable for receipt blockNumber");
+      }
+      blockTime = block?.timestamp;
+    }
+
+    return {
+      receipt,
+      blockTime,
+      blockNumber: receipt.blockNumber ?? tx.blockNumber ?? null,
+    };
+  }
+
   return {
     network,
     config,
@@ -168,33 +250,28 @@ export function createEvmReader(network: NetworkMode, rpcOverride?: string) {
       return withRetry(async () => {
         const tx = await provider.getTransaction(txHash);
         if (!tx) throw new Error("transaction not found");
+        const { blockTime, blockNumber } = await verifyTxAndReceipt(txHash, tx, false);
         const signer = tx.from;
-        const blockTime = tx.blockNumber ? (await provider.getBlock(tx.blockNumber))?.timestamp : undefined;
-        const blockNumber = tx.blockNumber ?? null;
         try {
           const codeIn = await iqlabs.reader.readCodeIn(txHash);
+          evaluateReadOutcome("evm", "ok", { evmFn: "dbCodeIn" });
           return { data: codeIn.data, metadata: codeIn.metadata, signer, blockTime, blockNumber };
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           if (!msg.includes("Unexpected function")) throw err;
         }
-        const contract = iqlabs.contract.getContract(provider);
+        const contract = iqlabs.contract.getContract(provider, config.contractAddress);
         const parsed = contract.interface.parseTransaction({ data: tx.data });
         if (!parsed) throw new Error("unknown transaction type");
-        const DB_CODE_FNS = new Set(["dbCodeIn", "dbInstructionCodeIn", "walletConnectionCodeIn"]);
         if (!DB_CODE_FNS.has(parsed.name)) throw new Error(`Unexpected function: ${parsed.name}`);
-        const onChainPath: string = parsed.args[2] ?? "";
-        const data: string = parsed.args[3] ?? "";
-        if (onChainPath && onChainPath !== "" && onChainPath !== "0x") {
-          // Linked-list row (a chunked image/file whose header carries only the
-          // pointer, e.g. {"total_chunks":N}). Reassemble the chunk chain the
-          // same way readTableRows resolves each row (readSendCodeChain walks
-          // onChainPath to genesis), so single-asset endpoints (/img, /render)
-          // can serve a big multi-tx inscription, not just /table/.../rows.
+        const { onChainPath, metadata } = extractCodeInCalldataFields(parsed);
+        if (onChainPath && !iqlabs.reader.isEnd(onChainPath) && onChainPath !== "0x") {
           const full = await iqlabs.reader.readSendCodeChain(onChainPath);
+          evaluateReadOutcome("evm", "ok", { evmFn: parsed.name });
           return { data: full, metadata: {} as Record<string, string>, signer, blockTime, blockNumber };
         }
-        return { data, metadata: {} as Record<string, string>, signer, blockTime, blockNumber };
+        evaluateReadOutcome("evm", "ok", { evmFn: parsed.name });
+        return { data: metadata, metadata: {} as Record<string, string>, signer, blockTime, blockNumber };
       });
     },
 
@@ -238,39 +315,91 @@ export function createEvmReader(network: NetworkMode, rpcOverride?: string) {
           const signer = tx?.from;
           const blockNum = tx?.blockNumber;
           const blockTime = blockNum ? (await provider.getBlock(blockNum))?.timestamp : undefined;
-          rows.push(formatRow(e.txHash, e.data, null, signer, blockTime, blockNum));
+          rows.push(formatRow(e.txHash, e.data, null, signer, blockTime, blockNum, network));
         }
         return rows;
       });
     },
 
-    readSingleRow(txHash: string): Promise<Row | null> {
+    readSingleRow(txHash: string, table?: EvmTableTarget): Promise<Row | null> {
       return withRetry(async () => {
         const tx = await provider.getTransaction(txHash);
         if (!tx) return null;
+
+        const { receipt, blockTime, blockNumber } = await verifyTxAndReceipt(txHash, tx, Boolean(table));
         const signer = tx.from;
-        const blockTime = tx.blockNumber ? (await provider.getBlock(tx.blockNumber))?.timestamp : undefined;
+        const contract = iqlabs.contract.getContract(provider, config.contractAddress);
+
+        if (table) {
+          let parsed;
+          try {
+            parsed = contract.interface.parseTransaction({ data: tx.data });
+          } catch {
+            throw new EvmVerificationError("invalid_calldata", "unable to parse IQ contract calldata");
+          }
+          if (!parsed || (parsed.name !== "dbCodeIn" && parsed.name !== "dbInstructionCodeIn")) {
+            throw new EvmVerificationError("not_table_write", "transaction is not a table write");
+          }
+          const expectedRoot = toBytes32Seed(table.dbRootId);
+          const expectedSeed = toBytes32Seed(table.tableName);
+          const actualRoot = String(parsed.args.dbRootId ?? "").toLowerCase();
+          const actualSeed = String(parsed.args.tableSeed ?? "").toLowerCase();
+          if (actualRoot !== expectedRoot || actualSeed !== expectedSeed) {
+            throw new EvmVerificationError("wrong_table", "transaction does not belong to target table");
+          }
+
+          // For dbCodeIn, also verify DbCodeInEvent receipt log when logs are available
+          // (fail closed if receipt has no matching DbCodeInEvent emitted by the IQ contract).
+          if (parsed.name === "dbCodeIn" && receipt) {
+            const logs = Array.isArray(receipt.logs) ? receipt.logs : [];
+            const emitted = logs.some((log: any) => {
+              if (!log?.address || log.address.toLowerCase() !== config.contractAddress.toLowerCase()) return false;
+              try {
+                const ev = contract.interface.parseLog(log);
+                return (
+                  ev?.name === "DbCodeInEvent" &&
+                  String(ev.args.dbRootId ?? "").toLowerCase() === expectedRoot &&
+                  String(ev.args.tableSeed ?? "").toLowerCase() === expectedSeed &&
+                  (!tx.from || String(ev.args.user ?? "").toLowerCase() === tx.from.toLowerCase())
+                );
+              } catch {
+                return false;
+              }
+            });
+            if (!emitted) {
+              throw new EvmVerificationError("missing_event", "receipt missing matching DbCodeInEvent log");
+            }
+          }
+
+          const { onChainPath, metadata } = extractCodeInCalldataFields(parsed);
+          const data = iqlabs.reader.isEnd(onChainPath)
+            ? metadata
+            : await iqlabs.reader.readSendCodeChain(onChainPath);
+          evaluateReadOutcome("evm", "ok", { evmFn: parsed.name });
+          return formatRow(txHash, data, null, signer, blockTime, blockNumber, network);
+        }
+
         try {
           const codeIn = await iqlabs.reader.readCodeIn(txHash);
-          return formatRow(txHash, codeIn.data, codeIn.metadata, signer, blockTime, tx.blockNumber);
+          evaluateReadOutcome("evm", "ok", { evmFn: "dbCodeIn" });
+          return formatRow(txHash, codeIn.data, codeIn.metadata, signer, blockTime, blockNumber, network);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           if (!msg.includes("Unexpected function")) throw err;
         }
         let parsed;
         try {
-          const contract = iqlabs.contract.getContract(provider);
           parsed = contract.interface.parseTransaction({ data: tx.data });
         } catch {
           return null;
         }
-        if (!parsed || !["dbCodeIn", "dbInstructionCodeIn", "walletConnectionCodeIn"].includes(parsed.name)) return null;
-        const onChainPath: string = parsed.args[2] ?? "";
-        const metadata: string = parsed.args[3] ?? "";
+        if (!parsed || !DB_CODE_FNS.has(parsed.name)) return null;
+        const { onChainPath, metadata } = extractCodeInCalldataFields(parsed);
         const data = iqlabs.reader.isEnd(onChainPath)
           ? metadata
           : await iqlabs.reader.readSendCodeChain(onChainPath);
-        return formatRow(txHash, data, null, signer, blockTime, tx.blockNumber);
+        evaluateReadOutcome("evm", "ok", { evmFn: parsed.name });
+        return formatRow(txHash, data, null, signer, blockTime, blockNumber, network);
       });
     },
 
@@ -284,13 +413,7 @@ export function createEvmReader(network: NetworkMode, rpcOverride?: string) {
   };
 }
 
-/** A per-network EVM reader (the inferred shape of createEvmReader's result). */
 export type EvmReader = ReturnType<typeof createEvmReader>;
-
-// ─── Default instance + back-compat module exports ───────────────────────────
-// Import-safe: in Solana mode this module may be imported by the chain barrel,
-// so we must NOT throw at top level. Falls back to "sepolia" shape so consts
-// stay defined; strict validation lives in initEvm().
 
 const ENV_NETWORK = process.env.IQETH_NETWORK;
 export const NETWORK: NetworkMode = isNetworkMode(ENV_NETWORK) ? ENV_NETWORK : "sepolia";
@@ -298,8 +421,6 @@ export const NETWORK_CONFIG = NETWORKS[NETWORK];
 
 let _default: EvmReader = createEvmReader(NETWORK, process.env.IQETH_RPC_ENDPOINT);
 
-/** Boot-time EVM wiring for the single-network (IQ_CHAIN=evm) path. Validates
- *  IQETH_NETWORK strictly and (re)builds the default instance. */
 export function initEvm(): void {
   if (!isNetworkMode(ENV_NETWORK)) {
     throw new Error(
@@ -309,7 +430,7 @@ export function initEvm(): void {
   }
   _default = createEvmReader(ENV_NETWORK, process.env.IQETH_RPC_ENDPOINT);
   if (isAlchemyEnabled()) {
-    console.log("[reader] Alchemy enabled — using batched provider + higher limits");
+    console.log("[reader] Alchemy enabled - using batched provider + higher limits");
   }
 }
 
@@ -324,7 +445,7 @@ export function readConnection(d: string, a: string, b: string) { return _defaul
 export function getTablelistFromRoot(d: string) { return _default.getTablelistFromRoot(d); }
 export function fetchTableMeta(d: string, t: string) { return _default.fetchTableMeta(d, t); }
 export function readTableRows(d: string, t: string, o?: { limit?: number }) { return _default.readTableRows(d, t, o); }
-export function readSingleRow(txHash: string) { return _default.readSingleRow(txHash); }
+export function readSingleRow(txHash: string, table?: EvmTableTarget) { return _default.readSingleRow(txHash, table); }
 export function getNativeBalance(address: string) { return _default.getNativeBalance(address); }
 
 export { iqlabs };

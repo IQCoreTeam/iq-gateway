@@ -17,7 +17,9 @@ import {
 } from "../../cache/row-index";
 import { scheduleTableBackfill } from "../../chain/evm/log-index";
 import { invalidateUserAssets } from "./user";
-import { isTxHash, isEvmAddress } from "../../utils";
+import { isTxHash, isEvmAddress, isFreshParam, readJsonBodyWithLimit } from "../../utils";
+import { EvmVerificationError } from "../../chain/evm/reader";
+import { evaluateNotifyProof } from "../../verified/ingest";
 import type { EvmEnv, EvmWrapper } from "../../chain/wrappers";
 
 export const tableRouter = new Hono<EvmEnv>();
@@ -199,7 +201,19 @@ async function hydrateIndexedRows(
     if (e.row_json) {
       try { return JSON.parse(e.row_json) as Row; } catch { return null; }
     }
-    const row = await chain.readSingleRow(e.tx_hash).catch(() => null);
+    let row: Row | null;
+    try {
+      row = await chain.readSingleRow(e.tx_hash);
+    } catch (err) {
+      if (err instanceof EvmVerificationError) {
+        await recordRows([{
+          network, dbroot: dbRootId, tableName, txHash: e.tx_hash,
+          rowJson: "null",
+        }]).catch(() => {});
+      }
+      // Transient RPC error: never write "null" sentinel to evm_row_index!
+      return null;
+    }
     await recordRows([{
       network, dbroot: dbRootId, tableName, txHash: e.tx_hash,
       rowJson: row ? JSON.stringify(row) : "null",
@@ -347,7 +361,7 @@ tableRouter.get("/:dbRootId/:tableName/rows", async (c) => {
   const network = c.get("network");
   const limit = Math.min(Number(c.req.query("limit")) || 50, 100);
   const before = c.req.query("before") || undefined;
-  const fresh = c.req.query("fresh") === "true";
+  const fresh = isFreshParam(c.req.query("fresh"));
 
   const key = cacheKey(network, dbRootId, tableName, String(limit), before || "");
   const isHead = !before;
@@ -390,6 +404,10 @@ tableRouter.get("/:dbRootId/:tableName/rows", async (c) => {
     const message = e instanceof Error ? e.message : "unknown error";
     if (message.includes("Table not found") || message.includes("DbRoot not found")) {
       return c.json({ error: "table not found", dbRootId, tableName }, 404);
+    }
+    if (fresh) {
+      console.warn(`[table] fresh read failed for ${dbRootId}/${tableName}:`, message);
+      return c.json({ error: "fresh table read unavailable", dbRootId, tableName }, 503);
     }
     const stale = await getDiskCache("rows", key, network);
     if (stale) {
@@ -570,7 +588,7 @@ tableRouter.get("/:dbRootId/:tableName/index", async (c) => {
       const txHashes = page.map((r) => r.tx_hash);
       const json = JSON.stringify({ dbRootId, tableName, txHashes, total: txHashes.length });
       indexCache.set(key, json, INDEX_TTL);
-      setDiskCache("rows", key, json, network).catch(() => {});
+      setDiskCache("index", key, json, network).catch(() => {});
       return json;
     }
     const rows = await chain.readTableRows(dbRootId, tableName, { limit: INDEX_MAX_ROWS });
@@ -578,14 +596,14 @@ tableRouter.get("/:dbRootId/:tableName/index", async (c) => {
     const txHashes = rows.map((r) => (r as { __txHash?: string }).__txHash).filter(Boolean);
     const json = JSON.stringify({ dbRootId, tableName, txHashes, total: txHashes.length });
     indexCache.set(key, json, INDEX_TTL);
-    setDiskCache("rows", key, json, network).catch(() => {});
+    setDiskCache("index", key, json, network).catch(() => {});
     return json;
   }
 
   const mem = indexCache.get(key);
   if (mem) return c.json({ ...JSON.parse(mem), cached: true });
 
-  const disk = await getDiskCache("rows", key, network);
+  const disk = await getDiskCache("index", key, network);
   if (disk) {
     const json = disk.toString("utf8");
     indexCache.set(key, json, INDEX_TTL);
@@ -644,7 +662,17 @@ tableRouter.get("/:dbRootId/:tableName/slice", async (c) => {
     }
 
     for (const h of uncached) {
-      const row = await chain.readSingleRow(h).catch(() => null);
+      let row: Row | null;
+      try {
+        row = await chain.readSingleRow(h, { dbRootId, tableName });
+      } catch (err) {
+        if (err instanceof EvmVerificationError) {
+          // Verified foreign/reverted tx: never record in evm_row_index.
+          continue;
+        }
+        // Transient RPC error: never negative-cache "null".
+        continue;
+      }
       const rowKey = cacheKey(network, "row", h);
       if (row) {
         const rowJson = JSON.stringify(row);
@@ -698,17 +726,38 @@ tableRouter.post("/:dbRootId/:tableName/notify", async (c) => {
   const tableName = c.req.param("tableName");
   const chain = c.get("chain");
   const network = c.get("network");
-  const body = await c.req.json().catch(() => null);
-  const txHash: string | undefined = body?.txHash || body?.txSignature;
-  const signer: string | undefined = body?.signer;
-
-  if (typeof signer === "string" && isEvmAddress(signer)) invalidateUserAssets(signer);
+  const parsedBody = await readJsonBodyWithLimit<{ txHash?: unknown; txSignature?: unknown; signer?: unknown }>(c.req.raw);
+  if (!parsedBody.ok) {
+    return c.json({ error: parsedBody.error }, parsedBody.status);
+  }
+  const body = parsedBody.body;
+  const txHash = (typeof body.txHash === "string" ? body.txHash : typeof body.txSignature === "string" ? body.txSignature : undefined);
+  const signer = typeof body.signer === "string" ? body.signer : undefined;
 
   if (!txHash || !isTxHash(txHash)) return c.json({ error: "valid txHash required" }, 400);
 
-  // /notify is unauthenticated: the row is always decoded from chain and any
-  // `row` in the body is ignored.
-  const row = await chain.readSingleRow(txHash).catch(() => null);
+  // /notify is unauthenticated: verify contract, receipt.status === 1, chainId,
+  // blockHash, DbCodeInEvent log, and (dbRootId, tableName) ownership before indexing.
+  let row: Row | null = null;
+  try {
+    row = await chain.readSingleRow(txHash, { dbRootId, tableName });
+  } catch (err) {
+    if (err instanceof EvmVerificationError) {
+      const proof = evaluateNotifyProof({
+        chain: "evm",
+        bodyBytes: parsedBody.bytes,
+        txFound: true,
+        receiptSucceeded: err.code !== "tx_reverted" && err.code !== "missing_receipt",
+        contractMatched: err.code !== "wrong_contract" && err.code !== "wrong_chain",
+        tableMatched: err.code !== "wrong_table" && err.code !== "missing_event" && err.code !== "not_table_write",
+      });
+      return c.json({ error: err.message, code: err.code }, proof.status as 400);
+    }
+    row = null;
+  }
+
+  // Defer user-asset invalidation until after tx verification passes.
+  if (signer && isEvmAddress(signer)) invalidateUserAssets(signer, network);
 
   if (!row) {
     invalidateThreads(network, dbRootId, tableName);

@@ -1,6 +1,6 @@
-import { Connection, PublicKey } from "@solana/web3.js";
+import { Connection, PublicKey, type VersionedTransactionResponse } from "@solana/web3.js";
 import { BorshInstructionCoder } from "@coral-xyz/anchor";
-import iqlabs from "@iqlabs-official/solana-sdk";
+import iqlabs, { contract } from "@iqlabs-official/solana-sdk";
 import { createHash } from "node:crypto";
 import bs58 from "bs58";
 import {
@@ -11,23 +11,28 @@ import {
   heliusBatchGetTransactions,
 } from "./helius";
 import { enqueueRpc, getQueueStats, getQueueConfig, type Priority } from "../rpc-queue";
+import { recordSignerSig } from "./signer-index";
+import { isSolanaId } from "../../utils";
+import { evaluateReadOutcome } from "../../verified/chain";
 
 const PRIMARY_RPC = HELIUS_RPC || process.env.SOLANA_RPC_ENDPOINT || "https://api.mainnet-beta.solana.com";
 const FALLBACK_RPC = process.env.SOLANA_RPC_ENDPOINT || "https://api.mainnet-beta.solana.com";
 
 iqlabs.setRpcUrl(PRIMARY_RPC);
 let solConnection = new Connection(PRIMARY_RPC);
-const assetReadRps = process.env.SOLANA_ASSET_READ_RPS === undefined
-  ? undefined : Number(process.env.SOLANA_ASSET_READ_RPS);
+const assetReadRps =
+  process.env.SOLANA_ASSET_READ_RPS === undefined
+    ? undefined
+    : Number(process.env.SOLANA_ASSET_READ_RPS);
 if (assetReadRps !== undefined && (!Number.isFinite(assetReadRps) || assetReadRps <= 0)) {
   throw new Error("SOLANA_ASSET_READ_RPS must be positive");
 }
 
 if (isHeliusEnabled()) {
-  console.log("[reader] Helius RPC enabled — using batch transactions + enhanced endpoints");
+  console.log("[reader] Helius RPC enabled - using batch transactions + enhanced endpoints");
 }
 
-// ─── RPC metrics ─────────────────────────────────────────────────────────────
+// RPC metrics
 
 const metrics = {
   totalCalls: 0,
@@ -44,13 +49,6 @@ export function getRpcMetrics() {
     queue: getQueueStats(),
   };
 }
-
-// ─── Queue + retry wrapper ───────────────────────────────────────────────────
-//
-// Every call goes through the in-process queue (src/chain/rpc-queue.ts). The
-// retry logic stays here — it's about RPC failure modes, not scheduling, so it
-// runs inside the job after admission. 429 backoffs voluntarily yield the slot
-// before retrying so a struggling key doesn't hog concurrency.
 
 async function withRetry<T>(
   fn: () => Promise<T>,
@@ -69,11 +67,17 @@ async function withRetry<T>(
           metrics.rateLimited++;
           const delay = 1000 * 2 ** i;
           console.warn(`[reader] 429 rate-limited, retry ${i + 1}/${maxRetries} after ${delay}ms`);
-          await new Promise(r => setTimeout(r, delay));
+          await new Promise((r) => setTimeout(r, delay));
           continue;
         }
 
-        if (i === 0 && (msg.includes("fetch failed") || msg.includes("ECONNREFUSED") || msg.includes("503") || msg.includes("max usage reached"))) {
+        if (
+          i === 0 &&
+          (msg.includes("fetch failed") ||
+            msg.includes("ECONNREFUSED") ||
+            msg.includes("503") ||
+            msg.includes("max usage reached"))
+        ) {
           metrics.fallbacks++;
           console.warn(`[reader] Primary RPC failed (${msg}), trying fallback`);
           iqlabs.setRpcUrl(FALLBACK_RPC);
@@ -94,21 +98,21 @@ async function withRetry<T>(
   });
 }
 
-// ─── Public API ──────────────────────────────────────────────────────────────
+// Pure helpers
 
 export function generateETag(content: string | Buffer): string {
   return `"${createHash("sha256").update(content).digest("hex").slice(0, 16)}"`;
 }
 
 export function decodeAssetData(data: string, metadata?: string): Buffer {
-  // IQ Git explicitly stores blob contents as base64, including tiny files.
-  // Keep the legacy heuristic for assets without that format marker.
   let iqGitBlob = false;
   if (metadata) {
     try {
       const parsed = JSON.parse(metadata);
-      iqGitBlob = parsed.filetype === "application/octet-stream" &&
-        typeof parsed.filename === "string" && parsed.filename.startsWith("iqgit-blob:");
+      iqGitBlob =
+        parsed.filetype === "application/octet-stream" &&
+        typeof parsed.filename === "string" &&
+        parsed.filename.startsWith("iqgit-blob:");
     } catch { /* Older assets may not have JSON metadata. */ }
   }
   if (iqGitBlob) {
@@ -131,24 +135,72 @@ export function detectImageType(buf: Buffer): string | null {
   if (buf[0] === 0xff && buf[1] === 0xd8) return "image/jpeg";
   if (buf[0] === 0x47 && buf[1] === 0x49) return "image/gif";
   if (buf.length > 10 && buf[8] === 0x57 && buf[9] === 0x45) return "image/webp";
-  // SVG is text, not magic-byte detectable — sniff the leading <?xml / <svg
-  // (allowing a BOM or whitespace) so it isn't served as image/png and broken.
-  const head = buf.subarray(0, 256).toString("utf8").replace(/^﻿/, "").trimStart();
+  const head = buf.subarray(0, 256).toString("utf8").replace(/^\uFEFF/, "").trimStart();
   if (/^<(\?xml|svg[\s>])/i.test(head) && /<svg[\s>]/i.test(head)) return "image/svg+xml";
   return null;
+}
+
+function toBase58Key(k: any): string {
+  if (typeof k === "string") return k;
+  if (k && typeof k.toBase58 === "function") return k.toBase58();
+  if (k?.pubkey) return toBase58Key(k.pubkey);
+  return String(k ?? "");
+}
+
+/** Collect all static + ALT loaded account keys from a web3.js or raw JSON tx
+ *  without ever crashing on versioned v0/v1 transactions using ALTs. */
+export function collectAccountKeys(tx: any): string[] {
+  const msg = tx?.transaction?.message;
+  if (!msg) return [];
+  if (typeof msg.getAccountKeys === "function") {
+    try {
+      const keys = msg.getAccountKeys({ accountKeysFromLookups: tx.meta?.loadedAddresses });
+      const out: string[] = [];
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys.get(i);
+        if (k) out.push(k.toBase58());
+      }
+      if (out.length > 0) return out;
+    } catch {
+      // Fallback to static + loadedAddresses below when lookups are absent
+    }
+  }
+  const baseKeys: any[] = msg.staticAccountKeys ?? msg.accountKeys ?? [];
+  const out = baseKeys.map(toBase58Key).filter(Boolean);
+  for (const k of tx.meta?.loadedAddresses?.writable ?? []) out.push(toBase58Key(k));
+  for (const k of tx.meta?.loadedAddresses?.readonly ?? []) out.push(toBase58Key(k));
+  return out;
+}
+
+function isTxFailed(tx: any): boolean {
+  return tx?.meta?.err !== null && tx?.meta?.err !== undefined;
 }
 
 export async function readAsset(txSig: string) {
   const tx = await withRetry(() =>
     solConnection.getTransaction(txSig, { maxSupportedTransactionVersion: 1 }),
   );
-  if (!tx) throw new Error("transaction not found");
+  if (!tx) {
+    evaluateReadOutcome("solana", "missing");
+    throw new Error("transaction not found");
+  }
+  if (isTxFailed(tx)) {
+    evaluateReadOutcome("solana", "failed");
+    throw new Error("transaction failed on chain");
+  }
 
-  const result = await iqlabs.reader.readUserInventoryCodeInFromTx(tx,
-    assetReadRps === undefined ? undefined : {
-      maxRps: assetReadRps, maxConcurrency: getQueueConfig().concurrency,
-    });
-  const signer = tx.transaction.message.getAccountKeys().get(0)?.toBase58();
+  const result = await iqlabs.reader.readUserInventoryCodeInFromTx(
+    tx,
+    assetReadRps === undefined
+      ? undefined
+      : { maxRps: assetReadRps, maxConcurrency: getQueueConfig().concurrency },
+  );
+  const accountKeys = collectAccountKeys(tx);
+  const signer = accountKeys[0];
+  evaluateReadOutcome("solana", "ok", {
+    isVersionedV0: tx.version === 0,
+    altLookupsProvided: Boolean(tx.meta?.loadedAddresses) || tx.version !== 0,
+  });
 
   return {
     ...result,
@@ -171,7 +223,7 @@ export async function readUserState(userPubkey: string) {
 }
 
 export async function fetchUserConnections(userPubkey: string) {
-  return withRetry(() => iqlabs.reader.fetchUserConnections(userPubkey, { speed: 'medium' }));
+  return withRetry(() => iqlabs.reader.fetchUserConnections(userPubkey, { speed: "medium" }));
 }
 
 export async function fetchRecentSignatures(
@@ -190,10 +242,13 @@ export async function fetchRecentSignatures(
   }
 
   return withRetry(async () => {
-    const sigs = await solConnection.getSignaturesForAddress(
-      new PublicKey(tablePda), { limit, ...(before && { before }) },
-    );
-    return sigs.map((s: { signature: string }) => s.signature);
+    const sigs = await solConnection.getSignaturesForAddress(new PublicKey(tablePda), {
+      limit,
+      ...(before && { before }),
+    });
+    return sigs
+      .filter((s: { err?: unknown }) => s.err === null || s.err === undefined)
+      .map((s: { signature: string }) => s.signature);
   });
 }
 
@@ -211,32 +266,20 @@ function formatRow(
   } else {
     let parsed: unknown;
     try { parsed = JSON.parse(data); } catch {}
-    row = parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? { ...(parsed as Record<string, unknown>), __txSignature: sig }
-      : { signature: sig, metadata, data };
+    row =
+      parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? { ...(parsed as Record<string, unknown>), __txSignature: sig }
+        : { signature: sig, metadata, data };
   }
   if (signer) row.__signer = signer;
   if (typeof blockTime === "number") row.__blockTime = blockTime;
-  // Truth from the contract: empty string = inline (metadata-only), non-empty
-  // = linked-list head or session pda. Caller may omit (undefined) when the
-  // decode path didn't expose it.
   if (typeof onChainPath === "string") row.__onChainPath = onChainPath;
-  // Index the signer→sig mapping here so every formatted row gets recorded
-  // regardless of which decode path produced it. Cheap (memory + disk).
   if (signer) recordSignerSig(signer, sig);
   return row;
 }
 
-/**
- * Extracts fee-payer + block time from a Helius raw tx JSON (no web3.js classes).
- * Used by both decodeRawTxRow and readMultipleRows' fallback path so the two
- * decoders share one normalization.
- */
 function extractRawTxMeta(raw: any): { signer?: string; blockTime?: number; accountKeys: string[] } {
-  const msg = raw?.transaction?.message;
-  const accountKeys: string[] = msg?.accountKeys
-    ? (typeof msg.accountKeys[0] === "string" ? msg.accountKeys : msg.accountKeys.map((k: any) => k.pubkey ?? k))
-    : [];
+  const accountKeys = collectAccountKeys(raw);
   return {
     signer: accountKeys[0],
     blockTime: typeof raw?.blockTime === "number" ? raw.blockTime : undefined,
@@ -244,27 +287,97 @@ function extractRawTxMeta(raw: any): { signer?: string; blockTime?: number; acco
   };
 }
 
+/**
+ * Fetch a single transaction for /notify validation (meta.err and table-PDA
+ * membership) and return the fetched VersionedTransactionResponse so
+ * readSingleRow can decode it directly without a second getTransaction call.
+ * Returns undefined for non-Solana test signatures, { found: false } if the
+ * RPC cannot serve the tx yet, or { found: true, ... } when present.
+ */
+export async function readOuterNotifyTx(txSig: string): Promise<
+  | undefined
+  | { found: false }
+  | {
+      found: true;
+      tx: VersionedTransactionResponse;
+      err: unknown;
+      accountKeys: string[];
+      signer?: string;
+      blockTime?: number;
+    }
+> {
+  if (!isSolanaId(txSig) || txSig.length < 80) return undefined;
+  return withRetry(async () => {
+    const tx = await solConnection.getTransaction(txSig, {
+      maxSupportedTransactionVersion: 1,
+      commitment: "confirmed",
+    });
+    if (!tx) return { found: false as const };
+    const accountKeys = collectAccountKeys(tx);
+    return {
+      found: true as const,
+      tx,
+      err: tx.meta?.err ?? null,
+      accountKeys,
+      signer: accountKeys[0],
+      blockTime: typeof tx.blockTime === "number" ? tx.blockTime : undefined,
+    };
+  });
+}
+
 export async function readSingleRow(
   sig: string,
-  preloaded?: { signer?: string; blockTime?: number; onChainPath?: string },
+  preloaded?: {
+    signer?: string;
+    blockTime?: number;
+    onChainPath?: string;
+    tx?: VersionedTransactionResponse;
+  },
 ): Promise<Record<string, unknown> | null> {
   return withRetry(async () => {
     try {
-      // Skip getTransaction when the caller already pulled signer+blockTime from
-      // a Helius raw tx — kills one redundant RPC on the Helius-succeeded-but-
-      // undecodable path (see readMultipleRows fallback).
-      const needTx = !preloaded || preloaded.signer === undefined || preloaded.blockTime === undefined;
-      const [codeIn, tx] = await Promise.all([
-        iqlabs.reader.readCodeIn(sig),
-        needTx ? solConnection.getTransaction(sig, { maxSupportedTransactionVersion: 1 }) : Promise.resolve(null),
-      ]);
-      const signer = preloaded?.signer ?? tx?.transaction.message.getAccountKeys().get(0)?.toBase58();
-      const blockTime = preloaded?.blockTime ?? (tx?.blockTime ?? undefined);
+      const readOpts =
+        assetReadRps === undefined
+          ? undefined
+          : { maxRps: assetReadRps, maxConcurrency: getQueueConfig().concurrency };
+      if (preloaded?.tx) {
+        if (isTxFailed(preloaded.tx)) {
+          evaluateReadOutcome("solana", "failed");
+          return null;
+        }
+        const codeIn = await iqlabs.reader.readUserInventoryCodeInFromTx(preloaded.tx, readOpts);
+        const keys = collectAccountKeys(preloaded.tx);
+        const signer = preloaded.signer ?? keys[0];
+        const blockTime =
+          preloaded.blockTime ?? (typeof preloaded.tx.blockTime === "number" ? preloaded.tx.blockTime : undefined);
+        evaluateReadOutcome("solana", "ok");
+        return formatRow(sig, codeIn.data, codeIn.metadata, signer, blockTime, preloaded.onChainPath);
+      }
+
+      const tx = await solConnection.getTransaction(sig, { maxSupportedTransactionVersion: 1 });
+      if (!tx) {
+        evaluateReadOutcome("solana", "missing");
+        return null;
+      }
+      if (isTxFailed(tx)) {
+        evaluateReadOutcome("solana", "failed");
+        return null;
+      }
+      const codeIn = await iqlabs.reader.readUserInventoryCodeInFromTx(tx, readOpts);
+      const keys = collectAccountKeys(tx);
+      const signer = preloaded?.signer ?? keys[0];
+      const blockTime = preloaded?.blockTime ?? (typeof tx.blockTime === "number" ? tx.blockTime : undefined);
+      evaluateReadOutcome("solana", "ok", {
+        isVersionedV0: tx.version === 0,
+        altLookupsProvided: Boolean(tx.meta?.loadedAddresses) || tx.version !== 0,
+      });
       return formatRow(sig, codeIn.data, codeIn.metadata, signer, blockTime, preloaded?.onChainPath);
     } catch (err) {
       if (err instanceof Error && err.message.includes("instruction not found")) {
+        evaluateReadOutcome("solana", "missing");
         return null;
       }
+      evaluateReadOutcome("solana", "transient");
       throw err;
     }
   });
@@ -273,23 +386,25 @@ export async function readSingleRow(
 // Decode code_in instructions from raw Helius batch JSON (no web3.js class methods).
 
 const PROGRAM_ID_B58 = "9KLLchQVJpGkw4jPuUmnvqESdR7mtNCYr3qS4iQLabs";
-import { contract } from "@iqlabs-official/solana-sdk";
-import { recordSignerSig } from "./signer-index";
 const instructionCoder = new BorshInstructionCoder(contract.IQ_IDL);
 const CODE_IN_NAMES = new Set([
-  "user_inventory_code_in", "user_inventory_code_in_for_free",
-  "db_code_in", "db_instruction_code_in", "wallet_connection_code_in",
+  "user_inventory_code_in",
+  "user_inventory_code_in_for_free",
+  "db_code_in",
+  "db_instruction_code_in",
+  "wallet_connection_code_in",
 ]);
 
-// Returns the decoded row when the fast path can handle it, otherwise returns
-// the onChainPath we observed so the SDK fallback can stamp it on the result.
-// onChainPath = undefined means "not a recognized code_in instruction at all".
-function decodeRawTxRow(
+export function decodeRawTxRow(
   sig: string,
   raw: any,
   meta: { signer?: string; blockTime?: number; accountKeys: string[] },
-): { row: Record<string, unknown> | null; onChainPath?: string } {
+): { row: Record<string, unknown> | null; onChainPath?: string; failed?: boolean } {
   if (!raw?.transaction?.message) return { row: null };
+  if (isTxFailed(raw)) {
+    evaluateReadOutcome("solana", "failed");
+    return { row: null, failed: true };
+  }
   const { signer, blockTime, accountKeys } = meta;
   const msg = raw.transaction.message;
   const ixs: Array<{ programIdIndex: number; data: string }> =
@@ -297,15 +412,18 @@ function decodeRawTxRow(
 
   for (const ix of ixs) {
     if (accountKeys[ix.programIdIndex] !== PROGRAM_ID_B58) continue;
-    const decoded = instructionCoder.decode(Buffer.from(bs58.decode(ix.data)));
+    let decoded: ReturnType<typeof instructionCoder.decode> = null;
+    try {
+      decoded = instructionCoder.decode(Buffer.from(bs58.decode(ix.data)));
+    } catch {
+      continue;
+    }
     if (!decoded || !CODE_IN_NAMES.has(decoded.name)) continue;
 
     const d = decoded.data as { on_chain_path?: string; metadata?: string };
     const onChainPath = d.on_chain_path ?? "";
     const metadata = d.metadata ?? "";
 
-    // Session/linked-list posts need full SDK decode — but we've already
-    // observed onChainPath, so pass it back so the fallback can include it.
     if (onChainPath.length > 0) return { row: null, onChainPath };
 
     try {
@@ -324,8 +442,6 @@ export async function fetchSignatureIndex(
   tablePda: string,
   maxSignatures = 10000,
 ): Promise<string[]> {
-  // Heavy: paginates getSignaturesForAddress up to maxSignatures. Per-page
-  // queue priority is "background" so it can't crowd out live row reads.
   if (isHeliusEnabled()) {
     try {
       metrics.heliusCalls++;
@@ -341,11 +457,25 @@ export async function fetchSignatureIndex(
 
 export async function readRowsBySignatures(
   signatures: string[],
-  tablePda?: string,
+  _tablePda?: string,
 ): Promise<Array<Record<string, unknown>>> {
-  return withRetry(() => iqlabs.reader.readTableRows(tablePda ?? signatures[0], { signatures }));
+  if (signatures.length === 0) return [];
+  const map = await readMultipleRows(signatures);
+  const rows: Array<Record<string, unknown>> = [];
+  for (const sig of signatures) {
+    const row = map.get(sig);
+    if (row) rows.push(row);
+  }
+  return rows;
 }
 
+/**
+ * Batch-decode rows for a list of signatures.
+ * 3-state semantics:
+ *   - Map has sig -> Row: confirmed row decoded
+ *   - Map has sig -> null: confirmed non-row or failed on-chain tx (safe to negative-cache)
+ *   - Map omits sig: transient RPC error (MUST NOT be negative-cached!)
+ */
 export async function readMultipleRows(
   signatures: string[],
 ): Promise<Map<string, Record<string, unknown> | null>> {
@@ -353,11 +483,6 @@ export async function readMultipleRows(
   if (signatures.length === 0) return results;
 
   const needsFullDecode: string[] = [];
-
-  // Keeps the Helius raw tx for sigs that couldn't fast-decode, so the
-  // SDK fallback can reuse signer+blockTime instead of refetching the tx.
-  // Also carries onChainPath when we observed it during fast-decode — the
-  // SDK fallback can't recover it from readCodeIn alone.
   const preloadMap = new Map<string, { signer?: string; blockTime?: number; onChainPath?: string }>();
 
   if (isHeliusEnabled()) {
@@ -367,25 +492,33 @@ export async function readMultipleRows(
       const txMap = await heliusBatchGetTransactions(signatures, "background");
       for (const sig of signatures) {
         const raw = txMap.get(sig);
-        if (!raw) { results.set(sig, null); continue; }
+        if (!raw) {
+          results.set(sig, null);
+          continue;
+        }
+        if (isTxFailed(raw)) {
+          evaluateReadOutcome("solana", "failed");
+          results.set(sig, null);
+          continue;
+        }
         const meta = extractRawTxMeta(raw);
-        const { row, onChainPath } = decodeRawTxRow(sig, raw, meta);
-        if (row) {
+        const { row, onChainPath, failed } = decodeRawTxRow(sig, raw, meta);
+        if (failed) {
+          results.set(sig, null);
+        } else if (row) {
           results.set(sig, row);
         } else {
-          // null = non-row tx or session/linked-list — try full SDK decode
           preloadMap.set(sig, { signer: meta.signer, blockTime: meta.blockTime, onChainPath });
           needsFullDecode.push(sig);
         }
       }
     } catch {
-      needsFullDecode.push(...signatures.filter(s => !results.has(s)));
+      needsFullDecode.push(...signatures.filter((s) => !results.has(s)));
     }
   } else {
     needsFullDecode.push(...signatures);
   }
 
-  // Fall back to readSingleRow for anything the batch couldn't decode
   const CONCURRENCY = isHeliusEnabled() ? 20 : 5;
   for (let i = 0; i < needsFullDecode.length; i += CONCURRENCY) {
     const chunk = needsFullDecode.slice(i, i + CONCURRENCY);
@@ -397,7 +530,8 @@ export async function readMultipleRows(
       if (r.status === "fulfilled") {
         results.set(r.value.sig, r.value.row);
       } else {
-        results.set(chunk[j], null);
+        // Transient RPC error: omit from map so callers do NOT pin "null" for 24h.
+        evaluateReadOutcome("solana", "transient");
       }
     }
   }
@@ -405,12 +539,6 @@ export async function readMultipleRows(
   return results;
 }
 
-/**
- * A code-in feed row is JSON shaped like {"kind","body","who"}. Parse that
- * envelope out of decoded inscription bytes. Returns null for raw bytes or
- * non-record JSON (e.g. NFT metadata), so callers fall back. One source of
- * truth for the envelope shape, shared by the /img and /view routes.
- */
 export interface CodeInRecord { kind?: string; body?: string; who?: string; [k: string]: unknown; }
 export function parseRecord(buf: Buffer): CodeInRecord | null {
   if (!/^\s*\{/.test(buf.subarray(0, 64).toString("utf8"))) return null;

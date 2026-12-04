@@ -4,6 +4,8 @@ import { isPreformattedText } from "../inscription-layout";
 import { RENDER_REVISION, SOLANA_INTERNET_LOGO } from "../branding";
 import { imageCache, TTL, getDiskCache, setDiskCache } from "../cache";
 import { escapeMarkup } from "./render";
+import { isValidSolanaSignature } from "../utils";
+import { evaluateViewProto, sanitizeHostHeader, VIEW_STRICT_CSP } from "../verified/sites";
 
 export const viewRouter = new Hono();
 
@@ -26,22 +28,36 @@ function safeDataUrl(s: string, media: RegExp, maxLen = 6_000_000): boolean {
 interface Screen { kind: string; size: string; who: string; top: boolean; html: string; }
 
 const imgScreen = (baseUrl: string, sig: string): string =>
-  `<img class="v-img" alt="inscribed image" src="${baseUrl}/img/${sig}">`;
+  `<img class="v-img" alt="inscribed image" src="${escapeMarkup(baseUrl)}/img/${escapeMarkup(sig)}">`;
 
 function audioScreen(body: string, who: string): string {
   const player = safeDataUrl(body, /^data:audio\/[a-z0-9.+-]+;base64,[a-z0-9+/]+=*$/i)
-    ? `<audio controls preload="none" style="width:100%;margin-top:14px" src="${body}"></audio>`
+    ? `<audio controls preload="none" style="width:100%;margin-top:14px" src="${escapeMarkup(body)}"></audio>`
     : `<div class="dim" style="margin-top:14px">audio body unavailable on this rpc</div>`;
   return `<div class="deck"><div class="cover">no cover</div><div><div>on-chain audio</div><div class="dim">${escapeMarkup(who)}</div>${player}</div></div>`;
 }
 
+const BLOCKED_FILE_MIMES = new Set(["text/html", "application/xhtml+xml", "image/svg+xml", "text/javascript", "application/javascript"]);
+
+function safeDecodeFileName(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
 function fileScreen(body: string): string {
-  const name = /;name=([^;,]+)/i.exec(body)?.[1] || "inscribed file";
-  const mime = /^data:([^;,]+)/i.exec(body)?.[1] || "application/octet-stream";
-  const dl = safeDataUrl(body, /^data:[^,]+;base64,[a-z0-9+/]+=*$/i)
-    ? `<a class="key" download="${escapeMarkup(decodeURIComponent(name))}" href="${body}">DOWNLOAD FILE</a>`
-    : `<div class="dim">file too large to preview, view on explorer</div>`;
-  return `<div class="v-file"><div>${escapeMarkup(decodeURIComponent(name))}</div><div class="dim">${escapeMarkup(mime)}</div>${dl}</div>`;
+  const rawName = /;name=([^;,]+)/i.exec(body)?.[1] || "inscribed file";
+  const decodedName = safeDecodeFileName(rawName);
+  const mime = (/^data:([^;,]+)/i.exec(body)?.[1] || "application/octet-stream").toLowerCase();
+  const allowedDataHref =
+    !BLOCKED_FILE_MIMES.has(mime) &&
+    safeDataUrl(body, /^data:[a-z0-9.+/-]+(?:;[^,]+)*;base64,[a-z0-9+/]+=*$/i);
+  const dl = allowedDataHref
+    ? `<a class="key" download="${escapeMarkup(decodedName)}" href="${escapeMarkup(body)}">DOWNLOAD FILE</a>`
+    : `<div class="dim">file download disabled or too large to preview</div>`;
+  return `<div class="v-file"><div>${escapeMarkup(decodedName)}</div><div class="dim">${escapeMarkup(mime)}</div>${dl}</div>`;
 }
 
 function tokenScreen(body: string): string {
@@ -105,21 +121,23 @@ function screenFor(sig: string, baseUrl: string, buf: Buffer): Screen {
 // ── the console shell (one template, content slots in) ───────────────────────
 export function renderPage(sig: string, baseUrl: string, s: Screen, ogDesc: string): string {
   const shortSig = shortId(sig);
-  const explorerTxUrl = `https://solscan.io/tx/${sig}`;
+  const safeBaseUrl = escapeMarkup(baseUrl);
+  const safeSig = escapeMarkup(sig);
+  const explorerTxUrl = escapeMarkup(`https://solscan.io/tx/${encodeURIComponent(sig)}`);
   const kindLower = s.kind.toLowerCase();
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
-<title>IQLabs Inscription Console — ${escapeMarkup(shortSig)}</title>
+<title>IQLabs Inscription Console - ${escapeMarkup(shortSig)}</title>
 <meta property="og:title" content="IQLabs Inscription"/>
 <meta property="og:description" content="${escapeMarkup(ogDesc)}"/>
-<meta property="og:image" content="${baseUrl}/render/${sig}?v=${RENDER_REVISION}"/>
-<link rel="icon" href="${baseUrl}/favicon.ico" sizes="any"/>
-<link rel="icon" type="image/png" href="${baseUrl}/favicon.png"/>
+<meta property="og:image" content="${safeBaseUrl}/render/${safeSig}?v=${RENDER_REVISION}"/>
+<link rel="icon" href="${safeBaseUrl}/favicon.ico" sizes="any"/>
+<link rel="icon" type="image/png" href="${safeBaseUrl}/favicon.png"/>
 <style>
-@font-face{font-family:'UnifontEX';src:url('${baseUrl}/fonts/unifont.woff2') format('woff2'),url('https://cdn.jsdelivr.net/gh/stgiga/UnifontEX@main/UnifontExMono.woff2') format('woff2');font-display:swap}
+@font-face{font-family:'UnifontEX';src:url('${safeBaseUrl}/fonts/unifont.woff2') format('woff2'),url('https://cdn.jsdelivr.net/gh/stgiga/UnifontEX@main/UnifontExMono.woff2') format('woff2');font-display:swap}
 *{margin:0;padding:0;box-sizing:border-box}
 html,body{height:100%}
 body{background:#070807;font-family:'UnifontEX','Unifont','GNU Unifont',monospace;font-size:16px;line-height:1.25;color:#bfe8bf;-webkit-font-smoothing:none;display:grid;grid-template-rows:minmax(0,1fr)}
@@ -248,7 +266,7 @@ viewRouter.get("/:sig", async (c) => {
   for (const ext of [".png", ".jpg", ".jpeg", ".gif", ".webp", ".html", ".json", ".txt"]) {
     if (sig.endsWith(ext)) { sig = sig.slice(0, -ext.length); break; }
   }
-  if (!sig || sig.length < 80) return c.text("invalid signature", 400);
+  if (!isValidSolanaSignature(sig)) return c.text("invalid signature", 400);
 
   const cacheKey = `view:${sig}`;
   let buf = imageCache.get(cacheKey);
@@ -271,8 +289,8 @@ viewRouter.get("/:sig", async (c) => {
     }
   }
 
-  const proto = c.req.header("X-Forwarded-Proto") || "https";
-  const host = c.req.header("Host") || "gateway.iqlabs.dev";
+  const proto = evaluateViewProto(c.req.header("X-Forwarded-Proto"));
+  const host = sanitizeHostHeader(c.req.header("Host"), "gateway.iqlabs.dev");
   const baseUrl = `${proto}://${host}${process.env.BASE_PATH || ""}`;
 
   const screen = screenFor(sig, baseUrl, buf);
@@ -283,5 +301,10 @@ viewRouter.get("/:sig", async (c) => {
 
   const etag = generateETag(html);
   if (c.req.header("If-None-Match") === etag) return c.body(null, 304);
-  return c.html(html, 200, { "Cache-Control": "public, max-age=300, must-revalidate", ETag: etag });
+  return c.html(html, 200, {
+    "Cache-Control": "public, max-age=300, must-revalidate",
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": VIEW_STRICT_CSP,
+    ETag: etag,
+  });
 });

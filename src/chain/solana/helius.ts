@@ -1,10 +1,5 @@
-// Helius RPC helpers — uses gTFA (getTransactionsForAddress) for fast bulk reads.
+// Helius RPC helpers - uses gTFA (getTransactionsForAddress) for fast bulk reads.
 // Requires a paid Helius plan. Gracefully disabled when no API key is set.
-//
-// Every HTTP call is admitted through the in-process queue (rpc-queue.ts) so
-// concurrency/min-time/depth are enforced at the only chokepoint that matters
-// (the outbound HTTP). Multi-page operations enqueue per page — that way a
-// 10k-sig scan doesn't sit on one slot for 30s while live requests starve.
 
 import type { VersionedTransactionResponse } from "@solana/web3.js";
 import { enqueueRpc, type Priority } from "../rpc-queue";
@@ -18,15 +13,14 @@ const HELIUS_RPC_BASE =
       ? "https://devnet.helius-rpc.com"
       : null;
 
-// supports single HELIUS_API_KEY or comma-separated HELIUS_API_KEYS with 429 fallback
-const HELIUS_KEYS: string[] = (
-  process.env.HELIUS_API_KEYS?.split(",").map(k => k.trim()).filter(Boolean) ??
-  (process.env.HELIUS_API_KEY ? [process.env.HELIUS_API_KEY] : [])
-);
+const HELIUS_KEYS: string[] =
+  process.env.HELIUS_API_KEYS?.split(",").map((k) => k.trim()).filter(Boolean) ??
+  (process.env.HELIUS_API_KEY ? [process.env.HELIUS_API_KEY] : []);
 
-export const HELIUS_RPC = HELIUS_KEYS.length > 0 && HELIUS_RPC_BASE
-  ? `${HELIUS_RPC_BASE}/?api-key=${HELIUS_KEYS[0]}`
-  : null;
+export const HELIUS_RPC =
+  HELIUS_KEYS.length > 0 && HELIUS_RPC_BASE
+    ? `${HELIUS_RPC_BASE}/?api-key=${HELIUS_KEYS[0]}`
+    : null;
 
 export function isHeliusEnabled(): boolean {
   return HELIUS_KEYS.length > 0 && HELIUS_RPC_BASE !== null;
@@ -35,8 +29,6 @@ export function isHeliusEnabled(): boolean {
 if (HELIUS_KEYS.length > 1) {
   console.log(`[helius] ${HELIUS_KEYS.length} keys loaded (fallback on 429)`);
 }
-
-// ─── JSON-RPC helper with key fallback on 429 ─────────────────────────────
 
 async function rpc(body: object, priority: Priority): Promise<any> {
   if (!HELIUS_RPC_BASE || HELIUS_KEYS.length === 0) throw new Error("Helius not configured");
@@ -56,11 +48,6 @@ async function rpc(body: object, priority: Priority): Promise<any> {
   });
 }
 
-// ─── gTFA: getTransactionsForAddress ───────────────────────────────────────
-// Returns up to 100 full transactions per call with cursor-based pagination.
-// Combines getSignaturesForAddress + getTransaction into one fast call.
-// Paid plans only.
-
 export async function heliusGetTransactionsForAddress(
   address: string,
   maxTxs = 10000,
@@ -70,16 +57,23 @@ export async function heliusGetTransactionsForAddress(
   let paginationToken: string | undefined;
 
   while (all.length < maxTxs) {
-    const json = await rpc({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "getTransactionsForAddress",
-      params: [address, {
-        limit: 100,
-        transactionDetails: "full",
-        ...(paginationToken ? { paginationToken } : {}),
-      }],
-    }, priority);
+    const json = await rpc(
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "getTransactionsForAddress",
+        params: [
+          address,
+          {
+            limit: 100,
+            transactionDetails: "full",
+            maxSupportedTransactionVersion: 1,
+            ...(paginationToken ? { paginationToken } : {}),
+          },
+        ],
+      },
+      priority,
+    );
 
     const result = json.result;
     if (!result) break;
@@ -95,8 +89,6 @@ export async function heliusGetTransactionsForAddress(
   return all;
 }
 
-// ─── Batch transaction fetching (for table row reads) ──────────────────────
-
 export async function heliusBatchGetTransactions(
   signatures: string[],
   priority: Priority = "background",
@@ -111,7 +103,11 @@ export async function heliusBatchGetTransactions(
     params: [sig, { maxSupportedTransactionVersion: 1, encoding: "json" }],
   }));
 
-  const responses = await rpc(batch, priority) as Array<{ id: number; result?: VersionedTransactionResponse | null; error?: unknown }>;
+  const responses = (await rpc(batch, priority)) as Array<{
+    id: number;
+    result?: VersionedTransactionResponse | null;
+    error?: unknown;
+  }>;
 
   for (const resp of responses) {
     const sig = signatures[resp.id];
@@ -121,21 +117,24 @@ export async function heliusBatchGetTransactions(
   return results;
 }
 
-// ─── Signature fetching (fallback for non-gTFA uses) ───────────────────────
-
 export async function heliusGetSignatures(
   address: string,
   limit = 50,
   before?: string,
   priority: Priority = "interactive",
 ): Promise<string[]> {
-  const json = await rpc({
-    jsonrpc: "2.0",
-    id: 1,
-    method: "getSignaturesForAddress",
-    params: [address, { limit, ...(before && { before }) }],
-  }, priority);
-  const sigs = (json.result || []).map((s: { signature: string }) => s.signature);
+  const json = await rpc(
+    {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "getSignaturesForAddress",
+      params: [address, { limit, ...(before && { before }) }],
+    },
+    priority,
+  );
+  const sigs = (json.result || [])
+    .filter((s: { err?: unknown }) => s.err === null || s.err === undefined)
+    .map((s: { signature: string }) => s.signature);
   return sigs;
 }
 

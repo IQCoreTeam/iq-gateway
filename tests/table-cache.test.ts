@@ -76,7 +76,6 @@ mock.module("../src/chain/solana", () => ({
   isHeliusEnabled: () => false,
   HELIUS_RPC: null,
   heliusGetTransactionsForAddress: async () => [],
-  getSignerSigs: async () => [],
   readTableMeta: async () => meta(1),
   getTableMetaCached: async () => {
     const next = metaResponses.shift();
@@ -488,6 +487,39 @@ describe("/table/:pda/threads notify injection", () => {
     const body = await afterRefresh.json();
     expect(body.threads.map((t: { op: Row }) => t.op.id)).toEqual(["b", "a"]);
     expect(body.count).toBe(2);
+  });
+  test("notify invalidates cached singular /:feedPda/thread/:threadPda immediately (Gem #2)", async () => {
+    const feedPda = TABLE_PDA;
+    const threadPda = GAP_TABLE_PDA;
+    signatures = ["sig-op"];
+    rowsBySig = new Map([
+      ["sig-op", { __txSignature: "sig-op", threadPda, threadSeed: threadPda, sub: "Hello", time: 1 }],
+    ]);
+
+    const first = await tableRouter.request(`/${feedPda}/thread/${threadPda}`);
+    expect(first.status).toBe(200);
+    const firstBody = await first.json();
+    expect(firstBody.op?.sub).toBe("Hello");
+    expect(firstBody.replies).toHaveLength(0);
+    const etag = first.headers.get("etag")!;
+
+    signatures = ["sig-reply", "sig-op"];
+    rowsBySig.set("sig-reply", { __txSignature: "sig-reply", com: "first reply", time: 2 });
+    const notified = await tableRouter.request(`/${threadPda}/notify`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ txSignature: "sig-reply" }),
+    });
+    expect(notified.status).toBe(200);
+
+    const after = await tableRouter.request(`/${feedPda}/thread/${threadPda}`, {
+      headers: { "If-None-Match": etag },
+    });
+    expect(after.status).toBe(200);
+    const afterBody = await after.json();
+    expect(afterBody.totalReplies).toBe(1);
+    expect(afterBody.replies[0].__txSignature).toBe("sig-reply");
+    expect(after.headers.get("etag")).not.toBe(etag);
   });
 });
 

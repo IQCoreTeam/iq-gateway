@@ -6,11 +6,11 @@ const META_TTL = 5 * 60 * 1000;
 export interface TableMeta {
   dbRootId: string;
   tableName: string;
-  /** keccak256(tableName) — table's mapping key on chain. */
+  /** keccak256(tableName) - table's mapping key on chain. */
   seedHex: string;
   /** tx-chain tail; "0x0...0" / "Genesis" when empty. */
   txChainTail: string;
-  /** Optional token/NFT gate. ERC-20 amount stored in wei. */
+  /** Optional token/NFT gate. ERC-20 amount stored in wei as a BigInt decimal string. */
   gate: { mint: string; amount: string; gateType: number } | null;
   lastTimestamp: number;
 }
@@ -19,23 +19,42 @@ function keyFor(dbRootId: string, tableName: string): string {
   return `${dbRootId}::${tableName}`;
 }
 
-function normalizeGate(raw: { mint?: string; amount?: bigint | string; gateType?: number } | null): TableMeta["gate"] {
+export function normalizeGate(
+  raw: { tokenAddress?: string; mint?: string; amount?: bigint | string | number; gateType?: number | bigint } | null,
+): TableMeta["gate"] {
   if (!raw) return null;
-  const mint = (raw.mint ?? "").toString();
-  if (!mint || /^0x0+$/.test(mint)) return null;
+  // CodeIn.sol ABI exposes `tokenAddress`; support `mint` fallback for legacy/mock callers.
+  const tokenAddr = (raw.tokenAddress ?? raw.mint ?? "").toString().trim();
+  if (!tokenAddr || /^0x0+$/i.test(tokenAddr)) return null;
+  let amountStr = "0";
+  try {
+    amountStr = BigInt(raw.amount ?? 0n).toString();
+  } catch {
+    amountStr = "0";
+  }
   return {
-    mint,
-    amount: (raw.amount ?? 0n).toString(),
+    mint: tokenAddr,
+    amount: amountStr,
     gateType: Number(raw.gateType ?? 0),
   };
 }
 
+function parseTimestamp(raw: unknown): number {
+  if (typeof raw === "bigint") {
+    const n = Number(raw);
+    if (Number.isFinite(n) && n > 0) return n;
+  } else if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    return raw;
+  } else if (typeof raw === "string" && /^\d+$/.test(raw)) {
+    const n = Number(raw);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return Date.now();
+}
+
 type FetchTableMetaFn = (dbRootId: string, tableName: string) => Promise<any>;
 
-/** Build a table-meta cache bound to one network's reader. Each per-network
- *  wrapper gets its own cache, so the same (dbRootId,tableName) on sepolia vs
- *  monad never share an entry. Errors are treated as "table not found" and
- *  cached as null so probing arbitrary names doesn't keep hitting RPC. */
+/** Build a table-meta cache bound to one network's reader. */
 export function createMetaCache(fetchTableMeta: FetchTableMetaFn) {
   const metaCache = new MemoryCache<string>(500);
   return async function getTableMetaCached(dbRootId: string, tableName: string): Promise<TableMeta | null> {
@@ -53,10 +72,7 @@ export function createMetaCache(fetchTableMeta: FetchTableMetaFn) {
         seedHex: table.tableSeed ?? table.seedHex ?? "",
         txChainTail: table.txChainTail,
         gate: normalizeGate(table.gate ?? null),
-        // Solidity Table struct doesn't carry a lastTimestamp directly; the SDK
-        // exposes the tail tx hash. Using Date.now stamps freshness for the
-        // background refresh gate — adequate since refresh is throttled.
-        lastTimestamp: Date.now(),
+        lastTimestamp: parseTimestamp(table.lastTimestamp),
       };
       metaCache.set(k, JSON.stringify(meta), META_TTL);
       return meta;

@@ -1,17 +1,12 @@
 // Catalog search index.
 //
 // Lives in the same SQLite file (cache.db) as the cache LRU store but in its
-// own virtual table so cache eviction doesn't drop search results — once a
+// own virtual table so cache eviction doesn't drop search results - once a
 // row is on chain it's chain-truth and should stay searchable forever.
 //
-// Indexes inline text of inscriptions only:
-//   - dbroot labels
-//   - table hint labels
-//   - row payload text fields (com, sub, name, content, message, body, ...)
-//     plus metadata.filename / metadata.ext as breadcrumbs for chunked assets
-//
-// FTS5 trigram tokenizer — works well for short ids, mixed-language strings,
-// and prefix matches (Google-style "type as you go").
+// Uses an indexed side table (catalog_keys) mapping (kind, id, network) -> fts_rowid
+// so upserts and deletes remove prior FTS5 rows by rowid in O(log N) instead of
+// scanning the entire virtual table.
 
 import type { Database } from "bun:sqlite";
 import { getDb } from "./store";
@@ -30,7 +25,10 @@ export interface SearchHit extends CatalogEntry {
   rank: number;
 }
 
-let prepared = false;
+export const MAX_SEARCH_QUERY_CHARS = 200;
+export const MAX_SEARCH_TOKENS = 8;
+
+let preparedDb: Database | null = null;
 
 const DEFAULT_NETWORK = "solana";
 
@@ -44,16 +42,13 @@ function hasNetworkColumn(db: Database): boolean {
 }
 
 function prepare(db: Database) {
-  if (prepared) return;
-  // FTS5 can't ALTER to add a column. catalog_fts is a DERIVED search index
-  // (on-chain is the source of truth), so when an old single-chain index is
-  // found without `network`, drop + recreate and let the backfill job repopulate.
-  // Lossless: nothing here is canonical data.
+  if (preparedDb === db) return;
   const exists = db
     .query<{ n: number }, []>("SELECT count(*) AS n FROM sqlite_master WHERE name='catalog_fts'")
     .get();
   if (exists && exists.n > 0 && !hasNetworkColumn(db)) {
     db.run("DROP TABLE catalog_fts");
+    db.run("DROP TABLE IF EXISTS catalog_keys");
   }
   db.run(`
     CREATE VIRTUAL TABLE IF NOT EXISTS catalog_fts USING fts5(
@@ -67,67 +62,124 @@ function prepare(db: Database) {
       tokenize='trigram'
     )
   `);
-  prepared = true;
+  db.run(`
+    CREATE TABLE IF NOT EXISTS catalog_keys (
+      kind TEXT NOT NULL,
+      id TEXT NOT NULL,
+      network TEXT NOT NULL,
+      fts_rowid INTEGER NOT NULL,
+      PRIMARY KEY (kind, id, network)
+    )
+  `);
+  // Backfill catalog_keys from any pre-existing catalog_fts rows once.
+  const keyCount = db.query<{ n: number }, []>("SELECT count(*) AS n FROM catalog_keys").get()?.n ?? 0;
+  if (keyCount === 0) {
+    const ftsCount = db.query<{ n: number }, []>("SELECT count(*) AS n FROM catalog_fts").get()?.n ?? 0;
+    if (ftsCount > 0) {
+      db.run(`
+        INSERT OR REPLACE INTO catalog_keys(kind, id, network, fts_rowid)
+        SELECT kind, id, network, rowid FROM catalog_fts
+      `);
+    }
+  }
+  preparedDb = db;
 }
 
-/** Insert or replace a single catalog entry. Idempotent: deletes any prior
- *  row for the same (kind,id) before inserting. */
+/** Insert or replace a single catalog entry. O(log N) rowid-keyed delete. */
 export async function upsertCatalogEntry(entry: CatalogEntry): Promise<void> {
   const db = await getDb();
   prepare(db);
-  db.run("DELETE FROM catalog_fts WHERE kind = ? AND id = ?", [entry.kind, entry.id]);
-  db.run(
+  const net = entry.network ?? DEFAULT_NETWORK;
+  const existing = db
+    .query<{ fts_rowid: number }, [string, string, string]>(
+      "SELECT fts_rowid FROM catalog_keys WHERE kind = ? AND id = ? AND network = ?",
+    )
+    .get(entry.kind, entry.id, net);
+  if (existing) {
+    db.run("DELETE FROM catalog_fts WHERE rowid = ?", [existing.fts_rowid]);
+  }
+  const info = db.run(
     "INSERT INTO catalog_fts(kind, id, network, dbroot, label, snippet, body) VALUES (?, ?, ?, ?, ?, ?, ?)",
-    [entry.kind, entry.id, entry.network ?? DEFAULT_NETWORK, entry.dbroot, entry.label, entry.snippet, entry.body],
+    [entry.kind, entry.id, net, entry.dbroot, entry.label, entry.snippet, entry.body],
+  );
+  db.run(
+    "INSERT OR REPLACE INTO catalog_keys(kind, id, network, fts_rowid) VALUES (?, ?, ?, ?)",
+    [entry.kind, entry.id, net, Number(info.lastInsertRowid)],
   );
 }
 
-/** Batch upsert. Wraps in a single transaction so a 10k-row backfill takes
- *  seconds instead of minutes. */
+/** Batch upsert. Wraps in a single transaction with O(log N) rowid deletes. */
 export async function upsertCatalogEntries(entries: CatalogEntry[]): Promise<void> {
   if (entries.length === 0) return;
   const db = await getDb();
   prepare(db);
-  const del = db.prepare("DELETE FROM catalog_fts WHERE kind = ? AND id = ?");
-  const ins = db.prepare(
+  const findKey = db.prepare<{ fts_rowid: number }, [string, string, string]>(
+    "SELECT fts_rowid FROM catalog_keys WHERE kind = ? AND id = ? AND network = ?",
+  );
+  const delFts = db.prepare("DELETE FROM catalog_fts WHERE rowid = ?");
+  const insFts = db.prepare(
     "INSERT INTO catalog_fts(kind, id, network, dbroot, label, snippet, body) VALUES (?, ?, ?, ?, ?, ?, ?)",
+  );
+  const putKey = db.prepare(
+    "INSERT OR REPLACE INTO catalog_keys(kind, id, network, fts_rowid) VALUES (?, ?, ?, ?)",
   );
   db.transaction((rows: CatalogEntry[]) => {
     for (const r of rows) {
-      del.run(r.kind, r.id);
-      ins.run(r.kind, r.id, r.network ?? DEFAULT_NETWORK, r.dbroot, r.label, r.snippet, r.body);
+      const net = r.network ?? DEFAULT_NETWORK;
+      const existing = findKey.get(r.kind, r.id, net);
+      if (existing) delFts.run(existing.fts_rowid);
+      const info = insFts.run(r.kind, r.id, net, r.dbroot, r.label, r.snippet, r.body);
+      putKey.run(r.kind, r.id, net, Number(info.lastInsertRowid));
     }
   })(entries);
 }
 
-export async function removeCatalogEntry(kind: CatalogEntry["kind"], id: string): Promise<void> {
+export async function removeCatalogEntry(
+  kind: CatalogEntry["kind"],
+  id: string,
+  network?: string,
+): Promise<void> {
   const db = await getDb();
   prepare(db);
-  db.run("DELETE FROM catalog_fts WHERE kind = ? AND id = ?", [kind, id]);
+  if (network) {
+    const existing = db
+      .query<{ fts_rowid: number }, [string, string, string]>(
+        "SELECT fts_rowid FROM catalog_keys WHERE kind = ? AND id = ? AND network = ?",
+      )
+      .get(kind, id, network);
+    if (existing) {
+      db.run("DELETE FROM catalog_fts WHERE rowid = ?", [existing.fts_rowid]);
+      db.run("DELETE FROM catalog_keys WHERE kind = ? AND id = ? AND network = ?", [kind, id, network]);
+    }
+    return;
+  }
+  const rows = db
+    .query<{ fts_rowid: number; network: string }, [string, string]>(
+      "SELECT fts_rowid, network FROM catalog_keys WHERE kind = ? AND id = ?",
+    )
+    .all(kind, id);
+  for (const r of rows) {
+    db.run("DELETE FROM catalog_fts WHERE rowid = ?", [r.fts_rowid]);
+    db.run("DELETE FROM catalog_keys WHERE kind = ? AND id = ? AND network = ?", [kind, id, r.network]);
+  }
 }
 
-/** Full-text search. Empty/whitespace query returns []. Long enough terms
- *  go through FTS5 (trigram tokenizer — substring match, BM25 ranking).
- *  Terms with any sub-3-char token fall back to LIKE since trigram has no
- *  token shorter than 3 chars to match against; the index size is small
- *  enough that a scan is cheap and the alternative is 0 hits. */
+/** Full-text search with bounded query length (<= 200 chars) and token count (<= 8). */
 export async function searchCatalog(
   q: string,
   opts: { kind?: CatalogEntry["kind"]; limit?: number; network?: string } = {},
 ): Promise<SearchHit[]> {
-  const term = q.trim();
+  const term = q.trim().slice(0, MAX_SEARCH_QUERY_CHARS);
   if (!term) return [];
   const db = await getDb();
   prepare(db);
 
   const limit = Math.min(Math.max(opts.limit ?? 20, 1), 100);
-  const tokens = term.split(/\s+/).filter(Boolean);
+  const tokens = term.split(/\s+/).filter(Boolean).slice(0, MAX_SEARCH_TOKENS);
+  if (tokens.length === 0) return [];
   const tooShort = tokens.some((t) => t.length < 3);
 
   if (tooShort) {
-    // Escape LIKE wildcards in user input. Match against label/snippet/body
-    // — the same columns FTS5 would index. Order by label ASC for stable
-    // pagination; BM25 isn't available off-FTS so we don't fake a rank.
     const escape = (s: string) => s.replace(/[\\%_]/g, "\\$&");
     const patterns = tokens.map((t) => `%${escape(t)}%`);
     const where = patterns
@@ -154,9 +206,6 @@ export async function searchCatalog(
     }
   }
 
-  // FTS5 throws on malformed match strings (e.g. unbalanced quotes). Wrap
-  // each token in quotes + add a prefix wildcard so callers can type free
-  // text like "iq gameboy" and get prefix-matched hits.
   const safe = tokens.map((t) => `"${t.replace(/"/g, '""')}"*`).join(" ");
 
   const kindClause = opts.kind ? " AND kind = ?" : "";

@@ -1,8 +1,10 @@
 // Backfill historical IQ Labs transactions using Helius gTFA.
-// Single pass: scan program txs, decode everything, cache full content.
-// After backfill, all historical data is served from disk — zero RPC needed.
+// Supports txv1 (maxSupportedTransactionVersion: 1), filters meta.err !== null,
+// verifies session chunk writer + contiguous 0..N-1 indices, and never writes
+// `{ data: null }` to permanent disk cache.
 
 import { isHeliusEnabled, HELIUS_RPC, heliusGetTransactionsForAddress, enqueueRpc } from "./chain/solana";
+import { collectAccountKeys } from "./chain/solana/reader";
 import { getDiskCache, setDiskCache } from "./cache";
 import { existsSync, readFileSync, writeFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
@@ -10,6 +12,14 @@ import { join } from "node:path";
 const PROGRAM_ID = "9KLLchQVJpGkw4jPuUmnvqESdR7mtNCYr3qS4iQLabs";
 const BACKFILL_FROM_SLOT = process.env.BACKFILL_FROM_SLOT;
 const CHECKPOINT_PATH = join(process.env.CACHE_DIR || "./cache", "backfill-checkpoint.json");
+
+const CODE_IN_FNS = new Set([
+  "user_inventory_code_in",
+  "db_code_in",
+  "db_instruction_code_in",
+  "wallet_connection_code_in",
+  "user_inventory_code_in_for_free",
+]);
 
 let coder: any = null;
 let decode58: (s: string) => Uint8Array;
@@ -31,6 +41,41 @@ function decodeIqInstruction(ixData: string): { name: string; data: Record<strin
   }
 }
 
+/** Verify and reassemble contiguous 0..N-1 session chunks authored by `expectedWriter`. */
+export function assembleVerifiedSessionChunks(
+  sessionTxs: any[],
+  expectedWriter: string,
+  expectedTotalChunks?: number,
+  decodeFn: (ixData: string) => { name: string; data: Record<string, any> } | null = decodeIqInstruction,
+): string | null {
+  const chunkMap = new Map<number, string>();
+  for (const stx of sessionTxs) {
+    if (stx?.meta?.err !== null && stx?.meta?.err !== undefined) continue;
+    const sKeys = collectAccountKeys(stx);
+    if (!sKeys[0] || sKeys[0] !== expectedWriter) continue;
+    const sIxs = stx?.transaction?.message?.instructions ?? stx?.transaction?.message?.compiledInstructions ?? [];
+    for (const ix of sIxs) {
+      if (sKeys[ix.programIdIndex] !== PROGRAM_ID) continue;
+      const decoded = decodeFn(ix.data);
+      if (decoded?.name === "post_chunk") {
+        const idx = Number(decoded.data.index);
+        if (Number.isInteger(idx) && idx >= 0 && typeof decoded.data.chunk === "string") {
+          if (!chunkMap.has(idx)) chunkMap.set(idx, decoded.data.chunk);
+        }
+      }
+    }
+  }
+  const targetCount = expectedTotalChunks ?? chunkMap.size;
+  if (targetCount <= 0 || chunkMap.size < targetCount) return null;
+  const parts: string[] = [];
+  for (let i = 0; i < targetCount; i++) {
+    const chunk = chunkMap.get(i);
+    if (chunk === undefined) return null; // gap detected -> fail closed
+    parts.push(chunk);
+  }
+  return parts.join("");
+}
+
 export async function startBackfill() {
   if (!BACKFILL_FROM_SLOT || !isHeliusEnabled() || !HELIUS_RPC) return;
 
@@ -40,19 +85,17 @@ export async function startBackfill() {
     return;
   }
 
-  // Resume from checkpoint if cache is intact
   let startSlot = fromSlot;
   if (existsSync(CHECKPOINT_PATH)) {
     try {
       const cp = JSON.parse(readFileSync(CHECKPOINT_PATH, "utf-8"));
       if (cp.lastSlot > fromSlot) {
-        // Verify cache DB exists
         const cacheDb = join(process.env.CACHE_DIR || "./cache", "cache.db");
         if (existsSync(cacheDb)) {
           startSlot = cp.lastSlot + 1;
           console.log(`[backfill] Resuming from checkpoint slot ${startSlot} (${cp.totalCached} previously cached)`);
         } else {
-          console.log(`[backfill] Checkpoint found but cache DB missing — rescanning from ${fromSlot}`);
+          console.log(`[backfill] Checkpoint found but cache DB missing - rescanning from ${fromSlot}`);
           unlinkSync(CHECKPOINT_PATH);
         }
       }
@@ -68,7 +111,6 @@ export async function startBackfill() {
 async function backfill(fromSlot: number) {
   await initDecoder();
 
-  // Seed pagination token from slot so gTFA starts there (format: "slot:position")
   let paginationToken: string | undefined = fromSlot > 398615411 ? `${fromSlot}:0` : undefined;
   let scanned = 0;
   let cached = 0;
@@ -86,16 +128,20 @@ async function backfill(fromSlot: number) {
           jsonrpc: "2.0",
           id: 1,
           method: "getTransactionsForAddress",
-          params: [PROGRAM_ID, {
-            limit: 100,
-            transactionDetails: "full",
-            sortOrder: "asc",
-            ...(paginationToken ? { paginationToken } : {}),
-          }],
+          params: [
+            PROGRAM_ID,
+            {
+              limit: 100,
+              transactionDetails: "full",
+              maxSupportedTransactionVersion: 1,
+              sortOrder: "asc",
+              ...(paginationToken ? { paginationToken } : {}),
+            },
+          ],
         }),
       });
       if (!res.ok) throw new Error(`gTFA HTTP ${res.status}`);
-      return await res.json() as { result?: { data?: any[]; paginationToken?: string } };
+      return (await res.json()) as { result?: { data?: any[]; paginationToken?: string } };
     }).catch((e) => {
       console.error(`[backfill] gTFA failed: ${e instanceof Error ? e.message : e}`);
       return null;
@@ -108,6 +154,7 @@ async function backfill(fromSlot: number) {
 
     for (const tx of data) {
       if ((tx.slot as number) < fromSlot) continue;
+      if (tx.meta?.err !== null && tx.meta?.err !== undefined) continue;
 
       const sig = tx.transaction?.signatures?.[0] as string;
       if (!sig) continue;
@@ -120,11 +167,13 @@ async function backfill(fromSlot: number) {
         continue;
       }
 
-      // Decode IQ Labs instructions
-      const keys: string[] = tx.transaction?.message?.accountKeys ?? [];
-      const ixs = tx.transaction?.message?.instructions ?? [];
+      const keys = collectAccountKeys(tx);
+      const writer = keys[0];
+      const ixs = tx.transaction?.message?.instructions ?? tx.transaction?.message?.compiledInstructions ?? [];
+      let foundCodeIn = false;
       let onChainPath = "";
       let metadata = "";
+      let expectedChunks: number | undefined;
       let inlineData: string | null = null;
 
       for (const ix of ixs) {
@@ -132,11 +181,12 @@ async function backfill(fromSlot: number) {
         const decoded = decodeIqInstruction(ix.data);
         if (!decoded) continue;
 
-        if (decoded.name === "user_inventory_code_in" || decoded.name === "db_code_in" ||
-            decoded.name === "db_instruction_code_in" || decoded.name === "wallet_connection_code_in" ||
-            decoded.name === "user_inventory_code_in_for_free") {
+        if (CODE_IN_FNS.has(decoded.name)) {
+          foundCodeIn = true;
           onChainPath = decoded.data.on_chain_path ?? "";
           metadata = decoded.data.metadata ?? "";
+          const rawTotal = decoded.data.session?.total_chunks;
+          if (typeof rawTotal === "number" && rawTotal > 0) expectedChunks = rawTotal;
 
           if (!onChainPath) {
             try {
@@ -144,45 +194,43 @@ async function backfill(fromSlot: number) {
               inlineData = parsed.data ?? null;
             } catch {}
           }
+          break;
         }
       }
 
-      // For session files: read all chunks via gTFA on the session PDA
-      if (onChainPath && onChainPath.length < 80) {
+      if (!foundCodeIn) continue;
+
+      // Session files: fetch chunks and verify writer + contiguous 0..N-1 indices
+      if (onChainPath && onChainPath.length < 80 && writer) {
         try {
           const sessionTxs = await heliusGetTransactionsForAddress(onChainPath, 10000, "background");
-          const chunkMap = new Map<number, string>();
-
-          for (const stx of sessionTxs) {
-            const sKeys: string[] = (stx as any).transaction?.message?.accountKeys ?? [];
-            const sIxs = (stx as any).transaction?.message?.instructions ?? [];
-            for (const ix of sIxs) {
-              if (sKeys[ix.programIdIndex] !== PROGRAM_ID) continue;
-              const decoded = decodeIqInstruction(ix.data);
-              if (decoded?.name === "post_chunk") {
-                chunkMap.set(decoded.data.index, decoded.data.chunk);
-              }
-            }
-          }
-
-          if (chunkMap.size > 0) {
-            inlineData = Array.from(chunkMap.entries())
-              .sort(([a], [b]) => a - b)
-              .map(([, chunk]) => chunk)
-              .join("");
+          const assembled = assembleVerifiedSessionChunks(sessionTxs, writer, expectedChunks);
+          if (assembled !== null) {
+            inlineData = assembled;
             sessions++;
           }
-        } catch { /* session read failed, cache metadata only */ }
+        } catch {
+          // Do not cache null on session read failure; allow on-demand readAsset to fetch.
+        }
       }
 
-      // For linked-list files: skip full read (would need sequential walk, not worth blocking backfill)
-      // They'll be read on-demand and cached then
+      // Never poison permanent disk cache with `{ data: null }` (for linked-list or failed sessions).
+      if (inlineData === null) continue;
 
-      await setDiskCache("meta", cacheKey, Buffer.from(JSON.stringify({
-        data: inlineData,
-        metadata,
-        signature: sig,
-      })));
+      await setDiskCache(
+        "meta",
+        cacheKey,
+        Buffer.from(
+          JSON.stringify({
+            data: inlineData,
+            metadata,
+            signature: sig,
+            signer: writer,
+            blockTime: tx.blockTime ?? null,
+            slot: tx.slot,
+          }),
+        ),
+      );
       cached++;
       if (!firstSig) firstSig = sig;
     }
@@ -192,7 +240,6 @@ async function backfill(fromSlot: number) {
     const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
     console.log(`[backfill] ${scanned} scanned, ${cached} cached (${sessions} sessions), ${skipped} hit, slot ${lastSlot}, ${elapsed}s`);
 
-    // Save checkpoint after each batch
     try {
       writeFileSync(CHECKPOINT_PATH, JSON.stringify({ lastSlot, totalCached: cached + skipped, firstSig, timestamp: Date.now() }));
     } catch {}

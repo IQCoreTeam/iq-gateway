@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { readAsset, generateETag } from "../chain/solana";
 import { MemoryCache, TTL, getDiskCache, setDiskCache, deduped } from "../cache";
+import { isValidSolanaSignature, isFreshParam } from "../utils";
 
 export const tokenMetaRouter = new Hono();
 
@@ -20,9 +21,9 @@ const inflight = new Map<string, Promise<string>>();
 tokenMetaRouter.get("/:sig", async (c) => {
   let sig = c.req.param("sig");
   if (sig.endsWith(".json")) sig = sig.slice(0, -5);
-  if (!sig || sig.length < 80) return c.json({ error: "invalid signature" }, 400);
+  if (!isValidSolanaSignature(sig)) return c.json({ error: "invalid signature" }, 400);
 
-  const fresh = c.req.query("fresh") === "1";
+  const fresh = isFreshParam(c.req.query("fresh"));
   const cacheKey = `token-meta:${sig}`;
   let body: string | null = null;
 

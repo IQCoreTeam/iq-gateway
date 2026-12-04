@@ -3,30 +3,28 @@ import { reader as sdkReader } from "@iqlabs-official/solana-sdk";
 import { MemoryCache } from "../../cache";
 
 const NULL_MINT = "11111111111111111111111111111111";
-const META_TTL = 5 * 60 * 1000; // 5min — table metadata rarely changes
+const META_TTL = 5 * 60 * 1000; // 5min - table metadata rarely changes
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
 const metaRpc = new Connection(
   process.env.SOLANA_RPC_ENDPOINT || "https://api.mainnet-beta.solana.com",
 );
 const metaCache = new MemoryCache<string>(500);
 
-/** Read and decode on-chain table metadata. Returns null if the account
- *  doesn't exist. Pure chain read, no cache — use `getTableMetaCached` in
- *  hot paths. */
-export async function readTableMeta(
-  conn: Connection,
-  tablePda: string,
-): Promise<{
+export interface SolanaTableMeta {
   name: string;
   columns: string[];
   idCol: string;
   lastTimestamp: number;
-  gate: { mint: string; amount: number; gateType: number } | null;
-} | null> {
-  // getAccountInfo failures (RPC trouble) propagate. A present account that
-  // isn't a Table (e.g. someone probed a wallet address) fails to decode —
-  // that's "not a table", returned as null so the caller can cache it instead
-  // of re-hitting RPC on every probe.
+  gate: { mint: string; amount: number | string; gateType: number } | null;
+}
+
+/** Read and decode on-chain table metadata. Uses BigInt for u64 gate amounts
+ *  so thresholds above Number.MAX_SAFE_INTEGER (2^53 - 1) never throw. */
+export async function readTableMeta(
+  conn: Connection,
+  tablePda: string,
+): Promise<SolanaTableMeta | null> {
   const info = await conn.getAccountInfo(new PublicKey(tablePda));
   if (!info) return null;
   let decoded;
@@ -36,29 +34,28 @@ export async function readTableMeta(
     return null;
   }
   const mint = decoded.gate.mint.toBase58();
+  let gate: SolanaTableMeta["gate"] = null;
+  if (mint !== NULL_MINT) {
+    const rawAmount = BigInt(decoded.gate.amount.toString());
+    const amount = rawAmount <= MAX_SAFE_BIGINT ? Number(rawAmount) : rawAmount.toString();
+    gate = { mint, amount, gateType: decoded.gate.gateType };
+  }
   return {
     name: decoded.name,
     columns: decoded.columns,
     idCol: decoded.idCol,
     lastTimestamp: decoded.lastTimestamp,
-    gate: mint !== NULL_MINT
-      ? { mint, amount: decoded.gate.amount.toNumber(), gateType: decoded.gate.gateType }
-      : null,
+    gate,
   };
 }
 
-/** Cached wrapper around readTableMeta. Keyed on PDA only — the meta doesn't
- *  vary per wallet/client, so every caller for the same table within 5min
- *  shares one RPC. Used by /table/:pda/meta and /gate/:pda/check/:wallet. */
+/** Cached wrapper around readTableMeta. Keyed on PDA only. */
 export async function getTableMetaCached(
   tablePda: string,
-): Promise<Awaited<ReturnType<typeof readTableMeta>>> {
+): Promise<SolanaTableMeta | null> {
   const cached = metaCache.get(tablePda);
   if (cached !== null) return JSON.parse(cached);
   const meta = await readTableMeta(metaRpc, tablePda);
-  // Cache the miss too (stored as "null") — callers probe arbitrary pubkeys
-  // (e.g. a wallet) to ask "is this a table?", and a wallet decodes to null.
-  // Without this, every such probe re-hits RPC.
   metaCache.set(tablePda, JSON.stringify(meta), META_TTL);
   return meta;
 }

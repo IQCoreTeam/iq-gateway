@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { listUserAssets, listUserSessions, readUserState, fetchUserConnections, getSignerSigs } from "../chain/solana";
-import { MemoryCache, userStateCache, TTL, getDiskCache, setDiskCache, deduped } from "../cache";
+import { MemoryCache, userStateCache, TTL, getDiskCache, setDiskCache, deleteDiskCache, deduped } from "../cache";
 
 export const userRouter = new Hono();
 
@@ -14,11 +14,25 @@ const SESSIONS_TTL = 5 * 60 * 1000; // 5 min — sessions rarely change
 
 const inflight = new Map<string, Promise<string>>();
 
+const trackedAssetDiskKeys = new Map<string, Set<string>>();
+
 // Called by /table/:pda/notify so a freshly-written row appears in the
-// owner's assets list immediately, without bypassing cache for everyone.
+// owner's assets list immediately across BOTH L1 memory and L2 disk cache.
 export function invalidateUserAssets(pubkey: string) {
+  const diskKeys = new Set<string>(trackedAssetDiskKeys.get(pubkey) ?? []);
   for (const key of assetsCache.keys()) {
-    if (key.startsWith(`assets:${pubkey}:`)) assetsCache.delete(key);
+    if (key.startsWith(`assets:${pubkey}:`)) {
+      assetsCache.delete(key);
+      diskKeys.add(key);
+    }
+  }
+  // Also cover standard default head-page keys even after a cold restart.
+  for (const limit of [20, 50, 100]) {
+    diskKeys.add(`assets:${pubkey}:${limit}:`);
+  }
+  trackedAssetDiskKeys.delete(pubkey);
+  for (const dk of diskKeys) {
+    deleteDiskCache("user", dk).catch(() => {});
   }
 }
 
@@ -29,6 +43,9 @@ userRouter.get("/:pubkey/assets", async (c) => {
   const limit = Math.min(Number(c.req.query("limit")) || 20, 100);
   const before = c.req.query("before");
   const cacheKey = `assets:${pubkey}:${limit}:${before || ""}`;
+  let tracked = trackedAssetDiskKeys.get(pubkey);
+  if (!tracked) { tracked = new Set(); trackedAssetDiskKeys.set(pubkey, tracked); }
+  tracked.add(cacheKey);
 
   // Memory cache
   const mem = assetsCache.get(cacheKey);

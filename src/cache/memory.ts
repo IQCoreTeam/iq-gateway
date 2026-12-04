@@ -1,8 +1,9 @@
-// LRU Memory Cache with TTL support
+// LRU Memory Cache with TTL and optional byte-size cap support
 
 interface CacheEntry<T> {
   value: T;
   expiresAt: number;
+  bytes: number;
 }
 
 export interface MemoryCacheSnapshotEntry<T> {
@@ -12,12 +13,39 @@ export interface MemoryCacheSnapshotEntry<T> {
   value?: T;
 }
 
+function estimateBytes(value: unknown): number {
+  if (Buffer.isBuffer(value)) return value.length;
+  if (value instanceof Uint8Array) return value.byteLength;
+  if (typeof value === "string") return Buffer.byteLength(value, "utf8");
+  if (value && typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    if (typeof obj.json === "string") return Buffer.byteLength(obj.json, "utf8") * 2;
+    if (Buffer.isBuffer(obj.bytes)) return obj.bytes.length + 64;
+    try {
+      return Buffer.byteLength(JSON.stringify(value) ?? "", "utf8");
+    } catch {
+      return 256;
+    }
+  }
+  return 64;
+}
+
 export class MemoryCache<T> {
   private cache = new Map<string, CacheEntry<T>>();
   private maxSize: number;
+  private maxBytes?: number;
+  private totalBytes = 0;
 
-  constructor(maxSize = 1000) {
+  constructor(maxSize = 1000, maxBytes?: number) {
     this.maxSize = maxSize;
+    this.maxBytes = maxBytes;
+  }
+
+  private removeKey(key: string): void {
+    const existing = this.cache.get(key);
+    if (!existing) return;
+    this.totalBytes = Math.max(0, this.totalBytes - existing.bytes);
+    this.cache.delete(key);
   }
 
   get(key: string): T | null {
@@ -25,7 +53,7 @@ export class MemoryCache<T> {
     if (!entry) return null;
 
     if (Date.now() > entry.expiresAt) {
-      this.cache.delete(key);
+      this.removeKey(key);
       return null;
     }
 
@@ -36,16 +64,32 @@ export class MemoryCache<T> {
   }
 
   set(key: string, value: T, ttlMs: number): void {
-    // Evict oldest if at capacity
-    if (this.cache.size >= this.maxSize) {
+    const bytes = estimateBytes(value);
+    if (this.cache.has(key)) {
+      this.removeKey(key);
+    }
+
+    // If single item exceeds maxBytes cap, skip caching rather than thrashing.
+    if (this.maxBytes !== undefined && bytes > this.maxBytes) {
+      return;
+    }
+
+    // Evict oldest while over entry cap or byte cap.
+    while (
+      this.cache.size >= this.maxSize ||
+      (this.maxBytes !== undefined && this.totalBytes + bytes > this.maxBytes)
+    ) {
       const oldest = this.cache.keys().next().value;
-      if (oldest) this.cache.delete(oldest);
+      if (!oldest) break;
+      this.removeKey(oldest);
     }
 
     this.cache.set(key, {
       value,
       expiresAt: Date.now() + ttlMs,
+      bytes,
     });
+    this.totalBytes += bytes;
   }
 
   has(key: string): boolean {
@@ -53,15 +97,20 @@ export class MemoryCache<T> {
   }
 
   delete(key: string): void {
-    this.cache.delete(key);
+    this.removeKey(key);
   }
 
   clear(): void {
     this.cache.clear();
+    this.totalBytes = 0;
   }
 
   size(): number {
     return this.cache.size;
+  }
+
+  byteSize(): number {
+    return this.totalBytes;
   }
 
   keys(): string[] {
@@ -74,7 +123,7 @@ export class MemoryCache<T> {
 
     for (const [key, entry] of this.cache) {
       if (now > entry.expiresAt) {
-        this.cache.delete(key);
+        this.removeKey(key);
         continue;
       }
       out.push({
@@ -89,10 +138,10 @@ export class MemoryCache<T> {
   }
 }
 
-// Singleton caches
-export const metaCache = new MemoryCache<string>(500);      // JSON strings
-export const imageCache = new MemoryCache<Buffer>(200);     // Image buffers
-export const userStateCache = new MemoryCache<string>(2000); // User state JSON
+// Singleton caches (bounded by both entry count and memory byte caps for 512Mi pods)
+export const metaCache = new MemoryCache<string>(500, 16 * 1024 * 1024);      // 16 MiB JSON strings
+export const imageCache = new MemoryCache<Buffer>(200, 64 * 1024 * 1024);     // 64 MiB image/view buffers
+export const userStateCache = new MemoryCache<string>(2000, 16 * 1024 * 1024); // 16 MiB user state JSON
 
 // TTL constants (in milliseconds)
 export const TTL = {

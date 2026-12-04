@@ -4,11 +4,12 @@ import { Connection, PublicKey } from "@solana/web3.js";
 import { BorshAccountsCoder } from "@coral-xyz/anchor";
 import { createHash } from "node:crypto";
 import iqlabs from "@iqlabs-official/solana-sdk";
-import { fetchSignatureIndex, readRowsBySignatures, fetchRecentSignatures, readMultipleRows, readSingleRow, getTableMetaCached } from "../chain/solana";
+import { fetchSignatureIndex, readRowsBySignatures, fetchRecentSignatures, readMultipleRows, readSingleRow, readOuterNotifyTx, getTableMetaCached } from "../chain/solana";
 import { MemoryCache, TTL, getDiskCache, setDiskCache, deleteDiskCache, deduped } from "../cache";
 import { ingestRow } from "../cache/catalog-ingest";
 import { invalidateUserAssets } from "./user";
-import { isValidPublicKey } from "../utils";
+import { isValidPublicKey, isFreshParam, readJsonBodyWithLimit } from "../utils";
+import { evaluateNotifyProof } from "../verified/ingest";
 
 export const tableRouter = new Hono();
 
@@ -38,6 +39,25 @@ const sliceCache = new MemoryCache<string>(2000);
 // The Map is shared by /rows, /thread, /index, /slice, and background refresh.
 // Route prefixes keep different work shapes from colliding.
 const inflight = new Map<string, Promise<unknown>>();
+const threadReads = new Map<string, object>();
+
+// Invalidate all cached singular /:feedPda/thread/:threadPda entries referencing tablePda
+// (as either feedPda or threadPda) and cancel any in-flight pre-notify reads.
+function invalidateThreads(tablePda: string): void {
+  for (const key of new Set([...rowsCache.keys(), ...threadReads.keys()])) {
+    if (!key.startsWith("thread:")) continue;
+    try {
+      const [feedPda, threadPda] = JSON.parse(key.slice(7)) as string[];
+      if (feedPda !== tablePda && threadPda !== tablePda) continue;
+    } catch {
+      continue;
+    }
+    rowsCache.delete(key);
+    lastRefresh.delete(key);
+    inflight.delete(key);
+    threadReads.delete(key);
+  }
+}
 
 function cacheKey(...parts: string[]): string {
   return createHash("sha256").update(parts.join(":")).digest("hex").slice(0, 24);
@@ -180,6 +200,69 @@ function entryFromJson(json: string, isHead: boolean): RowsCacheEntry {
   return { json, rows: body.rows ?? [], nextCursor: body.nextCursor ?? null };
 }
 
+function rowSigOf(row: Row): string | undefined {
+  const r = row as { __txSignature?: string; signature?: string };
+  return r.__txSignature ?? r.signature;
+}
+
+interface CompactRowsDiskV2 {
+  v: 2;
+  tablePda: string;
+  limit: number;
+  before: string | null;
+  nextCursor: string | null;
+  sigs: string[];
+}
+
+function serializeRowsForDisk(
+  tablePda: string,
+  rows: Row[],
+  limit: number,
+  before: string | undefined,
+  nextCursor: string | null,
+): string {
+  const sigs = rows.map(rowSigOf).filter((s): s is string => typeof s === "string" && s.length > 0);
+  // Write compact v2 signature-ref format when every row has a signature; otherwise fallback to v1.
+  if (sigs.length === rows.length && sigs.length > 0) {
+    const compact: CompactRowsDiskV2 = {
+      v: 2,
+      tablePda,
+      limit,
+      before: before || null,
+      nextCursor,
+      sigs,
+    };
+    return JSON.stringify(compact);
+  }
+  return JSON.stringify(buildRowsResponse(tablePda, rows, limit, before, nextCursor));
+}
+
+async function hydrateRowsFromDisk(rawText: string, isHead: boolean): Promise<RowsCacheEntry | null> {
+  const parsed = JSON.parse(rawText) as Partial<CompactRowsDiskV2> & { rows?: Row[]; nextCursor?: string | null };
+  if (parsed.v === 2 && Array.isArray(parsed.sigs) && typeof parsed.tablePda === "string" && typeof parsed.limit === "number") {
+    const rows = await resolveRowsFromSignatures(parsed.sigs);
+    const json = JSON.stringify(
+      buildRowsResponse(parsed.tablePda, rows, parsed.limit, parsed.before ?? undefined, parsed.nextCursor ?? null),
+    );
+    return isHead ? { json, rows, nextCursor: parsed.nextCursor ?? null } : { json };
+  }
+  const entry = entryFromJson(rawText, isHead);
+  // Seed per-row cache for legacy v1 disk pages so subsequent v2 compact writes remain lossless.
+  if (Array.isArray(parsed.rows)) {
+    for (const r of parsed.rows) {
+      const sig = rowSigOf(r);
+      if (!sig) continue;
+      const rk = cacheKey("row", sig);
+      if (!sliceCache.get(rk)) {
+        const rj = JSON.stringify(r);
+        sliceCache.set(rk, rj, SLICE_ROW_TTL);
+        setDiskCache("meta", rk, rj).catch(() => {});
+      }
+    }
+  }
+  return entry;
+}
+
 const HEAD_TTL = 60_000; // 60s memory TTL for head page
 const SLICE_ROW_TTL = 24 * 60 * 60 * 1000; // 24h — on-chain rows are immutable
 
@@ -213,6 +296,9 @@ async function resolveRowsFromSignatures(signatures: string[]): Promise<Record<s
   if (uncached.length > 0) {
     const fetched = await readMultipleRows(uncached);
     for (const sig of uncached) {
+      // 3-state cache admission: only negative-cache when sig is explicitly mapped to null
+      // (confirmed missing/failed). Omitted sig means transient RPC error -> never pin "null".
+      if (!fetched.has(sig)) continue;
       const row = fetched.get(sig) ?? null;
       const rowKey = cacheKey("row", sig);
       if (row) {
@@ -282,7 +368,10 @@ async function fetchRowsCold(
   // A successful chain read starts the refresh window too. Otherwise the
   // first cache hit immediately repeats the scan we just completed.
   if (!before) lastRefresh.set(key, Date.now());
-  if (rows.length > 0) setDiskCache("rows", key, json).catch(() => {});
+  if (rows.length > 0) {
+    const diskPayload = serializeRowsForDisk(tablePda, rows, limit, before, nextCursor);
+    setDiskCache("rows", key, diskPayload).catch(() => {});
+  }
   console.log(`[rows] ${tablePda.slice(0,8)} sigs=${signatures.length} rows=${rows.length}`);
 
   // Lazy catalog ingest: cold fetches mean these rows weren't in our search
@@ -372,9 +461,10 @@ async function backgroundRefresh(
 
   entry.rows = [...newRows, ...entry.rows].slice(0, limit);
   if (overlapFound && meta) entry.lastTimestamp = meta.lastTimestamp;
-  entry.json = JSON.stringify(buildRowsResponse(tablePda, entry.rows, limit, undefined, updateHeadCursor(entry, limit)));
+  const nextCur = updateHeadCursor(entry, limit);
+  entry.json = JSON.stringify(buildRowsResponse(tablePda, entry.rows, limit, undefined, nextCur));
   rowsCache.set(key, entry, ttl);
-  setDiskCache("rows", key, entry.json).catch(() => {});
+  setDiskCache("rows", key, serializeRowsForDisk(tablePda, entry.rows, limit, undefined, nextCur)).catch(() => {});
   console.log(`[rows:bg] ${tablePda.slice(0,8)} +${newRows.length} rows`);
 }
 
@@ -382,7 +472,7 @@ tableRouter.get("/:tablePda/rows", async (c) => {
   const tablePda = c.req.param("tablePda");
   const limit = Math.min(Number(c.req.query("limit")) || 50, 100);
   const before = c.req.query("before") || undefined;
-  const fresh = c.req.query("fresh") === "true";
+  const fresh = isFreshParam(c.req.query("fresh"));
 
   if (!isValidPublicKey(tablePda)) {
     return c.json({ error: "invalid table PDA" }, 400);
@@ -403,16 +493,15 @@ tableRouter.get("/:tablePda/rows", async (c) => {
       return respondWithEtag(c, { ...JSON.parse(mem.json), cached: true }, etagFor(mem.json));
     }
 
-    // Disk cache hit — promote to memory, then serve.
+    // Disk cache hit - promote to memory, then serve.
     const disk = await getDiskCache("rows", key);
     if (disk) {
-      const json = disk.toString("utf8");
-      const entry = entryFromJson(json, isHead);
-      rowsCache.set(key, entry, ttl);
-      // Lazy ingest on disk promote: the FTS5 index lives in a separate
-      // table that disk-cache promotion alone doesn't touch.
-      if (isHead && entry.rows) lazyIngestRows(tablePda, entry.rows);
-      return respondWithEtag(c, { ...JSON.parse(json), cached: true }, etagFor(json));
+      const entry = await hydrateRowsFromDisk(disk.toString("utf8"), isHead).catch(() => null);
+      if (entry) {
+        rowsCache.set(key, entry, ttl);
+        if (isHead && entry.rows) lazyIngestRows(tablePda, entry.rows);
+        return respondWithEtag(c, { ...JSON.parse(entry.json), cached: true }, etagFor(entry.json));
+      }
     }
   }
 
@@ -433,11 +522,12 @@ tableRouter.get("/:tablePda/rows", async (c) => {
     // Serve stale disk cache on RPC failure instead of 500
     const stale = await getDiskCache("rows", key);
     if (stale) {
-      const json = stale.toString("utf8");
-      const entry = entryFromJson(json, isHead);
-      rowsCache.set(key, entry, ttl);
-      console.warn(`[table] RPC failed for ${tablePda}, serving stale cache`);
-      return respondWithEtag(c, { ...JSON.parse(json), cached: true }, etagFor(json));
+      const entry = await hydrateRowsFromDisk(stale.toString("utf8"), isHead).catch(() => null);
+      if (entry) {
+        rowsCache.set(key, entry, ttl);
+        console.warn(`[table] RPC failed for ${tablePda}, serving stale cache`);
+        return respondWithEtag(c, { ...JSON.parse(entry.json), cached: true }, etagFor(entry.json));
+      }
     }
     console.error(`[table] failed to read ${tablePda}:`, message);
     return c.json({ error: "failed to read table" }, 500);
@@ -521,50 +611,57 @@ tableRouter.get("/:feedPda/thread/:threadPda", async (c) => {
     return c.json({ error: "invalid PDA" }, 400);
   }
 
-  const key = cacheKey("thread", feedPda, threadPda, String(replyLimit), String(feedScan));
+  const key = `thread:${JSON.stringify([feedPda, threadPda, replyLimit, feedScan])}`;
 
   // /thread entries skip background incremental refresh (two PDAs, composite
-  // shape). They get a vanilla 60s memory TTL — full re-fetch on miss.
+  // shape). They get a vanilla 60s memory TTL with an in-flight guard so a read
+  // started before /notify cannot repopulate stale cache afterward.
   async function fetchThread(): Promise<RowsCacheEntry> {
-    const [feedSigs, threadSigs] = await Promise.all([
-      fetchRecentSignatures(feedPda, feedScan),
-      fetchRecentSignatures(threadPda, replyLimit),
-    ]);
-    const [feedRows, threadRows] = await Promise.all([
-      resolveRowsFromSignatures(feedSigs),
-      resolveRowsFromSignatures(threadSigs),
-    ]);
-    // Edits and other instructions can reference the thread PDA. Only posts
-    // carry a post timestamp, independent of the transaction's block time.
-    const threadPosts = threadRows.filter(
-      (row): row is Record<string, unknown> & { time: number } =>
-        typeof row.time === "number" && Number.isFinite(row.time),
-    );
+    const read = {};
+    threadReads.set(key, read);
+    try {
+      const [feedSigs, threadSigs] = await Promise.all([
+        fetchRecentSignatures(feedPda, feedScan),
+        fetchRecentSignatures(threadPda, replyLimit),
+      ]);
+      const [feedRows, threadRows] = await Promise.all([
+        resolveRowsFromSignatures(feedSigs),
+        resolveRowsFromSignatures(threadSigs),
+      ]);
+      const threadPosts = threadRows.filter(
+        (row): row is Record<string, unknown> & { time: number } =>
+          typeof row.time === "number" && Number.isFinite(row.time),
+      );
 
-    const feedForThread = feedRows.filter(
-      (r) => (r as { threadPda?: string }).threadPda === threadPda,
-    );
-    const op = pickOp(feedForThread as Array<Record<string, unknown>>)
-      ?? pickOp(threadPosts)
-      ?? null;
+      const feedForThread = feedRows.filter(
+        (r) => (r as { threadPda?: string }).threadPda === threadPda,
+      );
+      const op = pickOp(feedForThread as Array<Record<string, unknown>>)
+        ?? pickOp(threadPosts)
+        ?? null;
 
-    const opSig = (op as { __txSignature?: string } | null)?.__txSignature;
-    const replies = threadPosts
-      .filter((row) => row.__txSignature !== opSig)
-      .sort((a, b) => a.time - b.time);
+      const opSig = (op as { __txSignature?: string } | null)?.__txSignature;
+      const replies = threadPosts
+        .filter((row) => row.__txSignature !== opSig)
+        .sort((a, b) => a.time - b.time);
 
-    const json = JSON.stringify({
-      threadPda,
-      feedPda,
-      op,
-      replies,
-      totalReplies: replies.length,
-    });
-    const entry: RowsCacheEntry = { json };
-    rowsCache.set(key, entry, HEAD_TTL);
-    lastRefresh.set(key, Date.now());
-    console.log(`[thread] ${threadPda.slice(0, 8)} op=${!!op} replies=${replies.length}`);
-    return entry;
+      const json = JSON.stringify({
+        threadPda,
+        feedPda,
+        op,
+        replies,
+        totalReplies: replies.length,
+      });
+      const entry: RowsCacheEntry = { json };
+      if (threadReads.get(key) === read) {
+        rowsCache.set(key, entry, HEAD_TTL);
+        lastRefresh.set(key, Date.now());
+      }
+      console.log(`[thread] ${threadPda.slice(0, 8)} op=${!!op} replies=${replies.length}`);
+      return entry;
+    } finally {
+      if (threadReads.get(key) === read) threadReads.delete(key);
+    }
   }
 
   const mem = rowsCache.get(key);
@@ -752,7 +849,7 @@ tableRouter.get("/:tablePda/index", async (c) => {
     const signatures = await fetchSignatureIndex(tablePda, INDEX_MAX_SIGS);
     const json = JSON.stringify({ tablePda, signatures, total: signatures.length });
     indexCache.set(key, json, INDEX_TTL);
-    setDiskCache("rows", key, json).catch(() => {});
+    setDiskCache("index", key, json).catch(() => {});
     return json;
   }
 
@@ -760,9 +857,8 @@ tableRouter.get("/:tablePda/index", async (c) => {
   const mem = indexCache.get(key);
   if (mem) return c.json({ ...JSON.parse(mem), cached: true });
 
-  // Disk cache — serve stale, NO background refresh
-  // Memory TTL handles staleness; next miss after 2 min triggers fresh fetch
-  const disk = await getDiskCache("rows", key);
+  // Disk cache (explicit 2m TTL on "index" type prevents silent freeze)
+  const disk = await getDiskCache("index", key);
   if (disk) {
     const json = disk.toString("utf8");
     indexCache.set(key, json, INDEX_TTL);
@@ -883,13 +979,13 @@ const THREADS_NOTIFY_LIMITS = [100, 500, 50, 20, 10, 5];
 
 tableRouter.post("/:tablePda/notify", async (c) => {
   const tablePda = c.req.param("tablePda");
-  const body = await c.req.json().catch(() => null);
+  const parsedBody = await readJsonBodyWithLimit<{ txSignature?: unknown; signer?: unknown }>(c.req.raw);
+  if (!parsedBody.ok) {
+    return c.json({ error: parsedBody.error }, parsedBody.status);
+  }
+  const body = parsedBody.body;
   const txSig = body?.txSignature;
   const signer = body?.signer;
-
-  // Drop the writer's cached assets list so their next /user/.../assets
-  // call returns the new note instead of stale cache.
-  if (typeof signer === "string") invalidateUserAssets(signer);
 
   if (!txSig || typeof txSig !== "string") {
     return c.json({ error: "txSignature required" }, 400);
@@ -899,15 +995,42 @@ tableRouter.post("/:tablePda/notify", async (c) => {
     return c.json({ error: "invalid table PDA" }, 400);
   }
 
-  // /notify is unauthenticated, so the request only names a tx: the row is
-  // always decoded from chain and any `row` in the body is ignored. A tx the
-  // RPC cannot serve yet falls through to the invalidate path below.
-  const row = await readSingleRow(txSig).catch(() => null);
+  // /notify is unauthenticated: fetch the single outer tx once and enforce
+  // (a) meta.err === null (400) and (b) :tablePda is referenced in accountKeys (403),
+  // driven through the Dafny-proved ingest/notifyAndIndex machine.
+  const outer = await readOuterNotifyTx(txSig).catch(() => ({ found: false as const }));
+  if (outer?.found) {
+    const receiptSucceeded = outer.err === null || outer.err === undefined;
+    const tableMatched = outer.accountKeys.includes(tablePda);
+    const proof = evaluateNotifyProof({
+      chain: "solana",
+      bodyBytes: parsedBody.bytes,
+      txFound: true,
+      receiptSucceeded,
+      contractMatched: true,
+      tableMatched,
+    });
+    if (!proof.allowIndexWrite) {
+      if (!receiptSucceeded) {
+        return c.json({ error: "transaction failed on chain" }, 400);
+      }
+      return c.json({ error: "transaction does not reference target table" }, 403);
+    }
+  }
+
+  // Defer writer user-asset invalidation until tx and table checks pass.
+  if (typeof signer === "string") invalidateUserAssets(signer);
+
+  const row =
+    outer && !outer.found
+      ? null
+      : await readSingleRow(
+          txSig,
+          outer?.found ? { signer: outer.signer, blockTime: outer.blockTime, tx: outer.tx } : undefined,
+        ).catch(() => null);
 
   if (!row) {
-    // Even if we can't get the row, invalidate cache so next fetch is fresh.
-    // Memory only: the disk copy may carry earlier notified rows the RPC has
-    // not indexed yet, and the null-meta refresh path keeps it converging.
+    invalidateThreads(tablePda);
     for (const limit of [50, 100, 20, 10, 5]) {
       const key = cacheKey(tablePda, String(limit), "");
       rowsCache.delete(key);
@@ -918,7 +1041,7 @@ tableRouter.post("/:tablePda/notify", async (c) => {
       rowsCache.delete(key);
       lastRefresh.delete(key);
     }
-    console.log(`[notify] ${tablePda.slice(0, 12)}… tx:${txSig.slice(0, 12)}… invalidated (row not available)`);
+    console.log(`[notify] ${tablePda.slice(0, 12)}... tx:${txSig.slice(0, 12)}... invalidated (row not available)`);
     return c.json({ ok: true, cached: false });
   }
 
@@ -928,23 +1051,20 @@ tableRouter.post("/:tablePda/notify", async (c) => {
   sliceCache.set(rowKey, rowJson, SLICE_ROW_TTL);
   setDiskCache("meta", rowKey, rowJson).catch(() => {});
 
-  // Prepend row to all cached head-page entries for this table. Mutates the
-  // entry's `rows` array (used by backgroundRefresh) and re-stringifies json
-  // for the next HTTP response. lastTimestamp is left alone — the next
-  // backgroundRefresh will stamp it when it sees the chain ts matches.
-  const touchedKeys: string[] = [];
+  // Invalidate any cached singular /:feedPda/thread/:threadPda entries referencing tablePda.
+  invalidateThreads(tablePda);
+
+  const touchedKeys: Array<{ key: string; limit: number }> = [];
   for (const limit of [50, 100, 20, 10, 5]) {
     const key = cacheKey(tablePda, String(limit), "");
     let existing = rowsCache.get(key);
     if (!existing || !existing.rows) {
-      // Nothing in memory to prepend into. Promote the disk copy instead of
-      // dropping it: it may carry earlier notified rows the RPC has not
-      // indexed yet, and this row must join them, not replace them with a
-      // cold fetch that has neither.
       const disk = await getDiskCache("rows", key);
       if (!disk) continue;
       try {
-        existing = entryFromJson(disk.toString("utf8"), true);
+        const hydrated = await hydrateRowsFromDisk(disk.toString("utf8"), true);
+        if (!hydrated) continue;
+        existing = hydrated;
       } catch {
         deleteDiskCache("rows", key).catch(() => {});
         continue;
@@ -953,15 +1073,18 @@ tableRouter.post("/:tablePda/notify", async (c) => {
     const pageRows = existing.rows ?? [];
     if (pageRows.some((r) => (r as { __txSignature?: string }).__txSignature === txSig)) continue;
     existing.rows = [row, ...pageRows].slice(0, limit);
-    existing.json = JSON.stringify(buildRowsResponse(tablePda, existing.rows, limit, undefined, updateHeadCursor(existing, limit)));
+    const nextCur = updateHeadCursor(existing, limit);
+    existing.json = JSON.stringify(buildRowsResponse(tablePda, existing.rows, limit, undefined, nextCur));
     rowsCache.set(key, existing, HEAD_TTL);
-    touchedKeys.push(key);
+    touchedKeys.push({ key, limit });
   }
 
-  // Write-through: the disk copy is what a restart or eviction promotes, so
-  // it has to carry the prepended row too.
-  for (const key of touchedKeys) {
-    setDiskCache("rows", key, rowsCache.get(key)!.json).catch(() => {});
+  for (const { key, limit } of touchedKeys) {
+    const entry = rowsCache.get(key);
+    if (entry?.rows) {
+      const diskPayload = serializeRowsForDisk(tablePda, entry.rows, limit, undefined, entry.nextCursor ?? null);
+      setDiskCache("rows", key, diskPayload).catch(() => {});
+    }
   }
 
   // Set refresh timestamp to NOW so background refresh doesn't overwrite
@@ -1039,15 +1162,16 @@ tableRouter.get("/:tablePda/meta", async (c) => {
 const dbrootCache = new MemoryCache<string>(10);
 const DBROOT_TTL = 5 * 60 * 1000;
 
-const DB_ROOT_ID = "iqchan";
+const DB_ROOT_ID = process.env.IQ_DB_ROOT_ID || "iqchan";
 
 tableRouter.get("/dbroot", async (c) => {
-  const key = "dbroot:" + DB_ROOT_ID;
+  const requestedId = c.req.query("id") || DB_ROOT_ID;
+  const key = "dbroot:" + requestedId;
   const cached = dbrootCache.get(key);
   if (cached) return c.json(JSON.parse(cached));
 
   try {
-    const dbRootSeed = iqlabs.utils.toSeedBytes(DB_ROOT_ID);
+    const dbRootSeed = iqlabs.utils.toSeedBytes(requestedId);
     const dbRootKey = iqlabs.contract.getDbRootPda(Buffer.from(dbRootSeed));
 
     const info = await metaRpc.getAccountInfo(dbRootKey);
@@ -1068,12 +1192,17 @@ tableRouter.get("/dbroot", async (c) => {
 
     const globalHexes = rawGlobalSeeds.map(toHex);
 
-    // Batch-fetch table names for all global seeds (server-side, avoids N client requests)
+    // Batch-fetch table names for all global seeds; handle both raw 32-byte seeds
+    // and post-upgrade UTF-8 hint seeds via toSeedBytes.
     const tableNames: Record<string, string> = {};
     await Promise.allSettled(
       globalHexes.map(async (hex: string) => {
         try {
-          const seedBytes = Buffer.from(hex, "hex");
+          const rawBuf = Buffer.from(hex, "hex");
+          const seedBytes =
+            rawBuf.length === 32
+              ? rawBuf
+              : Buffer.from(iqlabs.utils.toSeedBytes(rawBuf.toString("utf8")));
           const tablePda = iqlabs.contract.getTablePda(dbRootKey, seedBytes);
           const tInfo = await metaRpc.getAccountInfo(tablePda);
           if (tInfo) {

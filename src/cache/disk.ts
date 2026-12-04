@@ -40,13 +40,30 @@ function pathFor(network: Network, type: string, key: string): string {
   return join(base, type, hashKey(key) + ext);
 }
 
-// Disk cache is permanent for immutable on-chain data (rows, meta, img).
-// User data is mutable (profile updates, connections) so it still expires.
-const DISK_TTL: Partial<Record<string, number>> = {
-  user: 2 * 60 * 1000,    // 2 minutes — mutable profile/connection data
+// Explicit TTLs for mutable cache classes so disk entries never silently freeze
+// after L1 memory expires. Immutable on-chain payloads (meta, img, render,
+// view, site, site-file, signer-index) stay permanent subject to LRU eviction.
+export const DISK_TTL: Partial<Record<CacheType, number>> = {
+  user: 2 * 60 * 1000,          // 2 minutes - mutable profile/assets/connections
+  index: 2 * 60 * 1000,         // 2 minutes - mutable signature index
+  sns: 5 * 60 * 1000,           // 5 minutes - mutable SNS domain records
+  ens: 30 * 60 * 1000,          // 30 minutes - mutable ENS records
+  rows: 24 * 60 * 60 * 1000,    // 24 hours - compact /rows page snapshots
 };
 
-type CacheType = "meta" | "img" | "rows" | "user" | "render" | "view" | "site" | "site-file" | "signer-index" | "sns" | "ens";
+export type CacheType =
+  | "meta"
+  | "img"
+  | "rows"
+  | "index"
+  | "user"
+  | "render"
+  | "view"
+  | "site"
+  | "site-file"
+  | "signer-index"
+  | "sns"
+  | "ens";
 
 export async function getDiskCache(
   type: CacheType,
@@ -133,4 +150,3 @@ export async function setDiskCache(
   const sk = storeKey(network, type, key);
   await chainOnKey(sk, () => writeDiskEntry(type, key, data, network));
 }
-

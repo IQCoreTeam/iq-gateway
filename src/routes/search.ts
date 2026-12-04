@@ -9,12 +9,16 @@
 // every keystroke.
 
 import { Hono } from "hono";
-import { searchCatalog, catalogStats, type CatalogEntry } from "../cache/catalog";
+import { searchCatalog, catalogStats, MAX_SEARCH_QUERY_CHARS, type CatalogEntry } from "../cache/catalog";
 
 export const searchRouter = new Hono();
 
 searchRouter.get("/", async (c) => {
-  const q = c.req.query("q") ?? "";
+  const rawQ = c.req.query("q") ?? "";
+  if (rawQ.length > MAX_SEARCH_QUERY_CHARS) {
+    return c.json({ error: "query too long", maxChars: MAX_SEARCH_QUERY_CHARS }, 400);
+  }
+  const q = rawQ;
   const kindParam = c.req.query("kind");
   const limit = Number(c.req.query("limit"));
   // Optional network filter. Without it, search spans every network (global

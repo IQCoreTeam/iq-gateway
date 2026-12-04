@@ -1,6 +1,8 @@
 import { Hono } from "hono";
 import { readAsset, generateETag } from "../chain/solana";
 import { metaCache, TTL, getDiskCache, setDiskCache } from "../cache";
+import { isValidSolanaSignature, isFreshParam } from "../utils";
+import { evaluateViewProto, sanitizeHostHeader } from "../verified/sites";
 
 export const metaRouter = new Hono();
 
@@ -15,9 +17,9 @@ interface RawMeta {
 metaRouter.get("/:sig", async (c) => {
   let sig = c.req.param("sig");
   if (sig.endsWith(".json")) sig = sig.slice(0, -5);
-  if (!sig || sig.length < 80) return c.json({ error: "invalid signature" }, 400);
+  if (!isValidSolanaSignature(sig)) return c.json({ error: "invalid signature" }, 400);
 
-  const fresh = c.req.query("fresh") === "1";
+  const fresh = isFreshParam(c.req.query("fresh"));
   const cacheKey = `meta:${sig}`;
   let raw: RawMeta | null = null;
 
@@ -58,8 +60,8 @@ metaRouter.get("/:sig", async (c) => {
   if (!raw) return c.json({ error: "not found" }, 404);
 
   // Build URLs dynamically
-  const proto = c.req.header("X-Forwarded-Proto") || "http";
-  const host = c.req.header("Host") || "localhost:3000";
+  const proto = evaluateViewProto(c.req.header("X-Forwarded-Proto") ?? "http");
+  const host = sanitizeHostHeader(c.req.header("Host"), "localhost:3000");
   const basePath = process.env.BASE_PATH || "";
   const baseUrl = `${proto}://${host}${basePath}`;
 

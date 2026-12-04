@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { readAsset } from "../chain/solana";
 import { MemoryCache, TTL, getDiskCache, setDiskCache, deduped } from "../cache";
+import { isValidSolanaSignature, isFreshParam } from "../utils";
 
 export const dataRouter = new Hono();
 
@@ -9,9 +10,9 @@ const inflight = new Map<string, Promise<string>>();
 
 dataRouter.get("/:sig", async (c) => {
   const sig = c.req.param("sig");
-  if (!sig || sig.length < 80) return c.json({ error: "invalid signature" }, 400);
+  if (!isValidSolanaSignature(sig)) return c.json({ error: "invalid signature" }, 400);
 
-  const fresh = c.req.query("fresh") === "1";
+  const fresh = isFreshParam(c.req.query("fresh"));
   const cacheKey = `data:${sig}`;
 
   // `?fresh=1` skips both caches and recomputes, overwriting the stored entry.

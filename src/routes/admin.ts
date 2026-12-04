@@ -1,18 +1,25 @@
-// /admin/* — operator-only tunables and ops actions.
-//
-// Mounted only when ADMIN_TOKEN is set; otherwise the routes don't exist at
-// all (safer than a missing-token check that could be misconfigured to
-// allow everything). Bearer auth via Authorization header.
+// /admin/* - operator-only tunables and ops actions.
+// Uses constant-time SHA-256 + timingSafeEqual auth with dynamic env lookup.
 
 import { Hono } from "hono";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { getQueueStats, setQueueConfig } from "../chain/rpc-queue";
 import { isNetworkMode } from "../chain/evm/networks";
 
-const ADMIN_TOKEN = process.env.ADMIN_TOKEN;
+function sha256Buf(value: string): Buffer {
+  return createHash("sha256").update(value, "utf8").digest();
+}
 
 export function checkAdminAuth(authHeader: string | undefined): boolean {
-  const presented = authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : "";
-  return !!ADMIN_TOKEN && presented === ADMIN_TOKEN;
+  const token = process.env.ADMIN_TOKEN;
+  if (!token || !authHeader || !authHeader.startsWith("Bearer ")) return false;
+  const presented = authHeader.slice(7);
+  if (!presented) return false;
+  return timingSafeEqual(sha256Buf(presented), sha256Buf(token));
+}
+
+export function isAdminEnabled(): boolean {
+  return Boolean(process.env.ADMIN_TOKEN);
 }
 
 export const adminRouter = new Hono();
@@ -53,10 +60,7 @@ adminRouter.post("/queue", async (c) => {
   }
 });
 
-// ─── Durable EVM row index ops ───────────────────────────────────────────────
-// GET  /admin/evm-index?network=&dbroot=&table=   → backfill state + row count
-// POST /admin/evm-index {network, dbroot, table}  → run a backfill now
-
+// Durable EVM row index ops
 function evmIndexParams(network: unknown, dbroot: unknown, table: unknown):
   { network: string; dbroot: string; table: string } | { error: string } {
   if (typeof network !== "string" || !isNetworkMode(network)) return { error: "valid network required" };
@@ -88,14 +92,11 @@ adminRouter.post("/evm-index", async (c) => {
     const wrapper = buildEvmWrapper(p.network as Parameters<typeof buildEvmWrapper>[0]);
     const result = await runTableBackfill(
       { network: p.network, getProvider: wrapper.getProvider, config: wrapper.config },
-      p.dbroot, p.table,
+      p.dbroot,
+      p.table,
     );
     return c.json({ ...p, ...result });
   } catch (e) {
     return c.json({ error: e instanceof Error ? e.message : "backfill failed" }, 500);
   }
 });
-
-export function isAdminEnabled(): boolean {
-  return !!ADMIN_TOKEN;
-}

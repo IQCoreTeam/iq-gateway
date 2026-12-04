@@ -13,6 +13,7 @@ test("img unwraps image rows and repairs caches without changing legacy images",
     try {
       const { imgRouter } = await import("./src/routes/img");
       const { imageCache, getDiskCache, setDiskCache, TTL } = await import("./src/cache");
+      const { default: bs58 } = await import("bs58");
       const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a9XkAAAAASUVORK5CYII=", "base64");
       const webp = Buffer.from("RIFF0000WEBPVP8 ");
       const row = (kind, body) => Buffer.from(JSON.stringify({kind, body, who:"owner"}));
@@ -32,7 +33,9 @@ test("img unwraps image rows and repairs caches without changing legacy images",
       ]) cases.push([input, input, "image/png"]);
       let n = 0;
       for (const tier of ["memory", "disk"]) for (const [input, expected, mime] of cases) {
-        const sig = String(++n).padStart(3,"0") + "1".repeat(85);
+        const rawSig = Buffer.alloc(64, 7);
+        rawSig.writeUInt32BE(++n, 0);
+        const sig = bs58.encode(rawSig);
         if (tier === "memory") imageCache.set("img:"+sig, input, TTL.IMAGE);
         else await setDiskCache("img", sig, input);
         const response = await imgRouter.request("/"+sig+".png");

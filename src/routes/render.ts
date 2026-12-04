@@ -2,6 +2,8 @@ import { IQ_LOGO, SOLANA_INTERNET_LOGO, RENDER_REVISION } from "../branding";
 import { Hono } from "hono";
 import { readAsset, generateETag, decodeAssetData, detectImageType } from "../chain/solana";
 import { imageCache, TTL, getDiskCache, setDiskCache } from "../cache";
+import { isValidSolanaSignature } from "../utils";
+import { SVG_SANDBOX_CSP } from "../verified/sites";
 
 export const renderRouter = new Hono();
 
@@ -192,7 +194,7 @@ renderRouter.get("/:sig", async (c) => {
   let sig = c.req.param("sig");
   if (sig.endsWith(".png")) sig = sig.slice(0, -4);
   if (sig.endsWith(".svg")) sig = sig.slice(0, -4);
-  if (!sig || sig.length < 80) return c.text("invalid signature", 400);
+  if (!isValidSolanaSignature(sig)) return c.text("invalid signature", 400);
 
   const isPng = Resvg !== null;
   const format = isPng ? "png" : "svg";
@@ -250,6 +252,8 @@ renderRouter.get("/:sig", async (c) => {
   return c.body(new Uint8Array(buf), 200, {
     "Content-Type": contentType,
     "Cache-Control": "public, max-age=300, must-revalidate",
+    "X-Content-Type-Options": "nosniff",
+    ...(isPng ? {} : { "Content-Security-Policy": SVG_SANDBOX_CSP }),
     ETag: etag,
   });
 });

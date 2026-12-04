@@ -3,6 +3,8 @@ import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { logger } from "hono/logger";
 import { serveStatic } from "hono/bun";
+import { existsSync, statSync } from "node:fs";
+import { join, resolve, relative } from "node:path";
 import { initCacheStore } from "./cache/store";
 import { initChain } from "./chain";
 import type { Context, Next } from "hono";
@@ -218,14 +220,39 @@ if (MODE === "evm") {
     app.get("/", homeHandler);
   }
 
-  // Chain-specific route prefixes route by PATH, not id shape — their path
-  // segment is a name/domain, not a chain id (e.g. /sns/nubs, /ens/vitalik.eth).
-  const SOLANA_ONLY = ["/sns", "/site"];
+  // Chain-specific route prefixes route by PATH, not id shape.
+  const SOLANA_ONLY = ["/sns", "/site", "/token-meta", "/skill", "/collection"];
   const EVM_ONLY = ["/ens"];
   const startsWithAny = (p: string, prefixes: string[]) =>
     prefixes.some((x) => p === x || p.startsWith(x + "/"));
 
-  // Dispatcher: resolve per request → forward to the right sub-app.
+  // Restore .sol.site host routing in multi mode (before the catch-all dispatcher).
+  if (wrappers.solana) {
+    await mountSolSiteMiddleware(app);
+  }
+
+  // Restore public/ static asset reachability in multi mode before app.all("/*").
+  const publicRoot = resolve("./public");
+  const staticHandler = serveStatic({ root: "./public" });
+  app.use("/*", async (c, next) => {
+    if (c.req.method === "GET" || c.req.method === "HEAD") {
+      const reqPath = c.req.path;
+      if (reqPath !== "/" && !reqPath.includes("..") && !reqPath.includes("\\")) {
+        const candidate = resolve(publicRoot, reqPath.replace(/^\/+/, ""));
+        const rel = relative(publicRoot, candidate);
+        if (rel && !rel.startsWith("..") && !rel.startsWith("/") && existsSync(candidate)) {
+          try {
+            if (statSync(candidate).isFile()) {
+              return staticHandler(c, next);
+            }
+          } catch {}
+        }
+      }
+    }
+    return next();
+  });
+
+  // Dispatcher: resolve per request -> forward to the right sub-app.
   app.all("/*", async (c) => {
     const path = c.req.path;
 
@@ -234,8 +261,6 @@ if (MODE === "evm") {
       return solApp.fetch(c.req.raw);
     }
     if (startsWithAny(path, EVM_ONLY)) {
-      // EVM-only prefix: default to the EVM default network ("0x" sentinel forces
-      // it), ?network may override to an L2.
       const resolved = resolveChain("0x", c.req.query("network"));
       const network = "error" in resolved ? null : resolved.chain === "evm" ? resolved.network : null;
       const wrapper = network ? (wrappers[network] as EvmWrapper | undefined) : undefined;
@@ -250,8 +275,6 @@ if (MODE === "evm") {
     if (resolved.chain === "solana") return solApp.fetch(c.req.raw);
     return evmApp.fetch(c.req.raw, { chain: wrapper as EvmWrapper, network: resolved.network });
   });
-
-  app.use("/*", serveStatic({ root: "./public" }));
 
   // Background catalog backfill for whichever chains are active.
   if (wrappers.solana) {
@@ -341,33 +364,7 @@ async function bootSolana(target: Hono<any>): Promise<void> {
     mountDocs(target, openapiSpec, "IQ Gateway API");
     target.route("/", r.healthRouter);
 
-    target.use("/*", async (c: Context, next: Next) => {
-      if (isReservedGatewayPath(c.req.path)) return next();
-      const host = normalizeHost(c.req.header("host"));
-      if (!host) return next();
-      const SOL_SITE = ".sol.site";
-      if (!host.endsWith(SOL_SITE)) return next();
-      const domain = host.slice(0, -SOL_SITE.length);
-      if (!domain) return next();
-      const resolved = await resolveDomainToSig(domain);
-      if (!resolved) return next();
-      if (!isSafePath(c.req.path)) return c.text("bad path", 400);
-      const slash = resolved.indexOf("/");
-      const sig = slash === -1 ? resolved : resolved.slice(0, slash);
-      const recordPath = slash === -1 ? "" : resolved.slice(slash + 1);
-      const reqPath = c.req.path;
-      const filePath = (reqPath === "/" || reqPath === "") && recordPath ? `/${recordPath}` : reqPath;
-      const response = await serveManifestPath({
-        manifestSig: sig, filePath, spaFallback: true,
-        ifNoneMatch: c.req.header("If-None-Match") ?? null,
-        range: c.req.header("Range") ?? null,
-      });
-      if (response.status === 304) return c.body(null, 304);
-      const headers: Record<string, string> = {};
-      response.headers.forEach((v, k) => { headers[k] = v; });
-      const body = await response.arrayBuffer();
-      return c.body(body, response.status as 200 | 206, headers);
-    });
+    await mountSolSiteMiddleware(target);
 
     target.get("/", homeHandler);
     const { startBackfill } = await import("./backfill");
@@ -378,4 +375,45 @@ async function bootSolana(target: Hono<any>): Promise<void> {
   }
 }
 
-export default { port, fetch: app.fetch, idleTimeout: 120 };
+async function mountSolSiteMiddleware(target: Hono<any>): Promise<void> {
+  const { serveManifestPath } = await import("./routes/site");
+  const { resolveDomainToSig } = await import("./chain/solana/sns");
+  const { isReservedGatewayPath, normalizeHost, isSafePath } = await import("./site-hosts");
+
+  target.use("/*", async (c: Context, next: Next) => {
+    if (isReservedGatewayPath(c.req.path)) return next();
+    const host = normalizeHost(c.req.header("host"));
+    if (!host) return next();
+    const SOL_SITE = ".sol.site";
+    if (!host.endsWith(SOL_SITE)) return next();
+    const domain = host.slice(0, -SOL_SITE.length);
+    if (!domain) return next();
+    const resolved = await resolveDomainToSig(domain);
+    if (!resolved) return next();
+    if (!isSafePath(c.req.path)) return c.text("bad path", 400);
+    const slash = resolved.indexOf("/");
+    const sig = slash === -1 ? resolved : resolved.slice(0, slash);
+    const recordPath = slash === -1 ? "" : resolved.slice(slash + 1);
+    const reqPath = c.req.path;
+    const filePath = (reqPath === "/" || reqPath === "") && recordPath ? `/${recordPath}` : reqPath;
+    const response = await serveManifestPath({
+      manifestSig: sig,
+      filePath,
+      spaFallback: true,
+      ifNoneMatch: c.req.header("If-None-Match") ?? null,
+      range: c.req.header("Range") ?? null,
+    });
+    if (response.status === 304) return c.body(null, 304);
+    const headers: Record<string, string> = {};
+    response.headers.forEach((v, k) => { headers[k] = v; });
+    const body = await response.arrayBuffer();
+    return c.body(body, response.status as 200 | 206 | 416, headers);
+  });
+}
+
+export default {
+  port,
+  ...(process.env.HOST ? { hostname: process.env.HOST } : {}),
+  fetch: app.fetch,
+  idleTimeout: 120,
+};
