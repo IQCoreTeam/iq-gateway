@@ -4,18 +4,29 @@
 // all (safer than a missing-token check that could be misconfigured to
 // allow everything). Bearer auth via Authorization header.
 
+import { createHash, timingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
-import { timingSafeEqual } from "node:crypto";
 import { getQueueStats, setQueueConfig } from "../chain/rpc-queue";
 import { isNetworkMode } from "../chain/evm/networks";
 
-export function checkAdminAuth(authHeader: string | undefined): boolean {
-  const token = process.env.ADMIN_TOKEN;
-  const presented = authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : "";
-  if (!token || !presented) return false;
-  const a = Buffer.from(presented, "utf8");
-  const b = Buffer.from(token, "utf8");
-  return a.length === b.length && timingSafeEqual(a, b);
+function safeTokenEqual(presented: string, expected: string): boolean {
+  // Compare fixed-length SHA-256 digests via timingSafeEqual so neither
+  // token bytes nor token length leak through timing side channels.
+  const presentedDigest = createHash("sha256").update(presented, "utf8").digest();
+  const expectedDigest = createHash("sha256").update(expected, "utf8").digest();
+  return timingSafeEqual(presentedDigest, expectedDigest);
+}
+
+export function checkAdminAuth(
+  authHeader: string | undefined,
+  expectedToken?: string,
+): boolean {
+  const expected = arguments.length >= 2 ? expectedToken : process.env.ADMIN_TOKEN;
+  if (!expected) return false;
+  const hasBearer = typeof authHeader === "string" && authHeader.startsWith("Bearer ");
+  const presented = hasBearer ? authHeader.slice(7) : "";
+  const digestMatches = safeTokenEqual(presented, expected);
+  return hasBearer && digestMatches;
 }
 
 export const adminRouter = new Hono();
