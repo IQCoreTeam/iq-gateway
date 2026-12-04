@@ -38,3 +38,51 @@ export function isTxHash(s: string): boolean {
 export function isEvmAddress(s: string): boolean {
   return typeof s === "string" && isAddress(s);
 }
+
+/** Parse a JSON object request body enforcing a strict byte limit before
+ *  JSON.parse, checking both Content-Length and streamed body bytes. */
+export async function readJsonBodyWithLimit(
+  req: Request,
+  maxBytes: number,
+): Promise<{ tooLarge: true; body: null } | { tooLarge: false; body: Record<string, unknown> | null }> {
+  const rawLen = req.headers.get("content-length");
+  if (rawLen !== null) {
+    const len = Number(rawLen);
+    if (Number.isFinite(len) && len > maxBytes) {
+      await req.body?.cancel().catch(() => {});
+      return { tooLarge: true, body: null };
+    }
+  }
+  if (!req.body) return { tooLarge: false, body: null };
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return { tooLarge: true, body: null };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  if (total === 0) return { tooLarge: false, body: null };
+  const raw = Buffer.concat(chunks, total).toString("utf8");
+  try {
+    const parsed = JSON.parse(raw);
+    return {
+      tooLarge: false,
+      body: parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null,
+    };
+  } catch {
+    return { tooLarge: false, body: null };
+  }
+}

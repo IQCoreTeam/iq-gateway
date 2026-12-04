@@ -17,7 +17,8 @@ import {
 } from "../../cache/row-index";
 import { scheduleTableBackfill } from "../../chain/evm/log-index";
 import { invalidateUserAssets } from "./user";
-import { isTxHash, isEvmAddress } from "../../utils";
+import { isTxHash, isEvmAddress, readJsonBodyWithLimit } from "../../utils";
+import { EvmTxVerificationError } from "../../chain/evm/reader";
 import type { EvmEnv, EvmWrapper } from "../../chain/wrappers";
 
 export const tableRouter = new Hono<EvmEnv>();
@@ -627,7 +628,7 @@ tableRouter.get("/:dbRootId/:tableName/slice", async (c) => {
     const uncached: string[] = [];
 
     for (const h of hashes) {
-      const rowKey = cacheKey(network, "row", h);
+      const rowKey = cacheKey(network, "row", dbRootId, tableName, h);
       const mem = sliceCache.get(rowKey);
       if (mem) {
         if (mem !== "null") rows.push(JSON.parse(mem));
@@ -643,9 +644,20 @@ tableRouter.get("/:dbRootId/:tableName/slice", async (c) => {
       uncached.push(h);
     }
 
+    const fetched: Array<{ hash: string; row: Row | null }> = [];
     for (const h of uncached) {
-      const row = await chain.readSingleRow(h).catch(() => null);
-      const rowKey = cacheKey(network, "row", h);
+      let row: Row | null;
+      try {
+        row = await chain.readSingleRow(h, { dbRootId, tableName });
+      } catch (e) {
+        if (e instanceof EvmTxVerificationError) throw e;
+        row = null;
+      }
+      fetched.push({ hash: h, row });
+    }
+
+    for (const { hash: h, row } of fetched) {
+      const rowKey = cacheKey(network, "row", dbRootId, tableName, h);
       if (row) {
         const rowJson = JSON.stringify(row);
         sliceCache.set(rowKey, rowJson, SLICE_ROW_TTL);
@@ -671,6 +683,9 @@ tableRouter.get("/:dbRootId/:tableName/slice", async (c) => {
     const json = await deduped(inflight, key, fetchSlice);
     return c.json({ ...JSON.parse(json), cached: false });
   } catch (e) {
+    if (e instanceof EvmTxVerificationError) {
+      return c.json({ error: e.message }, 422);
+    }
     console.error("[table/slice] failed:", e instanceof Error ? e.message : e);
     return c.json({ error: "failed to decode rows" }, 500);
   }
@@ -693,22 +708,39 @@ tableRouter.get("/:dbRootId/:tableName/meta", async (c) => {
 
 // ─── POST /table/:dbRootId/:tableName/notify ─────────────────────────────────
 
+const NOTIFY_MAX_BYTES = 64 * 1024;
+
 tableRouter.post("/:dbRootId/:tableName/notify", async (c) => {
   const dbRootId = c.req.param("dbRootId");
   const tableName = c.req.param("tableName");
   const chain = c.get("chain");
   const network = c.get("network");
-  const body = await c.req.json().catch(() => null);
-  const txHash: string | undefined = body?.txHash || body?.txSignature;
-  const signer: string | undefined = body?.signer;
-
-  if (typeof signer === "string" && isEvmAddress(signer)) invalidateUserAssets(signer);
+  const parsed = await readJsonBodyWithLimit(c.req.raw, NOTIFY_MAX_BYTES);
+  if (parsed.tooLarge) return c.json({ error: "payload too large" }, 413, { Connection: "close" });
+  const body = parsed.body;
+  const txHash = typeof body?.txHash === "string"
+    ? body.txHash
+    : typeof body?.txSignature === "string"
+      ? body.txSignature
+      : undefined;
+  const signer = typeof body?.signer === "string" ? body.signer : undefined;
 
   if (!txHash || !isTxHash(txHash)) return c.json({ error: "valid txHash required" }, 400);
 
-  // /notify is unauthenticated: the row is always decoded from chain and any
+  // /notify is unauthenticated: the row is always decoded and verified from
+  // chain (contract target, receipt status, and table membership), and any
   // `row` in the body is ignored.
-  const row = await chain.readSingleRow(txHash).catch(() => null);
+  let row: Row | null;
+  try {
+    row = await chain.readSingleRow(txHash, { dbRootId, tableName });
+  } catch (e) {
+    if (e instanceof EvmTxVerificationError) {
+      return c.json({ error: e.message }, 422);
+    }
+    row = null;
+  }
+
+  if (signer && isEvmAddress(signer)) invalidateUserAssets(signer);
 
   if (!row) {
     invalidateThreads(network, dbRootId, tableName);
@@ -723,6 +755,7 @@ tableRouter.post("/:dbRootId/:tableName/notify", async (c) => {
   const rowJson = JSON.stringify(row);
   const rowKey = cacheKey(network, "row", txHash);
   sliceCache.set(rowKey, rowJson, SLICE_ROW_TTL);
+  sliceCache.set(cacheKey(network, "row", dbRootId, tableName, txHash), rowJson, SLICE_ROW_TTL);
   setDiskCache("meta", rowKey, rowJson, network).catch(() => {});
   // A successful acknowledgement guarantees the next indexed feed/thread read
   // can see this row. Background persistence races the posting client's refresh.
