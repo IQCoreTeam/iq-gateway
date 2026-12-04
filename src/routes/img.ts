@@ -1,22 +1,26 @@
 import { Hono } from "hono";
-import { readAsset, generateETag, decodeAssetData, detectImageType, parseRecord } from "../chain/solana";
-import { imageCache, TTL, getDiskCache, setDiskCache } from "../cache";
-import { isValidSolanaSignature } from "../utils";
+import { parseRecord } from "../chain/solana/reader";
+import { imageCache, TTL, getDiskCache, setDiskCache, deduped } from "../cache";
 import { evaluateGatewayImageSecurity } from "../verified/sites";
+import { resolveAdapter, type AdapterEnv } from "../chain/adapter";
 
-export const imgRouter = new Hono();
+export const imgRouter = new Hono<AdapterEnv>();
+const imgInflight = new Map<string, Promise<Buffer | null>>();
 
-imgRouter.get("/:sig", async (c) => {
-  let sig = c.req.param("sig");
-  if (sig.endsWith(".png")) sig = sig.slice(0, -4);
-  if (sig.endsWith(".jpg")) sig = sig.slice(0, -4);
-  if (!isValidSolanaSignature(sig)) return c.text("invalid signature", 400);
+imgRouter.get("/:id", async (c) => {
+  let id = c.req.param("id");
+  if (id.endsWith(".png")) id = id.slice(0, -4);
+  if (id.endsWith(".jpg")) id = id.slice(0, -4);
+  const { chain, network } = resolveAdapter(c);
+  if (!chain.validateId(id)) {
+    return c.text(chain.kind === "evm" ? "invalid tx hash" : "invalid signature", 400);
+  }
 
-  const cacheKey = `img:${sig}`;
+  const cacheKey = chain.kind === "solana" ? `img:${id}` : `${network}:img:${id}`;
 
   let buf = imageCache.get(cacheKey);
   if (!buf) {
-    const disk = await getDiskCache("img", sig);
+    const disk = await getDiskCache("img", id, network);
     if (disk) {
       buf = disk;
       imageCache.set(cacheKey, buf, TTL.IMAGE);
@@ -25,13 +29,15 @@ imgRouter.get("/:sig", async (c) => {
 
   if (!buf) {
     try {
-      const { data } = await readAsset(sig);
-      if (!data) return c.text("not found", 404);
-
-      buf = decodeAssetData(data);
-
-      imageCache.set(cacheKey, buf, TTL.IMAGE);
-      await setDiskCache("img", sig, buf);
+      buf = await deduped(imgInflight, cacheKey, async () => {
+        const { data } = await chain.readAsset(id);
+        if (!data) return null;
+        const decoded = chain.decodeAssetData(data);
+        imageCache.set(cacheKey, decoded, TTL.IMAGE);
+        await setDiskCache("img", id, decoded, network);
+        return decoded;
+      });
+      if (!buf) return c.text("not found", 404);
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : "unknown error";
       console.error("img fetch error:", msg);
@@ -46,19 +52,19 @@ imgRouter.get("/:sig", async (c) => {
       const decoded = Buffer.from(match[2], "base64");
       if (
         decoded.toString("base64").replace(/=+$/, "") === match[2].replace(/=+$/, "") &&
-        detectImageType(decoded) === match[1].toLowerCase()
+        chain.detectImageType(decoded) === match[1].toLowerCase()
       ) {
         buf = decoded;
         imageCache.set(cacheKey, buf, TTL.IMAGE);
-        await setDiskCache("img", sig, buf);
+        await setDiskCache("img", id, buf, network);
       }
     }
   }
 
-  const contentType = detectImageType(buf) || "image/png";
+  const contentType = chain.detectImageType(buf) || "image/png";
   const sec = evaluateGatewayImageSecurity(contentType);
 
-  const etag = generateETag(buf);
+  const etag = chain.generateETag(buf);
   if (c.req.header("If-None-Match") === etag) return c.body(null, 304);
 
   return c.body(new Uint8Array(buf), 200, {

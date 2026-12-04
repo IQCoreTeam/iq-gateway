@@ -1,54 +1,72 @@
 import { Hono } from "hono";
-import { readAsset } from "../chain/solana";
 import { MemoryCache, TTL, getDiskCache, setDiskCache, deduped } from "../cache";
-import { isValidSolanaSignature, isFreshParam } from "../utils";
+import { isFreshParam } from "../utils";
+import { resolveAdapter, type AdapterEnv } from "../chain/adapter";
 
-export const dataRouter = new Hono();
+export const dataRouter = new Hono<AdapterEnv>();
 
-const dataCache = new MemoryCache<string>(1000);
+const dataCache = new MemoryCache<string>(1000, 32 * 1024 * 1024);
 const inflight = new Map<string, Promise<string>>();
 
-dataRouter.get("/:sig", async (c) => {
-  const sig = c.req.param("sig");
-  if (!isValidSolanaSignature(sig)) return c.json({ error: "invalid signature" }, 400);
+dataRouter.get("/:id", async (c) => {
+  const id = c.req.param("id");
+  const { chain, network } = resolveAdapter(c);
+  if (!chain.validateId(id)) {
+    return c.json({ error: chain.kind === "evm" ? "invalid tx hash" : "invalid signature" }, 400);
+  }
 
   const fresh = isFreshParam(c.req.query("fresh"));
-  const cacheKey = `data:${sig}`;
+  const diskKey = `data:${id}`;
+  const memKey = chain.kind === "solana" ? diskKey : `${network}:${diskKey}`;
 
-  // `?fresh=1` skips both caches and recomputes, overwriting the stored entry.
-  // Lets a stale immutable entry (e.g. a transient null cached during an RPC
-  // outage) be healed without a redeploy.
   if (!fresh) {
-    // L1: Memory cache
-    const cached = dataCache.get(cacheKey);
-    if (cached) {
-      return c.json(JSON.parse(cached));
-    }
+    const cached = dataCache.get(memKey);
+    if (cached) return c.json(JSON.parse(cached));
 
-    // L2: Disk cache (keyed with "data:" prefix to avoid collision with /meta cache)
-    const disk = await getDiskCache("meta", cacheKey);
+    const disk = await getDiskCache("meta", diskKey, network);
     if (disk) {
       const text = new TextDecoder().decode(disk);
-      dataCache.set(cacheKey, text, TTL.META_IMMUTABLE);
+      dataCache.set(memKey, text, TTL.META_IMMUTABLE);
       return c.json(JSON.parse(text));
     }
   }
 
-  // L3: Fetch from chain (deduplicated)
   try {
-    const result = await deduped(inflight, cacheKey, async () => {
-      const { data, metadata, signer, blockTime, slot } = await readAsset(sig);
-      return JSON.stringify({ data, metadata, signature: sig, signer, blockTime, slot });
+    const result = await deduped(inflight, memKey, async () => {
+      const asset = await chain.readAsset(id);
+      if (chain.kind === "evm") {
+        return JSON.stringify({
+          data: asset.data,
+          metadata: asset.metadata,
+          txHash: id,
+          signer: asset.signer,
+          blockTime: asset.blockTime,
+          blockNumber: "blockNumber" in asset ? asset.blockNumber : null,
+        });
+      }
+      return JSON.stringify({
+        data: asset.data,
+        metadata: asset.metadata,
+        signature: id,
+        signer: asset.signer,
+        blockTime: asset.blockTime,
+        slot: "slot" in asset ? asset.slot : null,
+      });
     });
 
-    dataCache.set(cacheKey, result, TTL.META_IMMUTABLE);
-    await setDiskCache("meta", cacheKey, Buffer.from(result));
+    dataCache.set(memKey, result, TTL.META_IMMUTABLE);
+    await setDiskCache("meta", diskKey, Buffer.from(result), network);
 
     return c.json(JSON.parse(result));
   } catch (e: unknown) {
     const msg = e instanceof Error ? e.message : "unknown error";
-    if (msg.includes("not found") || msg.includes("instruction not found")) {
-      return c.json({ data: null, metadata: "", signature: sig }, 404);
+    if (msg.includes("not found") || msg.includes("instruction not found") || msg.includes("Unexpected function")) {
+      return c.json(
+        chain.kind === "evm"
+          ? { data: null, metadata: "", txHash: id }
+          : { data: null, metadata: "", signature: id },
+        404,
+      );
     }
     console.error("[/data] fetch error:", msg);
     return c.json({ error: "failed to fetch transaction data" }, 500);

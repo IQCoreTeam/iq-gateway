@@ -50,7 +50,7 @@ describe("inscription layout", () => {
   });
 
   test("evm viewer: ascii stays preformatted while prose can wrap", async () => {
-    const { renderHtmlPage: renderEvm } = await import("../src/routes/evm/view");
+    const { renderHtmlPage: renderEvm } = await import("../src/routes/view");
     const html = renderEvm(art, sig, BASE, `https://solscan.io/tx/${sig}`);
     expect(html).toContain(' preformatted" tabindex="0"');
     expect(html).toContain("    .-@@@@-.\n    |  안녕 |");

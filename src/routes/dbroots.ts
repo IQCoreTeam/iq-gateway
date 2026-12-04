@@ -1,61 +1,41 @@
-// /dbroots — discover every DbRoot on iqlabs in one call.
-//
-// Uses getProgramAccounts with a memcmp filter on the Anchor DbRoot
-// discriminator so only DbRoot accounts come back (a small set: one per dApp),
-// not the millions of other PDAs the program owns.
-//
-// Cached 30 min. DbRoots are near-static (new dApp launch or a table
-// registration is the only thing that mutates them), so a long TTL is fine.
+// Unified /dbroots route for Solana and EVM.
+// Solana: getProgramAccounts with Anchor DbRoot discriminator via SolanaRpcPool.
+// EVM:    seed file (config/known-dbroots.json) + dynamic seeds hydrated via SDK.
 
 import { Hono } from "hono";
-import { Connection, PublicKey } from "@solana/web3.js";
+import { PublicKey } from "@solana/web3.js";
 import { BorshAccountsCoder } from "@coral-xyz/anchor";
 import bs58 from "bs58";
+import { readFile } from "node:fs/promises";
+import { id as keccak } from "ethers";
 import { contract, utils } from "@iqlabs-official/solana-sdk";
 import { MemoryCache } from "../cache";
+import { withSolanaRpc } from "../chain/solana/rpc-pool";
+import { resolveAdapter, type AdapterEnv } from "../chain/adapter";
+import type { EvmWrapper } from "../chain/wrappers";
 
-export const dbrootsRouter = new Hono();
+export const dbrootsRouter = new Hono<AdapterEnv>();
+
+// ─── Solana DbRoots ──────────────────────────────────────────────────────────
 
 const PROGRAM_ID = new PublicKey(contract.DEFAULT_ANCHOR_PROGRAM_ID);
 const accountCoder = new BorshAccountsCoder(contract.IQ_IDL);
-// IDL-derived 8-byte tag every DbRoot account stores at offset 0. Using the
-// coder (not a hardcoded array) keeps this resilient if the program is ever
-// redeployed under a different program/account name.
 const DBROOT_DISCRIMINATOR = accountCoder.accountDiscriminator("DbRoot");
 
-const rpc = new Connection(
-  process.env.SOLANA_RPC_ENDPOINT || "https://api.mainnet-beta.solana.com",
-);
-
-/** One table hint as stored in db_root.table_seeds / global_table_seeds,
- *  with the table PDA pre-derived so clients only need a string compare.
- *
- *  Derivation mirrors the SDK's toSeedBytes: a human label is keccak256'd,
- *  while an already-hashed 64-hex hint is used as the seed verbatim. The
- *  resulting seed feeds getTablePda(dbRootPda, seed). */
 export interface TableHint {
-  /** utf-8 view if the bytes are printable, else null. */
   label: string | null;
-  /** hex of the raw hint bytes — always present. */
   hex: string;
-  /** the derived Table PDA (base58), or null if derivation failed. */
   tablePda: string | null;
 }
 
 export interface DbRootEntry {
   pda: string;
-  /** utf-8 view of db_root.id, or null when the id bytes aren't printable. */
   id: string | null;
-  /** hex of the raw id bytes — stable across all dApps. */
   idHex: string;
   creator: string | null;
-  /** create_table permission. empty = anyone may create. */
   tableCreators: string[];
-  /** create_ext / private-table permission. empty = anyone. */
   extCreators: string[];
-  /** db_root.table_seeds, raw. */
   tableSeeds: TableHint[];
-  /** db_root.global_table_seeds, raw. */
   globalTableSeeds: TableHint[];
 }
 
@@ -80,8 +60,6 @@ function toBuffer(v: unknown): Buffer {
   return Buffer.alloc(0);
 }
 
-// Treat tab/newline/space + printable ASCII as "displayable". Most dApps use
-// kebab-case ASCII for their db_root id; raw 32-byte seeds will fail this.
 function isPrintableUtf8(buf: Buffer): boolean {
   if (buf.length === 0) return false;
   for (const b of buf) {
@@ -97,9 +75,6 @@ function toHint(dbRootPda: PublicKey, v: unknown): TableHint {
   const label = printable ? buf.toString("utf8") : null;
   const hex = buf.toString("hex");
 
-  // Reproduce the SDK derivation: a printable label gets keccak256'd by
-  // toSeedBytes; a 64-hex hint is taken as raw seed bytes. Either way we pass
-  // the original hint string into toSeedBytes so its HEX_64 branch decides.
   let tablePda: string | null = null;
   try {
     const seedInput = label ?? hex;
@@ -124,7 +99,6 @@ function toPubkeyList(v: unknown): string[] {
 }
 
 function decodeDbRoot(pda: PublicKey, raw: Buffer): DbRootEntry {
-  // BorshAccountsCoder.decode strips the 8-byte discriminator before parsing.
   const decoded = accountCoder.decode("DbRoot", raw) as Record<string, unknown>;
   const tableSeeds = (decoded.table_seeds ?? decoded.tableSeeds ?? []) as unknown[];
   const globalTableSeeds = (decoded.global_table_seeds ?? decoded.globalTableSeeds ?? []) as unknown[];
@@ -145,16 +119,18 @@ function decodeDbRoot(pda: PublicKey, raw: Buffer): DbRootEntry {
 }
 
 async function fetchAllDbRoots(): Promise<DbRootsPayload> {
-  const accounts = await rpc.getProgramAccounts(PROGRAM_ID, {
-    filters: [
-      {
-        memcmp: {
-          offset: 0,
-          bytes: bs58.encode(DBROOT_DISCRIMINATOR),
+  const accounts = await withSolanaRpc((conn) =>
+    conn.getProgramAccounts(PROGRAM_ID, {
+      filters: [
+        {
+          memcmp: {
+            offset: 0,
+            bytes: bs58.encode(DBROOT_DISCRIMINATOR),
+          },
         },
-      },
-    ],
-  });
+      ],
+    }),
+  );
 
   const dbroots: DbRootEntry[] = [];
   for (const { pubkey, account } of accounts) {
@@ -165,8 +141,6 @@ async function fetchAllDbRoots(): Promise<DbRootsPayload> {
     }
   }
 
-  // Sort for stable output across calls: named dApps first (by id), then the
-  // rest by pda.
   dbroots.sort((a, b) => {
     if (a.id && b.id) return a.id.localeCompare(b.id);
     if (a.id) return -1;
@@ -181,9 +155,6 @@ async function fetchAllDbRoots(): Promise<DbRootsPayload> {
   };
 }
 
-/** Same payload the /dbroots route serves, with the same 30 min cache.
- *  Exposed for in-process consumers (e.g. catalog ingest) so they don't
- *  re-hit RPC just to walk the dApp tree. */
 export async function getCachedDbRoots(): Promise<DbRootsPayload> {
   const cached = cache.get(CACHE_KEY);
   if (cached) return JSON.parse(cached) as DbRootsPayload;
@@ -202,8 +173,116 @@ export async function getCachedDbRoots(): Promise<DbRootsPayload> {
   return payload;
 }
 
-dbrootsRouter.get("/", async (c) => {
+// ─── EVM DbRoots ─────────────────────────────────────────────────────────────
+
+type GetTablelistFn = (id: string) => Promise<any>;
+
+interface DbRootSeed {
+  id: string;
+}
+
+export interface EvmTableEntry {
+  name: string;
+  seedHex: string;
+}
+
+export interface EvmDbRootEntry {
+  id: string;
+  seedHex: string;
+  creator: string | null;
+  tables: EvmTableEntry[];
+  globalTables: EvmTableEntry[];
+}
+
+export interface EvmDbRootsPayload {
+  dbroots: EvmDbRootEntry[];
+  fetchedAt: number;
+  count: number;
+}
+
+const evmCacheByNet = new Map<string, { at: number; payload: EvmDbRootsPayload }>();
+const evmInflightByNet = new Map<string, Promise<EvmDbRootsPayload>>();
+const SEED_FILE = process.env.KNOWN_DBROOTS_FILE || "./config/known-dbroots.json";
+const dynamicSeeds = new Set<string>();
+
+export function noteDbRootId(id: string): void {
+  if (id && typeof id === "string") dynamicSeeds.add(id);
+}
+
+async function loadSeedFile(): Promise<DbRootSeed[]> {
   try {
+    const text = await readFile(SEED_FILE, "utf8");
+    const parsed = JSON.parse(text) as { dbroots?: DbRootSeed[] };
+    return Array.isArray(parsed.dbroots) ? parsed.dbroots : [];
+  } catch {
+    return [];
+  }
+}
+
+async function fetchAllEvmDbRoots(getTablelist: GetTablelistFn): Promise<EvmDbRootsPayload> {
+  const seeds = await loadSeedFile();
+  const ids = new Set<string>([
+    ...seeds.map((s) => s.id),
+    ...dynamicSeeds,
+  ]);
+
+  const dbroots: EvmDbRootEntry[] = [];
+  for (const id of ids) {
+    try {
+      const root = await getTablelist(id);
+      dbroots.push({
+        id,
+        seedHex: keccak(id),
+        creator: root.creator ?? null,
+        tables: root.tables,
+        globalTables: root.globalTables,
+      });
+    } catch (e) {
+      console.warn(`[dbroots] skipping ${id}: ${e instanceof Error ? e.message : e}`);
+    }
+  }
+
+  dbroots.sort((a, b) => a.id.localeCompare(b.id));
+
+  return {
+    dbroots,
+    fetchedAt: Date.now(),
+    count: dbroots.length,
+  };
+}
+
+export async function getCachedEvmDbRoots(
+  network: string,
+  getTablelist: GetTablelistFn,
+): Promise<EvmDbRootsPayload> {
+  const hit = evmCacheByNet.get(network);
+  if (hit && Date.now() - hit.at < TTL_MS) return hit.payload;
+
+  let pending = evmInflightByNet.get(network);
+  if (!pending) {
+    pending = (async () => {
+      try {
+        return await fetchAllEvmDbRoots(getTablelist);
+      } finally {
+        evmInflightByNet.delete(network);
+      }
+    })();
+    evmInflightByNet.set(network, pending);
+  }
+  const payload = await pending;
+  evmCacheByNet.set(network, { at: Date.now(), payload });
+  return payload;
+}
+
+// ─── Unified HTTP handler ────────────────────────────────────────────────────
+
+dbrootsRouter.get("/", async (c) => {
+  const { chain, network } = resolveAdapter(c);
+  try {
+    if (chain.kind === "evm") {
+      const evm = chain as EvmWrapper;
+      return c.json(await getCachedEvmDbRoots(network ?? evm.network, evm.getTablelistFromRoot));
+    }
     return c.json(await getCachedDbRoots());
   } catch (e) {
     console.error("[dbroots] failed:", e instanceof Error ? e.message : e);

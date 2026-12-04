@@ -1,21 +1,34 @@
 import { Hono } from "hono";
 import { readAsset, decodeAssetData, generateETag } from "../chain/solana";
-import { MemoryCache, TTL, getDiskCache, setDiskCache } from "../cache";
+import { MemoryCache, TTL, getDiskCache, setDiskCache, deduped } from "../cache";
 import { isSafePath } from "../site-hosts";
 import { isValidSolanaSignature } from "../utils";
 import { evaluateSiteFileResponse } from "../verified/sites";
 
 export const siteRouter = new Hono();
 
-const manifestCache = new MemoryCache<string>(200);
-const fileCache = new MemoryCache<Buffer>(500);
+const manifestCache = new MemoryCache<string>(200, 8 * 1024 * 1024);
+const fileCache = new MemoryCache<Buffer>(500, 64 * 1024 * 1024);
+const manifestInflight = new Map<string, Promise<Manifest>>();
+const fileInflight = new Map<string, Promise<Buffer>>();
 
-// Sequential read queue to avoid RPC rate limits.
-let readQueue: Promise<void> = Promise.resolve();
-function enqueueRead<T>(fn: () => Promise<T>): Promise<T> {
-  const result = readQueue.then(fn, fn);
-  readQueue = result.then(() => {}, () => {});
-  return result;
+// Bounded concurrency semaphore replacing the old global sequential readQueue.
+const SITE_READ_CONCURRENCY = Math.max(1, Number(process.env.SITE_READ_CONCURRENCY) || 8);
+let activeSiteReads = 0;
+const siteReadWaiters: Array<() => void> = [];
+
+async function withBoundedSiteRead<T>(fn: () => Promise<T>): Promise<T> {
+  if (activeSiteReads >= SITE_READ_CONCURRENCY) {
+    await new Promise<void>((resolve) => siteReadWaiters.push(resolve));
+  }
+  activeSiteReads++;
+  try {
+    return await fn();
+  } finally {
+    activeSiteReads--;
+    const next = siteReadWaiters.shift();
+    if (next) next();
+  }
 }
 
 // Normalized internal manifest format.
@@ -115,22 +128,24 @@ async function fetchManifest(sig: string): Promise<Manifest> {
     } catch {}
   }
 
-  const { data } = await readAsset(sig);
-  if (!data) throw new Error("manifest not found");
+  return deduped(manifestInflight, key, async () => {
+    const { data } = await withBoundedSiteRead(() => readAsset(sig));
+    if (!data) throw new Error("manifest not found");
 
-  const decoded = decodeAssetData(data);
-  const text = decoded.toString("utf-8");
-  const raw = JSON.parse(text);
-  const manifest = parseManifest(raw);
+    const decoded = decodeAssetData(data);
+    const text = decoded.toString("utf-8");
+    const raw = JSON.parse(text);
+    const manifest = parseManifest(raw);
 
-  if (Object.keys(manifest.files).length === 0) {
-    throw new Error("invalid manifest: no files found");
-  }
+    if (Object.keys(manifest.files).length === 0) {
+      throw new Error("invalid manifest: no files found");
+    }
 
-  const normalized = JSON.stringify(manifest);
-  manifestCache.set(key, normalized, TTL.META_IMMUTABLE);
-  await setDiskCache("site", sig, Buffer.from(normalized));
-  return manifest;
+    const normalized = JSON.stringify(manifest);
+    manifestCache.set(key, normalized, TTL.META_IMMUTABLE);
+    await setDiskCache("site", sig, Buffer.from(normalized));
+    return manifest;
+  });
 }
 
 async function fetchFile(sig: string): Promise<Buffer> {
@@ -158,18 +173,20 @@ async function fetchFile(sig: string): Promise<Buffer> {
     } catch {}
   }
 
-  return enqueueRead(async () => {
-    const rechecked = fileCache.get(key);
-    if (rechecked) return rechecked;
+  return deduped(fileInflight, key, () =>
+    withBoundedSiteRead(async () => {
+      const rechecked = fileCache.get(key);
+      if (rechecked) return rechecked;
 
-    const { data, metadata } = await readAsset(sig);
-    if (!data) throw new Error("file not found");
+      const { data, metadata } = await readAsset(sig);
+      if (!data) throw new Error("file not found");
 
-    const buf = decodeAssetData(data, metadata);
-    fileCache.set(key, buf, TTL.IMAGE);
-    await setDiskCache("site-file", diskKey, buf);
-    return buf;
-  });
+      const buf = decodeAssetData(data, metadata);
+      fileCache.set(key, buf, TTL.IMAGE);
+      await setDiskCache("site-file", diskKey, buf);
+      return buf;
+    }),
+  );
 }
 
 // Parse a single-range "bytes=start-end" header against a known total size.

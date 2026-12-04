@@ -1,15 +1,26 @@
+// Unified /health and /version routes for Solana, EVM, and multi-chain modes.
+
 import { Hono } from "hono";
 import pkg from "../../package.json" with { type: "json" };
 import { metaCache, imageCache, userStateCache } from "../cache/memory";
 import { snsCache, snsInflight } from "../chain/solana/sns";
+import { ensCache, ensInflight } from "../chain/evm/ens";
 import { getStats } from "../cache/store";
-import { getRpcMetrics } from "../chain/solana";
+import { getRpcMetrics as getSolRpcMetrics } from "../chain/solana";
+import { getSolanaRpcPool } from "../chain/solana/rpc-pool";
+import { getRpcMetrics as getEvmRpcMetrics, NETWORK as EVM_DEFAULT_NETWORK } from "../chain/evm";
 import { rowsCache, indexCache, sliceCache, inflight } from "./table";
+import {
+  rowsCache as evmRowsCache,
+  indexCache as evmIndexCache,
+  sliceCache as evmSliceCache,
+  inflight as evmInflight,
+} from "./evm/table";
+import { sseHub } from "./sse-hub";
+import type { AdapterEnv } from "../chain/adapter";
 
-export const healthRouter = new Hono();
+export const healthRouter = new Hono<AdapterEnv>();
 
-// Version comes from package.json so we never have to remember to bump
-// two files. process.env.VERSION still wins (lets ops override at runtime).
 const VERSION = process.env.VERSION || pkg.version;
 const START_TIME = Date.now();
 
@@ -23,22 +34,28 @@ function formatBytes(bytes: number): string {
 
 healthRouter.get("/health", async (c) => {
   const diskStats = await getStats();
+  const chain = c.get("chain");
+  const isEvm = chain?.kind === "evm";
 
-  return c.json({
+  const base = {
     status: "ok",
+    ...(isEvm ? { network: c.get("network") || EVM_DEFAULT_NETWORK } : {}),
     uptime: Math.floor((Date.now() - START_TIME) / 1000),
-    rpc: getRpcMetrics(),
+    rpc: isEvm ? getEvmRpcMetrics() : getSolRpcMetrics(),
+    rpcPool: isEvm ? undefined : getSolanaRpcPool().getMetrics(),
+    sse: sseHub.stats(),
     cache: {
       memory: {
         meta: metaCache.size(),
         images: imageCache.size(),
         userState: userStateCache.size(),
-        tableRows: rowsCache.size(),
-        tableIndex: indexCache.size(),
-        tableSlice: sliceCache.size(),
-        inflightReads: inflight.size,
-        sns: snsCache.size(),
-        snsInflight: snsInflight.size,
+        tableRows: isEvm ? evmRowsCache.size() : rowsCache.size(),
+        tableIndex: isEvm ? evmIndexCache.size() : indexCache.size(),
+        tableSlice: isEvm ? evmSliceCache.size() : sliceCache.size(),
+        inflightReads: isEvm ? evmInflight.size : inflight.size,
+        ...(isEvm
+          ? { ens: ensCache.size(), ensInflight: ensInflight.size }
+          : { sns: snsCache.size(), snsInflight: snsInflight.size }),
       },
       disk: {
         entries: diskStats.entryCount,
@@ -47,7 +64,9 @@ healthRouter.get("/health", async (c) => {
         usagePercent: Math.round(diskStats.usagePercent * 10) / 10,
       },
     },
-  });
+  };
+
+  return c.json(base);
 });
 
 healthRouter.get("/version", (c) => {

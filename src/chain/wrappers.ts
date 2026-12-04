@@ -1,17 +1,6 @@
 // Prebuilt chain-wrapper map.
-//
-// One object per supported (chain, network), built once at boot, each holding
-// its own RPC/provider. The resolver (src/resolver.ts) picks one per request
-// and attaches it as `ctx.chain`; handlers call `c.get("chain").readAsset(id)`
-// instead of importing a fixed chain module.
-//
-// Shared surface (both chains): readAsset, readSingleRow, listUserAssets,
-// readUserState, fetchUserConnections, getSignerSigs, getTableMetaCached,
-// getRpcMetrics, generateETag, decodeAssetData, detectImageType.
-// Chain-specific methods are optional and capability-gated by handlers via
-// `kind` (e.g. EVM-only readTableRows/resolveEns, Solana-only listUserSessions/
-// resolveDomainToSig). See the manager's note: table/gate/view/render genuinely
-// diverge, so those handlers branch on `kind` rather than pretending one shape.
+// Every wrapper conforms to ChainAdapter so unified routes can dispatch across
+// Solana and all 4 EVM networks cleanly.
 
 import * as sol from "./solana";
 import { resolveDomainToSig, resolveDomainOwner, resolveDomainRecord } from "./solana/sns";
@@ -25,14 +14,20 @@ import { createMetaCache } from "./evm/meta";
 import { resolveEns, reverseEns } from "./evm/ens";
 import { getSignerSigs as evmSignerSigs } from "./evm/signer-index";
 import { isAlchemyEnabled } from "./evm/alchemy";
-import { NETWORKS, type NetworkMode } from "./evm/networks";
+import { NETWORKS, isNetworkMode, type NetworkMode } from "./evm/networks";
+import { isValidSolanaSignature, isValidPublicKey, isTxHash, isEvmAddress } from "../utils";
 
-// ─── Solana wrapper (single network) ─────────────────────────────────────────
+// Solana wrapper (single network)
 
 export function buildSolanaWrapper() {
   return {
     kind: "solana" as const,
     network: "solana" as const,
+    idLabel: "signature" as const,
+    addressLabel: "pubkey" as const,
+    validateId: isValidSolanaSignature,
+    validateAddress: isValidPublicKey,
+    explorerTxUrl: (sig: string) => `https://solscan.io/tx/${encodeURIComponent(sig)}`,
     // shared surface
     readAsset: sol.readAsset,
     readSingleRow: sol.readSingleRow,
@@ -61,22 +56,38 @@ export function buildSolanaWrapper() {
 
 export type SolanaWrapper = ReturnType<typeof buildSolanaWrapper>;
 
-// ─── EVM wrapper (one per network) ───────────────────────────────────────────
+// EVM wrapper (one per network)
 
-/** Per-network RPC: IQETH_RPC_<NET> (e.g. IQETH_RPC_MONAD), then the legacy
- *  single IQETH_RPC_ENDPOINT, then the network's built-in default. */
-function rpcForNetwork(network: NetworkMode): string {
+/** Per-network RPC: IQETH_RPC_<NET> (e.g. IQETH_RPC_MONAD) always wins.
+ *  Legacy IQETH_RPC_ENDPOINT applies ONLY to the configured default EVM network
+ *  so it never clobbers the other 3 EVM chains in multi mode! */
+export function rpcForNetwork(network: NetworkMode): string {
   const perNet = process.env[`IQETH_RPC_${network.toUpperCase()}`];
-  return perNet || process.env.IQETH_RPC_ENDPOINT || NETWORKS[network].defaultRpc;
+  if (perNet) return perNet;
+  const defaultNet: NetworkMode = isNetworkMode(process.env.IQETH_NETWORK)
+    ? process.env.IQETH_NETWORK
+    : isNetworkMode(process.env.IQETH_DEFAULT_NETWORK)
+      ? process.env.IQETH_DEFAULT_NETWORK
+      : "sepolia";
+  if (network === defaultNet && process.env.IQETH_RPC_ENDPOINT) {
+    return process.env.IQETH_RPC_ENDPOINT;
+  }
+  return NETWORKS[network].defaultRpc;
 }
 
 export function buildEvmWrapper(network: NetworkMode) {
   const reader = createEvmReader(network, rpcForNetwork(network));
   const getTableMetaCached = createMetaCache(reader.fetchTableMeta);
+  const config = NETWORKS[network];
   return {
     kind: "evm" as const,
     network,
-    config: NETWORKS[network],
+    config,
+    idLabel: "txHash" as const,
+    addressLabel: "address" as const,
+    validateId: isTxHash,
+    validateAddress: isEvmAddress,
+    explorerTxUrl: (txHash: string) => `${config.explorer}/tx/${encodeURIComponent(txHash)}`,
     // shared surface
     readAsset: reader.readAsset,
     readSingleRow: reader.readSingleRow,
@@ -105,23 +116,11 @@ export function buildEvmWrapper(network: NetworkMode) {
 
 export type EvmWrapper = ReturnType<typeof buildEvmWrapper>;
 export type ChainWrapper = SolanaWrapper | EvmWrapper;
-
-/** Hono env for the EVM sub-app: the resolver injects the per-request wrapper
- *  (the network chosen by id-shape / ?network) + its network name. Handlers read
- *  `c.get("chain")` (EVM surface) and `c.get("network")` (cache key namespace). */
 export type EvmEnv = { Variables: { chain: EvmWrapper; network: string } };
-
-// ─── The map ─────────────────────────────────────────────────────────────────
 
 const EVM_NETWORKS = Object.keys(NETWORKS) as NetworkMode[];
 
-/** Build the wrapper map for whichever chains this process should serve.
- *  IQ_CHAIN locks to one chain (back-compat single-chain deploys); unset builds
- *  Solana + every EVM network so one process serves all. */
 export function buildWrappers(): Record<string, ChainWrapper> {
-  // IQ_CHAIN=multi is an explicit alias for unset (serve every chain), matching
-  // server.ts's mode selection; only "solana"/"evm" actually lock a single chain.
-  // Without this, lock === "multi" fell through to neither branch and left the map empty.
   const lock = process.env.IQ_CHAIN === "multi" ? undefined : process.env.IQ_CHAIN;
   const map: Record<string, ChainWrapper> = {};
   const wantSolana = !lock || lock === "solana";

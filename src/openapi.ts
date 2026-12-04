@@ -616,3 +616,34 @@ export const openapiSpec = {
     },
   },
 } as const;
+
+import { openapiSpec as evmOpenapiSpec } from "./openapi.evm";
+
+/** Unified OpenAPI spec for multi-chain mode combining Solana and EVM paths & tags. */
+export function buildMultiOpenApiSpec(): Record<string, unknown> {
+  const tagMap = new Map<string, { name: string; description: string }>();
+  for (const t of openapiSpec.tags) tagMap.set(t.name, { ...t });
+  for (const t of evmOpenapiSpec.tags) {
+    if (!tagMap.has(t.name)) tagMap.set(t.name, { ...t });
+  }
+
+  const paths: Record<string, unknown> = { ...openapiSpec.paths };
+  for (const [path, def] of Object.entries(evmOpenapiSpec.paths)) {
+    if (!Object.prototype.hasOwnProperty.call(paths, path)) {
+      paths[path] = def;
+    }
+  }
+
+  return {
+    openapi: openapiSpec.openapi,
+    info: {
+      ...openapiSpec.info,
+      title: "IQ Gateway (Multi-Chain)",
+      description:
+        "Unified read-only HTTP cache for IQ SDK on-chain data across Solana and EVM networks (Sepolia, Monad, Monad Testnet).",
+    },
+    servers: openapiSpec.servers,
+    tags: Array.from(tagMap.values()),
+    paths,
+  };
+}

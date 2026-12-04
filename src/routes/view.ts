@@ -1,34 +1,29 @@
 import { Hono } from "hono";
-import { readAsset, generateETag, decodeAssetData, detectImageType, parseRecord } from "../chain/solana";
+import { parseRecord } from "../chain/solana/reader";
 import { isPreformattedText } from "../inscription-layout";
 import { RENDER_REVISION, SOLANA_INTERNET_LOGO } from "../branding";
-import { imageCache, TTL, getDiskCache, setDiskCache } from "../cache";
+import { imageCache, TTL, getDiskCache, setDiskCache, deduped } from "../cache";
 import { escapeMarkup } from "./render";
-import { isValidSolanaSignature } from "../utils";
 import { evaluateViewProto, sanitizeHostHeader, VIEW_STRICT_CSP } from "../verified/sites";
+import { resolveAdapter, type AdapterEnv } from "../chain/adapter";
 
-export const viewRouter = new Hono();
+export const viewRouter = new Hono<AdapterEnv>();
+const viewInflight = new Map<string, Promise<Buffer | null>>();
 
-// ── small helpers ──────────────────────────────────────────────────────────
 function humanSize(n: number): string {
   return n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`;
 }
 function shortId(s: string): string {
   return s.length > 18 ? `${s.slice(0, 8)}...${s.slice(-6)}` : s;
 }
-// A data: URL is safe to drop into an attribute only when it is exactly a
-// base64 payload of the expected media type and carries no attribute breakers.
 function safeDataUrl(s: string, media: RegExp, maxLen = 6_000_000): boolean {
   return s.length <= maxLen && !/["'<>]/.test(s) && media.test(s);
 }
 
-// ── per-kind content: one dispatch, one place ───────────────────────────────
-// Images are delegated to /img (the single image-bytes endpoint, shared with
-// NFT render + posts); everything else is built from the decoded record.
 interface Screen { kind: string; size: string; who: string; top: boolean; html: string; }
 
-const imgScreen = (baseUrl: string, sig: string): string =>
-  `<img class="v-img" alt="inscribed image" src="${escapeMarkup(baseUrl)}/img/${escapeMarkup(sig)}">`;
+const imgScreen = (baseUrl: string, id: string): string =>
+  `<img class="v-img" alt="inscribed image" src="${escapeMarkup(baseUrl)}/img/${escapeMarkup(id)}">`;
 
 function audioScreen(body: string, who: string): string {
   const player = safeDataUrl(body, /^data:audio\/[a-z0-9.+-]+;base64,[a-z0-9+/]+=*$/i)
@@ -37,14 +32,17 @@ function audioScreen(body: string, who: string): string {
   return `<div class="deck"><div class="cover">no cover</div><div><div>on-chain audio</div><div class="dim">${escapeMarkup(who)}</div>${player}</div></div>`;
 }
 
-const BLOCKED_FILE_MIMES = new Set(["text/html", "application/xhtml+xml", "image/svg+xml", "text/javascript", "application/javascript"]);
+const BLOCKED_FILE_MIMES = new Set([
+  "text/html",
+  "application/xhtml+xml",
+  "image/svg+xml",
+  "text/javascript",
+  "application/javascript",
+]);
 
 function safeDecodeFileName(raw: string): string {
-  try {
-    return decodeURIComponent(raw);
-  } catch {
-    return raw;
-  }
+  try { return decodeURIComponent(raw); }
+  catch { return raw; }
 }
 
 function fileScreen(body: string): string {
@@ -62,7 +60,7 @@ function fileScreen(body: string): string {
 
 function tokenScreen(body: string): string {
   let t: Record<string, unknown> = {};
-  try { t = (JSON.parse(body) || {}) as Record<string, unknown>; } catch { /* keep empty */ }
+  try { t = (JSON.parse(body) || {}) as Record<string, unknown>; } catch {}
   const sym = escapeMarkup(String(t.symbol || "?"));
   const name = escapeMarkup(String(t.name || ""));
   const mint = escapeMarkup(String(t.mint || ""));
@@ -86,19 +84,16 @@ function nftScreen(meta: Record<string, unknown>): string {
 export const textScreen = (text: string): string =>
   isPreformattedText(text) ? `<pre>${escapeMarkup(text)}</pre>` : `<div class="v-text">${escapeMarkup(text)}</div>`;
 
-function screenFor(sig: string, baseUrl: string, buf: Buffer): Screen {
+function screenFor(id: string, baseUrl: string, buf: Buffer, detectImageType: (b: Buffer) => string | null): Screen {
   const size = humanSize(buf.length);
+  if (detectImageType(buf)) return { kind: "IMAGE", size, who: "-", top: false, html: imgScreen(baseUrl, id) };
 
-  // raw, standalone image bytes
-  if (detectImageType(buf)) return { kind: "IMAGE", size, who: "-", top: false, html: imgScreen(baseUrl, sig) };
-
-  // code-in {kind,body,who} record
   const rec = parseRecord(buf);
   if (rec) {
     const who = rec.who ? shortId(String(rec.who)) : "-";
     const body = typeof rec.body === "string" ? rec.body : "";
     const kind = String(rec.kind || "text").toLowerCase();
-    if (kind === "image" || /^data:image\//i.test(body)) return { kind: "IMAGE", size, who, top: false, html: imgScreen(baseUrl, sig) };
+    if (kind === "image" || /^data:image\//i.test(body)) return { kind: "IMAGE", size, who, top: false, html: imgScreen(baseUrl, id) };
     if (kind === "audio" || /^data:audio\//i.test(body)) return { kind: "AUDIO", size, who, top: false, html: audioScreen(body, who) };
     if (kind === "file" && /^data:/i.test(body)) return { kind: "FILE", size, who, top: false, html: fileScreen(body) };
     if (kind === "token") return { kind: "TOKEN", size, who, top: false, html: tokenScreen(body) };
@@ -106,7 +101,6 @@ function screenFor(sig: string, baseUrl: string, buf: Buffer): Screen {
     return { kind: kind.toUpperCase(), size, who, top: true, html: textScreen(body) };
   }
 
-  // not a record: NFT metadata json, generic json, or plain text
   const text = buf.toString("utf-8");
   try {
     const o = JSON.parse(text);
@@ -114,17 +108,24 @@ function screenFor(sig: string, baseUrl: string, buf: Buffer): Screen {
       return { kind: "METADATA", size, who: "-", top: true, html: nftScreen(o as Record<string, unknown>) };
     }
     return { kind: "DATA", size, who: "-", top: true, html: `<pre>${escapeMarkup(JSON.stringify(o, null, 2))}</pre>` };
-  } catch { /* not json */ }
+  } catch {}
   return { kind: isPreformattedText(text) ? "ASCII" : "TEXT", size, who: "-", top: !!text, html: textScreen(text) };
 }
 
-// ── the console shell (one template, content slots in) ───────────────────────
-export function renderPage(sig: string, baseUrl: string, s: Screen, ogDesc: string): string {
+export function renderPage(
+  sig: string,
+  baseUrl: string,
+  s: Screen,
+  ogDesc: string,
+  chainLabel = "SOLANA",
+  explorerTxUrl?: string,
+): string {
   const shortSig = shortId(sig);
   const safeBaseUrl = escapeMarkup(baseUrl);
   const safeSig = escapeMarkup(sig);
-  const explorerTxUrl = escapeMarkup(`https://solscan.io/tx/${encodeURIComponent(sig)}`);
+  const safeExplorer = escapeMarkup(explorerTxUrl || `https://solscan.io/tx/${encodeURIComponent(sig)}`);
   const kindLower = s.kind.toLowerCase();
+  const netLower = chainLabel.toLowerCase();
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -172,9 +173,6 @@ button{font:inherit;color:inherit;cursor:pointer}
 .screen{min-width:min(700px,calc(100vw - 600px));min-height:min(560px,calc(100vh - 220px));background:#050705;border:3px solid;border-color:#090a09 #4a4f4a #4a4f4a #090a09;box-shadow:inset 0 0 28px rgba(0,0,0,.9);padding:clamp(12px,3vw,24px);overflow-x:hidden;overflow-y:auto;color:#41ff00;text-shadow:0 0 4px rgba(65,255,0,.5);background-image:repeating-linear-gradient(0deg,rgba(65,255,0,.05) 0 1px,transparent 1px 3px);display:flex;align-items:center;justify-content:center;container-type:inline-size}
 .screen.top{align-items:flex-start;justify-content:flex-start}
 .screen pre{font:inherit;color:inherit;white-space:pre-wrap;word-break:break-all;overflow-wrap:anywhere;max-width:100%}
-.screen::-webkit-scrollbar,.log::-webkit-scrollbar{width:16px;height:16px}
-.screen::-webkit-scrollbar-track,.log::-webkit-scrollbar-track{background:#151515;border-left:2px solid #090a09}
-.screen::-webkit-scrollbar-thumb,.log::-webkit-scrollbar-thumb{background:linear-gradient(#4a4f4a,#2e322e);border:2px solid;border-color:#6a706a #0f100f #0f100f #6a706a}
 .msgbar{display:grid;grid-template-columns:minmax(0,1fr);gap:8px}
 .msg{display:block;line-height:24px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;height:36px}
 .plate{height:64px;display:flex;align-items:center;justify-content:center;font-size:32px;padding:6px}
@@ -191,7 +189,6 @@ button{font:inherit;color:inherit;cursor:pointer}
 .v-attr{display:flex;justify-content:space-between;gap:8px;border:2px solid #1f5a24;padding:4px 8px}
 .deck{display:grid;grid-template-columns:auto minmax(0,1fr);gap:18px;width:100%;max-width:640px;align-items:start}
 .cover{width:160px;height:160px;border:2px solid #1f5a24;background:repeating-linear-gradient(45deg,#0c1f0f 0 6px,#071209 6px 12px);display:flex;align-items:flex-end;padding:6px;color:#3fc24c}
-@container (max-width:480px){.deck{grid-template-columns:minmax(0,1fr)}.cover{width:128px;height:128px}}
 @media (max-width:1265px){body{display:block}.frame{height:auto;padding:8px}.well{height:auto;width:100%}.console{height:auto;width:100%;grid-template-columns:minmax(0,1fr)}.screen{min-width:0;min-height:300px;max-height:70vh}.rail.right,.rail.left{grid-template-rows:none}.badge,#status{display:none}.log{max-height:160px}}
 </style>
 </head>
@@ -205,24 +202,22 @@ button{font:inherit;color:inherit;cursor:pointer}
       <div class="row"><span>SIZE</span><span>${escapeMarkup(s.size)}</span></div>
       <div class="row"><span>SIG</span><span>${escapeMarkup(shortSig)}</span></div>
       <div class="row"><span>WHO</span><span>${escapeMarkup(s.who)}</span></div>
-      <div class="row"><span>NET</span><span>SOLANA</span></div>
+      <div class="row"><span>NET</span><span>${escapeMarkup(chainLabel)}</span></div>
     </div>
     <div class="keys">
       <button class="key" id="k-how">ABOUT</button>
-      <a class="key" href="${explorerTxUrl}" target="_blank" rel="noopener">EXP</a>
+      <a class="key" href="${safeExplorer}" target="_blank" rel="noopener">EXP</a>
       <button class="key" id="k-post">POST</button>
     </div>
   </div>
-
   <div class="center">
     <div class="screen${s.top ? " top" : ""}">${s.html}</div>
-    <div class="msgbar"><div class="lcd msg" id="msg">&gt; inscribed on solana via iqlabs</div></div>
+    <div class="msgbar"><div class="lcd msg" id="msg">&gt; inscribed on ${escapeMarkup(netLower)} via iqlabs</div></div>
   </div>
-
   <div class="rail right">
     <div class="plate"><img class="plate-logo" src="${SOLANA_INTERNET_LOGO}" alt="Solana Internet"/></div>
     <div class="lcd" id="status"><div class="row"><span><span class="led"></span>ON-CHAIN</span><span>OK</span></div><div class="row"><span>VIEWER</span><span>v2</span></div></div>
-    <div class="badge">SOL INTERNET</div>
+    <div class="badge">${escapeMarkup(chainLabel)}</div>
     <div class="lcd log">
       <div><b>&gt;</b> fetch tx ${escapeMarkup(shortSig)} via rpc</div>
       <div><b>&gt;</b> signer ${escapeMarkup(s.who)}</div>
@@ -237,10 +232,9 @@ button{font:inherit;color:inherit;cursor:pointer}
   <div class="aboutbox">
     <div class="abouthead"><span>HOW TO CHECK MY DATA</span><button class="aboutx" id="aboutx">[ X ]</button></div>
     <div class="aboutbody">
-      <p>This page is only a convenience viewer. Your data lives on Solana, not here.</p>
-      <p><b>&gt;</b> Fetch this transaction by its signature from any RPC.</p>
+      <p>This page is only a convenience viewer. Your data lives on chain, not here.</p>
+      <p><b>&gt;</b> Fetch this transaction by its id from any RPC.</p>
       <p><b>&gt;</b> Decode the body with the IQ SDK. No HTTP, no gateway needed.</p>
-      <p><b>&gt;</b> The gateway just reads the same chain and renders it for you.</p>
     </div>
   </div>
 </div>
@@ -261,26 +255,84 @@ button{font:inherit;color:inherit;cursor:pointer}
 </html>`;
 }
 
-viewRouter.get("/:sig", async (c) => {
-  let sig = c.req.param("sig");
-  for (const ext of [".png", ".jpg", ".jpeg", ".gif", ".webp", ".html", ".json", ".txt"]) {
-    if (sig.endsWith(ext)) { sig = sig.slice(0, -ext.length); break; }
+/** Legacy EVM Win95 text viewer preserved for backwards compatibility. */
+export function renderHtmlPage(text: string, txHash: string, baseUrl: string, explorerTxUrl: string): string {
+  const short = txHash.slice(0, 10) + "..." + txHash.slice(-8);
+  let displayContent: string;
+  let isJson = false;
+  try {
+    const parsed = JSON.parse(text);
+    displayContent = escapeMarkup(JSON.stringify(parsed, null, 2));
+    isJson = true;
+  } catch {
+    displayContent = escapeMarkup(text);
   }
-  if (!isValidSolanaSignature(sig)) return c.text("invalid signature", 400);
+  const safeBase = escapeMarkup(baseUrl);
+  const safeHash = escapeMarkup(txHash);
+  const safeExp = escapeMarkup(explorerTxUrl);
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>IQLabs - ${escapeMarkup(short)}</title>
+<meta property="og:title" content="IQLabs Inscription"/>
+<meta property="og:description" content="${escapeMarkup(text.slice(0, 200))}"/>
+<meta property="og:image" content="${safeBase}/render/${safeHash}"/>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+body { background: #002100; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px; font-family: 'DejaVu Sans Mono', 'Courier New', monospace; }
+.window { width: 100%; max-width: 800px; background: #c0c0c0; padding: 4px; }
+.title-bar { background: linear-gradient(90deg, #000, #006400); padding: 6px 10px; color: #41FF00; font-weight: bold; display: flex; justify-content: space-between; }
+.content { background: #0a0a0a; color: #41FF00; padding: 28px; min-height: 80px; max-height: 80vh; overflow: auto; font-size: 20px; font-weight: bold; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+.content.preformatted { white-space: pre; word-break: normal; overflow-wrap: normal; font-size: clamp(12px, 2.4vw, 20px); line-height: 1.35; tab-size: 4; }
+.footer { background: #f0f0f0; color: #006400; padding: 6px 10px; font-size: 12px; display: flex; flex-wrap: wrap; gap: 6px 12px; justify-content: space-between; align-items: center; }
+.footer-btn { font-family: inherit; font-size: 11px; color: #006400; background: #e0e0e0; border: 1px solid #808080; padding: 1px 7px; text-decoration: none; display: inline-block; line-height: 1.6; }
+</style>
+</head>
+<body>
+<div class="window">
+  <div class="title-bar"><span>IQLabs - ${escapeMarkup(short)}</span><span>_  []  X</span></div>
+  <div class="content${isJson || isPreformattedText(text) ? " preformatted" : ""}" tabindex="0" role="region" aria-label="Inscription content">${isJson ? "<pre>" : ""}${displayContent}${isJson ? "</pre>" : ""}</div>
+  <div class="footer">
+    <span>inscribed on EVM via iqlabs</span>
+    <span class="footer-actions">
+      <a class="footer-btn" href="${safeExp}" target="_blank" rel="noopener">view on explorer</a>
+      <span class="onchain">ON-CHAIN</span>
+    </span>
+  </div>
+</div>
+</body>
+</html>`;
+}
 
-  const cacheKey = `view:${sig}`;
+viewRouter.get("/:id", async (c) => {
+  let id = c.req.param("id");
+  for (const ext of [".png", ".jpg", ".jpeg", ".gif", ".webp", ".html", ".json", ".txt"]) {
+    if (id.endsWith(ext)) { id = id.slice(0, -ext.length); break; }
+  }
+  const { chain, network } = resolveAdapter(c);
+  if (!chain.validateId(id)) {
+    return c.text(chain.kind === "evm" ? "invalid tx hash" : "invalid signature", 400);
+  }
+
+  const cacheKey = chain.kind === "solana" ? `view:${id}` : `${network}:view:${id}`;
   let buf = imageCache.get(cacheKey);
   if (!buf) {
-    const disk = await getDiskCache("view", sig);
+    const disk = await getDiskCache("view", id, network);
     if (disk) { buf = disk; imageCache.set(cacheKey, buf, TTL.IMAGE); }
   }
   if (!buf) {
     try {
-      const { data } = await readAsset(sig);
-      if (!data) return c.text("not found", 404);
-      buf = decodeAssetData(data);
-      imageCache.set(cacheKey, buf, TTL.IMAGE);
-      await setDiskCache("view", sig, buf);
+      buf = await deduped(viewInflight, cacheKey, async () => {
+        const { data } = await chain.readAsset(id);
+        if (!data) return null;
+        const decoded = chain.decodeAssetData(data);
+        imageCache.set(cacheKey, decoded, TTL.IMAGE);
+        await setDiskCache("view", id, decoded, network);
+        return decoded;
+      });
+      if (!buf) return c.text("not found", 404);
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : "unknown error";
       if (msg.includes("abort")) return c.text("timeout", 504);
@@ -293,13 +345,19 @@ viewRouter.get("/:sig", async (c) => {
   const host = sanitizeHostHeader(c.req.header("Host"), "gateway.iqlabs.dev");
   const baseUrl = `${proto}://${host}${process.env.BASE_PATH || ""}`;
 
-  const screen = screenFor(sig, baseUrl, buf);
-  const ogDesc = screen.kind === "TEXT" || screen.kind === "ASCII"
-    ? buf.toString("utf-8").slice(0, 160)
-    : `${screen.kind.toLowerCase()} inscription, on-chain via iqlabs`;
-  const html = renderPage(sig, baseUrl, screen, ogDesc);
+  let html: string;
+  if (chain.kind === "evm") {
+    if (chain.detectImageType(buf)) return c.redirect(`/img/${id}`, 302);
+    html = renderHtmlPage(buf.toString("utf-8"), id, baseUrl, chain.explorerTxUrl(id));
+  } else {
+    const screen = screenFor(id, baseUrl, buf, chain.detectImageType);
+    const ogDesc = screen.kind === "TEXT" || screen.kind === "ASCII"
+      ? buf.toString("utf-8").slice(0, 160)
+      : `${screen.kind.toLowerCase()} inscription, on-chain via iqlabs`;
+    html = renderPage(id, baseUrl, screen, ogDesc, "SOLANA", chain.explorerTxUrl(id));
+  }
 
-  const etag = generateETag(html);
+  const etag = chain.generateETag(html);
   if (c.req.header("If-None-Match") === etag) return c.body(null, 304);
   return c.html(html, 200, {
     "Cache-Control": "public, max-age=300, must-revalidate",

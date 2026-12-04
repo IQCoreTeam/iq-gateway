@@ -13,8 +13,8 @@
 // on browser.iqlabs.dev (iq-wide-web), which draws from this one JSON. The
 // .png path here only 301s across for anything that cached the old URL.
 import { Hono } from "hono";
-import { Connection, PublicKey } from "@solana/web3.js";
-import { readAsset, generateETag, HELIUS_RPC } from "../chain/solana";
+import { PublicKey } from "@solana/web3.js";
+import { readAsset, generateETag, withSolanaRpc } from "../chain/solana";
 import { metaCache } from "../cache";
 
 export const skillRouter = new Hono();
@@ -23,10 +23,7 @@ export const skillRouter = new Hono();
 const GATE_PROGRAM = new PublicKey(process.env.AGENTNET_GATE_PROGRAM || "8YmcHuCx323RtqC8mzTJ5CH4oVT8mPKJ7xarcPKbdgof");
 const WORKFLOWS_COLLECTION = process.env.AGENTNET_WORKFLOWS_COLLECTION || "6vmWMRWUD34LEjA8eGefegKe5E38WufveMAe2pTm61i8";
 const SKILLS_COLLECTION = process.env.AGENTNET_SKILLS_COLLECTION || "BUGHnCh2Pf93tgcxAEfhjd6tUjbY56JrSZdCRXyt7uS5";
-// The render layer that draws the card image from this route's JSON.
 const BROWSER_URL = (process.env.BROWSER_URL || "https://browser.iqlabs.dev").replace(/\/+$/, "");
-
-const conn = new Connection(HELIUS_RPC || process.env.SOLANA_RPC_ENDPOINT || "https://api.mainnet-beta.solana.com");
 
 const PUBKEY_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const SIG_RE = /^[1-9A-HJ-NP-Za-km-z]{80,90}$/;
@@ -63,10 +60,11 @@ async function loadSkill(mint: string, sig: string): Promise<SkillData | null> {
   if (cached) return JSON.parse(cached) as SkillData;
 
   const mintPk = new PublicKey(mint);
+  const itemPda = PublicKey.findProgramAddressSync([Buffer.from("item"), mintPk.toBuffer()], GATE_PROGRAM)[0];
   const [mintInfo, asset, itemConfig] = await Promise.all([
-    conn.getParsedAccountInfo(mintPk),
+    withSolanaRpc((conn) => conn.getParsedAccountInfo(mintPk), "interactive"),
     readAsset(sig).catch(() => ({ data: null })),
-    conn.getAccountInfo(PublicKey.findProgramAddressSync([Buffer.from("item"), mintPk.toBuffer()], GATE_PROGRAM)[0]).catch(() => null),
+    withSolanaRpc((conn) => conn.getAccountInfo(itemPda), "interactive").catch(() => null),
   ]);
 
   const parsed = mintInfo.value?.data;

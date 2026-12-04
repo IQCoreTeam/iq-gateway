@@ -27,14 +27,28 @@ export interface EvmTableTarget {
   tableName: string;
 }
 
-// Process-wide SDK mutex (will be lifted to per-network isolation in Commit 3).
-let sdkChain: Promise<unknown> = Promise.resolve();
-function withSdkLock<T>(network: NetworkMode, rpc: string, fn: () => Promise<T>): Promise<T> {
-  const run = sdkChain.then(async () => {
+// Per-network concurrency queues isolate EVM networks from each other.
+// Pure provider calls execute directly on the network's own JsonRpcProvider
+// with zero cross-network blocking; only calls touching iqlabs.reader globals
+// acquire a short per-call SDK critical section, and retry backoffs ALWAYS run
+// OUTSIDE enqueueRpc and OUTSIDE any lock.
+const networkChains = new Map<NetworkMode, Promise<unknown>>();
+let sdkGlobalChain: Promise<unknown> = Promise.resolve();
+
+function withNetworkQueue<T>(network: NetworkMode, fn: () => Promise<T>): Promise<T> {
+  const prev = networkChains.get(network) ?? Promise.resolve();
+  const run = prev.then(fn, fn);
+  const tail = run.then(() => undefined, () => undefined);
+  networkChains.set(network, tail);
+  return run;
+}
+
+function withSdkContext<T>(network: NetworkMode, rpc: string, fn: () => Promise<T>): Promise<T> {
+  const run = sdkGlobalChain.then(async () => {
     iqlabs.setNetwork(network, rpc);
     return fn();
   });
-  sdkChain = run.then(() => undefined, () => undefined);
+  sdkGlobalChain = run.then(() => undefined, () => undefined);
   return run as Promise<T>;
 }
 
@@ -132,56 +146,64 @@ export function createEvmReader(network: NetworkMode, rpcOverride?: string) {
   const primaryRpc = alchemyRpcUrl(network) || rpcOverride || config.defaultRpc;
   const fallbackRpc = rpcOverride || config.defaultRpc;
 
-  let provider = new JsonRpcProvider(primaryRpc);
-  let primary = true;
+  const primaryProvider = new JsonRpcProvider(primaryRpc);
+  const fallbackProvider = fallbackRpc !== primaryRpc ? new JsonRpcProvider(fallbackRpc) : primaryProvider;
   const metrics = { totalCalls: 0, errors: 0, fallbacks: 0 };
 
-  async function withRetry<T>(fn: () => Promise<T>, maxRetries = 2, priority: Priority = "interactive"): Promise<T> {
-    metrics.totalCalls++;
-    return enqueueRpc(priority, () =>
-      withSdkLock(network, primary ? primaryRpc : fallbackRpc, async () => {
-        for (let i = 0; i <= maxRetries; i++) {
-          try {
-            return await fn();
-          } catch (e) {
-            if (e instanceof EvmVerificationError) throw e;
-            const msg = e instanceof Error ? e.message : String(e);
-            if ((msg.includes("429") || msg.includes("rate") || msg.includes("Too Many")) && i < maxRetries) {
-              const delay = 1000 * 2 ** i;
-              console.warn(`[evm:${network}] 429/rate-limited, retry ${i + 1}/${maxRetries} after ${delay}ms`);
-              await new Promise((r) => setTimeout(r, delay));
-              continue;
-            }
-            if (
-              primary &&
-              i === 0 &&
-              (msg.includes("fetch failed") ||
-                msg.includes("ECONNREFUSED") ||
-                msg.includes("503") ||
-                msg.includes("could not detect network"))
-            ) {
-              metrics.fallbacks++;
-              console.warn(`[evm:${network}] primary RPC failed (${msg}), trying fallback`);
-              iqlabs.setNetwork(network, fallbackRpc);
-              provider = new JsonRpcProvider(fallbackRpc);
-              primary = false;
-              try { return await fn(); }
-              finally {
-                iqlabs.setNetwork(network, primaryRpc);
-                provider = new JsonRpcProvider(primaryRpc);
-                primary = true;
-              }
-            }
-            metrics.errors++;
-            throw e;
+  // Runs attempts through enqueueRpc with per-network isolation; 429/network
+  // retry sleeps run STRICTLY OUTSIDE enqueueRpc so stalled retries never hold slots.
+  async function withRetry<T>(
+    fn: (activeProvider: JsonRpcProvider, activeRpc: string) => Promise<T>,
+    maxRetries = 2,
+    priority: Priority = "interactive",
+    usesSdkGlobal = true,
+  ): Promise<T> {
+    let useFallback = false;
+    for (let i = 0; i <= maxRetries; i++) {
+      const activeProvider = useFallback ? fallbackProvider : primaryProvider;
+      const activeRpc = useFallback ? fallbackRpc : primaryRpc;
+      try {
+        return await enqueueRpc(priority, () => {
+          metrics.totalCalls++;
+          if (usesSdkGlobal) {
+            return withNetworkQueue(network, () =>
+              withSdkContext(network, activeRpc, () => fn(activeProvider, activeRpc)),
+            );
           }
+          return fn(activeProvider, activeRpc);
+        });
+      } catch (e) {
+        if (e instanceof EvmVerificationError) throw e;
+        const msg = e instanceof Error ? e.message : String(e);
+        if ((msg.includes("429") || msg.includes("rate") || msg.includes("Too Many")) && i < maxRetries) {
+          const delay = Math.min(250 * 2 ** i, 2000);
+          console.warn(`[evm:${network}] 429/rate-limited, retry ${i + 1}/${maxRetries} after ${delay}ms`);
+          await new Promise((r) => setTimeout(r, delay));
+          continue;
         }
-        throw new Error("unreachable");
-      }),
-    );
+        if (
+          !useFallback &&
+          fallbackProvider !== primaryProvider &&
+          i < maxRetries &&
+          (msg.includes("fetch failed") ||
+            msg.includes("ECONNREFUSED") ||
+            msg.includes("503") ||
+            msg.includes("could not detect network"))
+        ) {
+          metrics.fallbacks++;
+          console.warn(`[evm:${network}] primary RPC failed (${msg}), rotating to fallback`);
+          useFallback = true;
+          continue;
+        }
+        metrics.errors++;
+        throw e;
+      }
+    }
+    throw new Error("unreachable");
   }
 
   async function verifyTxAndReceipt(
+    activeProvider: JsonRpcProvider,
     txHash: string,
     tx: any,
     requireMinedReceipt: boolean,
@@ -197,12 +219,12 @@ export function createEvmReader(network: NetworkMode, rpcOverride?: string) {
       }
     }
 
-    const receipt = await provider.getTransactionReceipt(txHash);
+    const receipt = await activeProvider.getTransactionReceipt(txHash);
     if (!receipt) {
       if (requireMinedReceipt) {
         throw new EvmVerificationError("missing_receipt", "transaction receipt not found");
       }
-      const blockTime = tx.blockNumber ? (await provider.getBlock(tx.blockNumber))?.timestamp : undefined;
+      const blockTime = tx.blockNumber ? (await activeProvider.getBlock(tx.blockNumber))?.timestamp : undefined;
       return { receipt: null, blockTime, blockNumber: tx.blockNumber ?? null };
     }
 
@@ -217,7 +239,7 @@ export function createEvmReader(network: NetworkMode, rpcOverride?: string) {
 
     let blockTime: number | undefined;
     if (receipt.blockHash) {
-      const block = await provider.getBlock(receipt.blockHash);
+      const block = await activeProvider.getBlock(receipt.blockHash);
       if (!block) {
         if (requireMinedReceipt) {
           throw new EvmVerificationError("missing_block", "block unavailable for receipt blockHash");
@@ -226,7 +248,7 @@ export function createEvmReader(network: NetworkMode, rpcOverride?: string) {
         blockTime = block.timestamp;
       }
     } else if (receipt.blockNumber ?? tx.blockNumber) {
-      const block = await provider.getBlock(receipt.blockNumber ?? tx.blockNumber);
+      const block = await activeProvider.getBlock(receipt.blockNumber ?? tx.blockNumber);
       if (!block && requireMinedReceipt) {
         throw new EvmVerificationError("missing_block", "block unavailable for receipt blockNumber");
       }
@@ -243,14 +265,14 @@ export function createEvmReader(network: NetworkMode, rpcOverride?: string) {
   return {
     network,
     config,
-    getProvider: () => provider,
+    getProvider: () => primaryProvider,
     getRpcMetrics: () => ({ ...metrics, network, alchemyEnabled: isAlchemyEnabled(), queue: getQueueStats() }),
 
     readAsset(txHash: string) {
-      return withRetry(async () => {
-        const tx = await provider.getTransaction(txHash);
+      return withRetry(async (activeProvider) => {
+        const tx = await activeProvider.getTransaction(txHash);
         if (!tx) throw new Error("transaction not found");
-        const { blockTime, blockNumber } = await verifyTxAndReceipt(txHash, tx, false);
+        const { blockTime, blockNumber } = await verifyTxAndReceipt(activeProvider, txHash, tx, false);
         const signer = tx.from;
         try {
           const codeIn = await iqlabs.reader.readCodeIn(txHash);
@@ -260,7 +282,7 @@ export function createEvmReader(network: NetworkMode, rpcOverride?: string) {
           const msg = err instanceof Error ? err.message : String(err);
           if (!msg.includes("Unexpected function")) throw err;
         }
-        const contract = iqlabs.contract.getContract(provider, config.contractAddress);
+        const contract = iqlabs.contract.getContract(activeProvider, config.contractAddress);
         const parsed = contract.interface.parseTransaction({ data: tx.data });
         if (!parsed) throw new Error("unknown transaction type");
         if (!DB_CODE_FNS.has(parsed.name)) throw new Error(`Unexpected function: ${parsed.name}`);
@@ -307,14 +329,14 @@ export function createEvmReader(network: NetworkMode, rpcOverride?: string) {
     },
 
     readTableRows(dbRootId: string, tableName: string, opts?: { limit?: number }) {
-      return withRetry(async () => {
+      return withRetry(async (activeProvider) => {
         const raw = await iqlabs.reader.readTableRows(dbRootId, tableName, opts);
         const rows: Row[] = [];
         for (const e of raw) {
-          const tx = await provider.getTransaction(e.txHash).catch(() => null);
+          const tx = await activeProvider.getTransaction(e.txHash).catch(() => null);
           const signer = tx?.from;
           const blockNum = tx?.blockNumber;
-          const blockTime = blockNum ? (await provider.getBlock(blockNum))?.timestamp : undefined;
+          const blockTime = blockNum ? (await activeProvider.getBlock(blockNum))?.timestamp : undefined;
           rows.push(formatRow(e.txHash, e.data, null, signer, blockTime, blockNum, network));
         }
         return rows;
@@ -322,13 +344,13 @@ export function createEvmReader(network: NetworkMode, rpcOverride?: string) {
     },
 
     readSingleRow(txHash: string, table?: EvmTableTarget): Promise<Row | null> {
-      return withRetry(async () => {
-        const tx = await provider.getTransaction(txHash);
+      return withRetry(async (activeProvider) => {
+        const tx = await activeProvider.getTransaction(txHash);
         if (!tx) return null;
 
-        const { receipt, blockTime, blockNumber } = await verifyTxAndReceipt(txHash, tx, Boolean(table));
+        const { receipt, blockTime, blockNumber } = await verifyTxAndReceipt(activeProvider, txHash, tx, Boolean(table));
         const signer = tx.from;
-        const contract = iqlabs.contract.getContract(provider, config.contractAddress);
+        const contract = iqlabs.contract.getContract(activeProvider, config.contractAddress);
 
         if (table) {
           let parsed;
@@ -348,8 +370,6 @@ export function createEvmReader(network: NetworkMode, rpcOverride?: string) {
             throw new EvmVerificationError("wrong_table", "transaction does not belong to target table");
           }
 
-          // For dbCodeIn, also verify DbCodeInEvent receipt log when logs are available
-          // (fail closed if receipt has no matching DbCodeInEvent emitted by the IQ contract).
           if (parsed.name === "dbCodeIn" && receipt) {
             const logs = Array.isArray(receipt.logs) ? receipt.logs : [];
             const emitted = logs.some((log: any) => {
@@ -405,10 +425,15 @@ export function createEvmReader(network: NetworkMode, rpcOverride?: string) {
 
     getNativeBalance(address: string): Promise<{ wei: bigint; formatted: string }> {
       if (!isAddress(address)) return Promise.reject(new Error("invalid address"));
-      return withRetry(async () => {
-        const wei = await provider.getBalance(address);
-        return { wei, formatted: formatEther(wei) };
-      });
+      return withRetry(
+        async (activeProvider) => {
+          const wei = await activeProvider.getBalance(address);
+          return { wei, formatted: formatEther(wei) };
+        },
+        2,
+        "interactive",
+        false,
+      );
     },
   };
 }

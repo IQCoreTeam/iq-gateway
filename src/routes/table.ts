@@ -1,13 +1,15 @@
 import { Hono, type Context } from "hono";
-import { streamSSE, type SSEStreamingApi } from "hono/streaming";
-import { Connection, PublicKey } from "@solana/web3.js";
+import { streamSSE } from "hono/streaming";
+import { PublicKey } from "@solana/web3.js";
 import { BorshAccountsCoder } from "@coral-xyz/anchor";
 import { createHash } from "node:crypto";
 import iqlabs from "@iqlabs-official/solana-sdk";
 import { fetchSignatureIndex, readRowsBySignatures, fetchRecentSignatures, readMultipleRows, readSingleRow, readOuterNotifyTx, getTableMetaCached } from "../chain/solana";
+import { withSolanaRpc } from "../chain/solana/rpc-pool";
 import { MemoryCache, TTL, getDiskCache, setDiskCache, deleteDiskCache, deduped } from "../cache";
 import { ingestRow } from "../cache/catalog-ingest";
 import { invalidateUserAssets } from "./user";
+import { sseHub } from "./sse-hub";
 import { isValidPublicKey, isFreshParam, readJsonBodyWithLimit } from "../utils";
 import { evaluateNotifyProof } from "../verified/ingest";
 
@@ -540,27 +542,26 @@ tableRouter.get("/:tablePda/rows", async (c) => {
 // browser-native EventSource API and `refresh()` on each message — replaces
 // the client-side polling loop in thread/board views.
 
-const subscribers = new Map<string, Set<SSEStreamingApi>>();
-
 /** Publish a new row to every open SSE stream for this PDA. Silent on failure
  *  (a dead stream shouldn't break /notify for others). */
 function publishToSubscribers(tablePda: string, row: Record<string, unknown>): void {
-  const set = subscribers.get(tablePda);
-  if (!set || set.size === 0) return;
-  const data = JSON.stringify({ row });
-  for (const stream of set) {
-    stream.writeSSE({ event: "row", data }).catch(() => {});
-  }
+  sseHub.publish(`sol:${tablePda}`, "row", JSON.stringify({ row }));
 }
 
 tableRouter.get("/:tablePda/subscribe", (c) => {
   const tablePda = c.req.param("tablePda");
   if (!isValidPublicKey(tablePda)) return c.json({ error: "invalid table PDA" }, 400);
 
+  const topic = `sol:${tablePda}`;
+  if (!sseHub.canAccept(topic)) {
+    return c.json({ error: "too many active SSE streams" }, 503);
+  }
+
   return streamSSE(c, async (stream) => {
-    let set = subscribers.get(tablePda);
-    if (!set) { set = new Set(); subscribers.set(tablePda, set); }
-    set.add(stream);
+    if (!sseHub.add(topic, stream)) {
+      await stream.writeSSE({ event: "error", data: JSON.stringify({ error: "too many active SSE streams" }) });
+      return;
+    }
 
     await stream.writeSSE({ event: "hello", data: JSON.stringify({ tablePda }) });
     try {
@@ -572,8 +573,7 @@ tableRouter.get("/:tablePda/subscribe", (c) => {
         await stream.writeSSE({ event: "ping", data: "{}" });
       }
     } finally {
-      set.delete(stream);
-      if (set.size === 0) subscribers.delete(tablePda);
+      sseHub.remove(topic, stream);
     }
   });
 });
@@ -1138,9 +1138,6 @@ tableRouter.post("/:tablePda/notify", async (c) => {
 
 import { contract } from "@iqlabs-official/solana-sdk";
 const accountCoder = new BorshAccountsCoder(contract.IQ_IDL);
-const metaRpc = new Connection(
-  process.env.SOLANA_RPC_ENDPOINT || "https://api.mainnet-beta.solana.com",
-);
 
 tableRouter.get("/:tablePda/meta", async (c) => {
   const tablePda = c.req.param("tablePda");
@@ -1174,7 +1171,7 @@ tableRouter.get("/dbroot", async (c) => {
     const dbRootSeed = iqlabs.utils.toSeedBytes(requestedId);
     const dbRootKey = iqlabs.contract.getDbRootPda(Buffer.from(dbRootSeed));
 
-    const info = await metaRpc.getAccountInfo(dbRootKey);
+    const info = await withSolanaRpc((conn) => conn.getAccountInfo(dbRootKey));
     if (!info) return c.json({ error: "DbRoot not found" }, 404);
 
     const decoded = accountCoder.decode("DbRoot", info.data) as any;
@@ -1204,7 +1201,7 @@ tableRouter.get("/dbroot", async (c) => {
               ? rawBuf
               : Buffer.from(iqlabs.utils.toSeedBytes(rawBuf.toString("utf8")));
           const tablePda = iqlabs.contract.getTablePda(dbRootKey, seedBytes);
-          const tInfo = await metaRpc.getAccountInfo(tablePda);
+          const tInfo = await withSolanaRpc((conn) => conn.getAccountInfo(tablePda));
           if (tInfo) {
             const tDecoded = accountCoder.decode("Table", tInfo.data) as any;
             const raw = tDecoded.name;

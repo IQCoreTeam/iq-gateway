@@ -192,14 +192,16 @@ if (MODE === "evm") {
   const { cacheRouter } = await import("./routes/cache-snapshot");
   const { searchRouter } = await import("./routes/search");
   const { adminRouter, isAdminEnabled } = await import("./routes/admin");
-  const { openapiSpec } = await import("./openapi");
+  const { buildMultiOpenApiSpec } = await import("./openapi");
+  const { sseHub } = await import("./routes/sse-hub");
+  const { getSolanaRpcPool } = await import("./chain/solana/rpc-pool");
   app.route("/cache", cacheRouter);
   app.route("/search", searchRouter);
   if (isAdminEnabled()) {
     app.route("/admin", adminRouter);
     console.log("[admin] /admin routes enabled (ADMIN_TOKEN set)");
   }
-  mountDocs(app, openapiSpec, "IQ Gateway API (multi-chain)");
+  mountDocs(app, buildMultiOpenApiSpec(), "IQ Gateway API (multi-chain)");
 
   app.get("/health", async (c) => {
     const { getStats } = await import("./cache/store");
@@ -208,6 +210,8 @@ if (MODE === "evm") {
       status: "ok",
       mode: "multi",
       chains: networks,
+      sse: sseHub.stats(),
+      rpcPool: getSolanaRpcPool().getMetrics(),
       cache: disk ? { entries: disk.entryCount, totalSize: disk.totalSize } : null,
     });
   });
@@ -326,9 +330,13 @@ async function bootSolana(target: Hono<any>): Promise<void> {
   }
 
   const r = await import("./routes/index");
-  const { serveManifestPath } = await import("./routes/site");
-  const { resolveDomainToSig } = await import("./chain/solana/sns");
-  const { isReservedGatewayPath, normalizeHost, isSafePath } = await import("./site-hosts");
+  const { buildSolanaWrapper } = await import("./chain/wrappers");
+  const solChain = buildSolanaWrapper();
+  target.use("*", async (c, next) => {
+    c.set("chain", solChain);
+    c.set("network", "solana");
+    await next();
+  });
 
   target.route("/meta", r.metaRouter);
   target.route("/token-meta", r.tokenMetaRouter);
@@ -338,12 +346,7 @@ async function bootSolana(target: Hono<any>): Promise<void> {
   target.route("/user", r.userRouter);
   target.route("/table", r.tableRouter);
   target.route("/data", r.dataRouter);
-  const { buildSolanaWrapper } = await import("./chain/wrappers");
-  const media = new Hono<{ Variables: { chain: ReturnType<typeof buildSolanaWrapper> } }>();
-  const mediaChain = buildSolanaWrapper();
-  media.use("*", async (c, next) => { c.set("chain", mediaChain); await next(); });
-  media.route("/", (await import("./routes/media")).mediaRouter);
-  target.route("/media", media);
+  target.route("/media", (await import("./routes/media")).mediaRouter);
   target.route("/site", r.siteRouter);
   target.route("/sns", r.snsRouter);
   target.route("/gate", r.gateRouter);

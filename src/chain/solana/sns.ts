@@ -2,7 +2,6 @@
 // Enforces 3-state negative caching: confirmed missing records cache NEGATIVE_MARKER
 // for SNS_TTL_MS, while transient RPC errors never poison memory or disk caches.
 
-import { Connection } from "@solana/web3.js";
 import {
   Record,
   getMultipleRecordsV2,
@@ -10,18 +9,15 @@ import {
   getNameOwner,
   getDomainKeySync,
 } from "@bonfida/spl-name-service";
-import { HELIUS_RPC } from "./helius";
 import { MemoryCache, getDiskCache, setDiskCache, deduped } from "../../cache";
 import { evaluateReadOutcome } from "../../verified/chain";
+import { withSolanaRpc } from "./rpc-pool";
 
 const TX_SIG_RE = /^[1-9A-HJ-NP-Za-km-z]{86,90}$/;
 const SITE_PATH_RE = /\/site\/([1-9A-HJ-NP-Za-km-z]{86,90})(\/[^\s?#]*)?/;
 const SNS_TTL_MS = 5 * 60 * 1000;
 const NEGATIVE_MARKER = "__none__";
 
-const conn = new Connection(
-  HELIUS_RPC || process.env.SOLANA_RPC_ENDPOINT || "https://api.mainnet-beta.solana.com",
-);
 export const snsCache = new MemoryCache<string>(500);
 export const snsInflight = new Map<string, Promise<string | null>>();
 
@@ -60,7 +56,7 @@ export async function resolveDomainToSig(domain: string, fresh = false): Promise
   const stored = await deduped(snsInflight, key, async (): Promise<string | null> => {
     try {
       const probe = [Record.Url, Record.TXT] as const;
-      const recs = await getMultipleRecordsV2(conn, key, [...probe]);
+      const recs = await withSolanaRpc((conn) => getMultipleRecordsV2(conn, key, [...probe]), "interactive");
       for (let idx = 0; idx < recs.length; idx++) {
         const r = recs[idx];
         const kind = probe[idx];
@@ -137,7 +133,7 @@ export function resolveDomainOwner(domain: string, fresh = false): Promise<strin
   return cachedDomainLookup("owner", domain, fresh, async () => {
     try {
       const { pubkey } = getDomainKeySync(domain);
-      const { registry } = await getNameOwner(conn, pubkey);
+      const { registry } = await withSolanaRpc((conn) => getNameOwner(conn, pubkey), "interactive");
       return registry.owner.toBase58();
     } catch (e) {
       return nullIfMissingElseThrow(e);
@@ -147,7 +143,10 @@ export function resolveDomainOwner(domain: string, fresh = false): Promise<strin
 
 async function readSolRecord(domain: string): Promise<string | null> {
   try {
-    const res = await getRecordV2(conn, domain, Record.SOL, { deserialize: true });
+    const res = await withSolanaRpc(
+      (conn) => getRecordV2(conn, domain, Record.SOL, { deserialize: true }),
+      "interactive",
+    );
     return res?.deserializedContent?.trim() || null;
   } catch (e) {
     return nullIfMissingElseThrow(e);
@@ -156,7 +155,7 @@ async function readSolRecord(domain: string): Promise<string | null> {
 
 async function readCnameRecord(domain: string): Promise<string | null> {
   try {
-    const res = await getRecordV2(conn, domain, Record.CNAME);
+    const res = await withSolanaRpc((conn) => getRecordV2(conn, domain, Record.CNAME), "interactive");
     const data = res?.retrievedRecord?.data;
     const cl = res?.retrievedRecord?.header?.contentLength;
     if (!data || typeof cl !== "number" || cl <= 0 || cl > data.length) return null;
@@ -174,7 +173,7 @@ export function resolveDomainRecord(domain: string, fresh = false): Promise<stri
 
 async function readUrlRecord(domain: string): Promise<string | null> {
   try {
-    const res = await getRecordV2(conn, domain, Record.Url);
+    const res = await withSolanaRpc((conn) => getRecordV2(conn, domain, Record.Url), "interactive");
     const data = res?.retrievedRecord?.data;
     const cl = res?.retrievedRecord?.header?.contentLength;
     if (!data || typeof cl !== "number" || cl <= 0 || cl > data.length) return null;
@@ -190,7 +189,10 @@ export function resolveDomainUrl(domain: string, fresh = false): Promise<string 
 
 async function readTxtRecord(domain: string): Promise<string | null> {
   try {
-    const res = await getRecordV2(conn, domain, Record.TXT, { deserialize: true });
+    const res = await withSolanaRpc(
+      (conn) => getRecordV2(conn, domain, Record.TXT, { deserialize: true }),
+      "interactive",
+    );
     return res?.deserializedContent?.trim() || null;
   } catch (e) {
     return nullIfMissingElseThrow(e);

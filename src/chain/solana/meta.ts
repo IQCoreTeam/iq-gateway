@@ -1,14 +1,12 @@
 import { Connection, PublicKey } from "@solana/web3.js";
 import { reader as sdkReader } from "@iqlabs-official/solana-sdk";
 import { MemoryCache } from "../../cache";
+import { withSolanaRpc } from "./rpc-pool";
 
 const NULL_MINT = "11111111111111111111111111111111";
 const META_TTL = 5 * 60 * 1000; // 5min - table metadata rarely changes
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
-const metaRpc = new Connection(
-  process.env.SOLANA_RPC_ENDPOINT || "https://api.mainnet-beta.solana.com",
-);
 const metaCache = new MemoryCache<string>(500);
 
 export interface SolanaTableMeta {
@@ -55,7 +53,7 @@ export async function getTableMetaCached(
 ): Promise<SolanaTableMeta | null> {
   const cached = metaCache.get(tablePda);
   if (cached !== null) return JSON.parse(cached);
-  const meta = await readTableMeta(metaRpc, tablePda);
+  const meta = await withSolanaRpc((conn) => readTableMeta(conn, tablePda), "interactive");
   metaCache.set(tablePda, JSON.stringify(meta), META_TTL);
   return meta;
 }

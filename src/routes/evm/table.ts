@@ -7,7 +7,7 @@
 // hash on sepolia vs monad never share a cache entry.
 
 import { Hono, type Context } from "hono";
-import { streamSSE, type SSEStreamingApi } from "hono/streaming";
+import { streamSSE } from "hono/streaming";
 import { createHash } from "node:crypto";
 import { MemoryCache, TTL, getDiskCache, setDiskCache, deduped } from "../../cache";
 import { ingestRow } from "../../cache/catalog-ingest.evm";
@@ -16,7 +16,8 @@ import {
   type IndexedRow, type RowIndexEntry,
 } from "../../cache/row-index";
 import { scheduleTableBackfill } from "../../chain/evm/log-index";
-import { invalidateUserAssets } from "./user";
+import { invalidateUserAssets } from "../user";
+import { sseHub } from "../sse-hub";
 import { isTxHash, isEvmAddress, isFreshParam, readJsonBodyWithLimit } from "../../utils";
 import { EvmVerificationError } from "../../chain/evm/reader";
 import { evaluateNotifyProof } from "../../verified/ingest";
@@ -424,29 +425,29 @@ tableRouter.get("/:dbRootId/:tableName/rows", async (c) => {
 
 // ─── /table/:dbRootId/:tableName/subscribe (SSE) ─────────────────────────────
 
-const subscribers = new Map<string, Set<SSEStreamingApi>>();
-
 function subKey(network: string, dbRootId: string, tableName: string): string {
-  return `${network}::${dbRootId}::${tableName}`;
+  return `evm:${network}::${dbRootId}::${tableName}`;
 }
 
 function publishToSubscribers(network: string, dbRootId: string, tableName: string, row: Row): void {
-  const set = subscribers.get(subKey(network, dbRootId, tableName));
-  if (!set || set.size === 0) return;
-  const data = JSON.stringify({ row });
-  for (const stream of set) stream.writeSSE({ event: "row", data }).catch(() => {});
+  sseHub.publish(subKey(network, dbRootId, tableName), "row", JSON.stringify({ row }));
 }
 
 tableRouter.get("/:dbRootId/:tableName/subscribe", (c) => {
   const dbRootId = c.req.param("dbRootId");
   const tableName = c.req.param("tableName");
   const network = c.get("network");
+  const k = subKey(network, dbRootId, tableName);
+
+  if (!sseHub.canAccept(k)) {
+    return c.json({ error: "too many active SSE streams" }, 503);
+  }
 
   return streamSSE(c, async (stream) => {
-    const k = subKey(network, dbRootId, tableName);
-    let set = subscribers.get(k);
-    if (!set) { set = new Set(); subscribers.set(k, set); }
-    set.add(stream);
+    if (!sseHub.add(k, stream)) {
+      await stream.writeSSE({ event: "error", data: JSON.stringify({ error: "too many active SSE streams" }) });
+      return;
+    }
 
     await stream.writeSSE({ event: "hello", data: JSON.stringify({ dbRootId, tableName, network }) });
     try {
@@ -456,8 +457,7 @@ tableRouter.get("/:dbRootId/:tableName/subscribe", (c) => {
         await stream.writeSSE({ event: "ping", data: "{}" });
       }
     } finally {
-      set.delete(stream);
-      if (set.size === 0) subscribers.delete(k);
+      sseHub.remove(k, stream);
     }
   });
 });

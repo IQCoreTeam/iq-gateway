@@ -8,7 +8,7 @@ import "./helpers/cache-fixture";
 import { normalizeGate, createMetaCache } from "../src/chain/evm/meta";
 import { createEvmReader, EvmVerificationError } from "../src/chain/evm/reader";
 import { NETWORKS, isNetworkMode } from "../src/chain/evm/networks";
-import { gateRouter as evmGateRouter } from "../src/routes/evm/gate";
+import { gateRouter as evmGateRouter } from "../src/routes/gate";
 import { resolveChain } from "../src/resolver";
 import { checkAdminAuth } from "../src/routes/admin";
 import { cacheRouter } from "../src/routes/cache-snapshot";
@@ -71,6 +71,8 @@ describe("P0 EVM Token Gate Fix (tokenAddress vs mint)", () => {
     const app = new Hono();
     app.use("*", async (c, next) => {
       c.set("chain" as never, {
+        kind: "evm",
+        network: "sepolia",
         config: NETWORKS.sepolia,
         getTableMetaCached,
         getProvider: () => provider,

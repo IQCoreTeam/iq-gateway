@@ -14,7 +14,14 @@ import { cp, lstat, mkdir, open, readdir, realpath, rename, rm, stat } from "nod
 import { join, relative, resolve } from "node:path";
 import { metaCache, imageCache, userStateCache } from "../cache/memory";
 import { snsCache, snsInflight } from "../chain/solana/sns";
+import { ensCache, ensInflight } from "../chain/evm/ens";
 import { rowsCache, indexCache, sliceCache, inflight as tableInflight } from "./table";
+import {
+  rowsCache as evmRowsCache,
+  indexCache as evmIndexCache,
+  sliceCache as evmSliceCache,
+  inflight as evmTableInflight,
+} from "./evm/table";
 import { checkAdminAuth } from "./admin";
 import { SnapshotLifecycleController, SNAPSHOT_MIN_BUSY_TIMEOUT_MS } from "../verified/cache";
 
@@ -415,9 +422,13 @@ const memoryCaches = {
   images: imageCache,
   userState: userStateCache,
   sns: snsCache,
+  ens: ensCache,
   tableRows: rowsCache,
   tableIndex: indexCache,
   tableSlice: sliceCache,
+  evmTableRows: evmRowsCache,
+  evmTableIndex: evmIndexCache,
+  evmTableSlice: evmSliceCache,
 };
 
 type MemoryCacheName = keyof typeof memoryCaches;
@@ -450,7 +461,9 @@ cacheRouter.get("/memory", (c) => {
       ),
       inflight: {
         table: tableInflight.size,
+        evmTable: evmTableInflight.size,
         sns: snsInflight.size,
+        ens: ensInflight.size,
       },
     });
   }

@@ -10,7 +10,7 @@
 //      newly-discovered dApps show up.
 
 import { CatalogEntry, upsertCatalogEntries, upsertCatalogEntry } from "./catalog";
-import { getCachedDbRoots } from "../routes/evm/dbroots";
+import { getCachedEvmDbRoots as getCachedDbRoots } from "../routes/dbroots";
 import { buildEvmWrapper } from "../chain/wrappers";
 import { NETWORKS, type NetworkMode } from "../chain/evm/networks";
 

@@ -1,25 +1,21 @@
-import { Connection, PublicKey, type VersionedTransactionResponse } from "@solana/web3.js";
+import { PublicKey, type VersionedTransactionResponse } from "@solana/web3.js";
 import { BorshInstructionCoder } from "@coral-xyz/anchor";
 import iqlabs, { contract } from "@iqlabs-official/solana-sdk";
 import { createHash } from "node:crypto";
 import bs58 from "bs58";
 import {
   isHeliusEnabled,
-  HELIUS_RPC,
   heliusGetAllSignatures,
   heliusGetSignatures,
   heliusBatchGetTransactions,
 } from "./helius";
-import { enqueueRpc, getQueueStats, getQueueConfig, type Priority } from "../rpc-queue";
+import { getQueueConfig, type Priority } from "../rpc-queue";
+import { getSolanaRpcPool, withSolanaRpc } from "./rpc-pool";
 import { recordSignerSig } from "./signer-index";
 import { isSolanaId } from "../../utils";
 import { evaluateReadOutcome } from "../../verified/chain";
 
-const PRIMARY_RPC = HELIUS_RPC || process.env.SOLANA_RPC_ENDPOINT || "https://api.mainnet-beta.solana.com";
-const FALLBACK_RPC = process.env.SOLANA_RPC_ENDPOINT || "https://api.mainnet-beta.solana.com";
-
-iqlabs.setRpcUrl(PRIMARY_RPC);
-let solConnection = new Connection(PRIMARY_RPC);
+iqlabs.setRpcUrl(getSolanaRpcPool().getPrimaryUrl());
 const assetReadRps =
   process.env.SOLANA_ASSET_READ_RPS === undefined
     ? undefined
@@ -35,67 +31,32 @@ if (isHeliusEnabled()) {
 // RPC metrics
 
 const metrics = {
-  totalCalls: 0,
-  rateLimited: 0,
-  errors: 0,
-  fallbacks: 0,
   heliusCalls: 0,
 };
 
 export function getRpcMetrics() {
+  const pool = getSolanaRpcPool().getMetrics();
   return {
-    ...metrics,
+    totalCalls: pool.totalCalls,
+    rateLimited: pool.rateLimited,
+    errors: pool.errors,
+    fallbacks: pool.rotations,
+    hedgedWins: pool.hedgedWins,
+    endpointCount: pool.endpointCount,
+    heliusCalls: metrics.heliusCalls,
     heliusEnabled: isHeliusEnabled(),
-    queue: getQueueStats(),
+    queue: pool.queue,
   };
 }
 
-async function withRetry<T>(
-  fn: () => Promise<T>,
+// Execute through the unified SolanaRpcPool (backoff sleeps happen OUTSIDE
+// enqueueRpc slots, and endpoints rotate without mutating shared globals).
+function withRetry<T>(
+  fn: (conn: import("@solana/web3.js").Connection, url: string) => Promise<T>,
   priority: Priority = "interactive",
   maxRetries = 2,
 ): Promise<T> {
-  return enqueueRpc(priority, async () => {
-    metrics.totalCalls++;
-    for (let i = 0; i <= maxRetries; i++) {
-      try {
-        return await fn();
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-
-        if (msg.includes("429") && i < maxRetries) {
-          metrics.rateLimited++;
-          const delay = 1000 * 2 ** i;
-          console.warn(`[reader] 429 rate-limited, retry ${i + 1}/${maxRetries} after ${delay}ms`);
-          await new Promise((r) => setTimeout(r, delay));
-          continue;
-        }
-
-        if (
-          i === 0 &&
-          (msg.includes("fetch failed") ||
-            msg.includes("ECONNREFUSED") ||
-            msg.includes("503") ||
-            msg.includes("max usage reached"))
-        ) {
-          metrics.fallbacks++;
-          console.warn(`[reader] Primary RPC failed (${msg}), trying fallback`);
-          iqlabs.setRpcUrl(FALLBACK_RPC);
-          solConnection = new Connection(FALLBACK_RPC);
-          try {
-            return await fn();
-          } finally {
-            iqlabs.setRpcUrl(PRIMARY_RPC);
-            solConnection = new Connection(PRIMARY_RPC);
-          }
-        }
-
-        metrics.errors++;
-        throw e;
-      }
-    }
-    throw new Error("unreachable");
-  });
+  return withSolanaRpc(fn, priority, maxRetries);
 }
 
 // Pure helpers
@@ -177,8 +138,8 @@ function isTxFailed(tx: any): boolean {
 }
 
 export async function readAsset(txSig: string) {
-  const tx = await withRetry(() =>
-    solConnection.getTransaction(txSig, { maxSupportedTransactionVersion: 1 }),
+  const tx = await withRetry((conn) =>
+    conn.getTransaction(txSig, { maxSupportedTransactionVersion: 1 }),
   );
   if (!tx) {
     evaluateReadOutcome("solana", "missing");
@@ -234,15 +195,14 @@ export async function fetchRecentSignatures(
   if (isHeliusEnabled()) {
     try {
       metrics.heliusCalls++;
-      metrics.totalCalls++;
       return await heliusGetSignatures(tablePda, limit, before, "interactive");
     } catch (e) {
       console.warn("[reader] Helius sig fetch failed, falling back:", e instanceof Error ? e.message : e);
     }
   }
 
-  return withRetry(async () => {
-    const sigs = await solConnection.getSignaturesForAddress(new PublicKey(tablePda), {
+  return withRetry(async (conn) => {
+    const sigs = await conn.getSignaturesForAddress(new PublicKey(tablePda), {
       limit,
       ...(before && { before }),
     });
@@ -307,8 +267,8 @@ export async function readOuterNotifyTx(txSig: string): Promise<
     }
 > {
   if (!isSolanaId(txSig) || txSig.length < 80) return undefined;
-  return withRetry(async () => {
-    const tx = await solConnection.getTransaction(txSig, {
+  return withRetry(async (conn) => {
+    const tx = await conn.getTransaction(txSig, {
       maxSupportedTransactionVersion: 1,
       commitment: "confirmed",
     });
@@ -334,7 +294,7 @@ export async function readSingleRow(
     tx?: VersionedTransactionResponse;
   },
 ): Promise<Record<string, unknown> | null> {
-  return withRetry(async () => {
+  return withRetry(async (conn) => {
     try {
       const readOpts =
         assetReadRps === undefined
@@ -354,7 +314,7 @@ export async function readSingleRow(
         return formatRow(sig, codeIn.data, codeIn.metadata, signer, blockTime, preloaded.onChainPath);
       }
 
-      const tx = await solConnection.getTransaction(sig, { maxSupportedTransactionVersion: 1 });
+      const tx = await conn.getTransaction(sig, { maxSupportedTransactionVersion: 1 });
       if (!tx) {
         evaluateReadOutcome("solana", "missing");
         return null;
@@ -445,7 +405,6 @@ export async function fetchSignatureIndex(
   if (isHeliusEnabled()) {
     try {
       metrics.heliusCalls++;
-      metrics.totalCalls++;
       return await heliusGetAllSignatures(tablePda, maxSignatures, "background");
     } catch (e) {
       console.warn("[reader] Helius index fetch failed, falling back:", e instanceof Error ? e.message : e);
@@ -488,7 +447,6 @@ export async function readMultipleRows(
   if (isHeliusEnabled()) {
     try {
       metrics.heliusCalls++;
-      metrics.totalCalls++;
       const txMap = await heliusBatchGetTransactions(signatures, "background");
       for (const sig of signatures) {
         const raw = txMap.get(sig);
