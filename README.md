@@ -109,7 +109,7 @@ network within it comes from `SOLANA_CLUSTER` or `IQETH_NETWORK`).
 | `PORT` | No | Server port (default: 3000) |
 | `BASE_PATH` | No | URL prefix if behind reverse proxy |
 | `MAX_CACHE_SIZE` | No | Max disk cache before cleanup (default: 10GB) |
-| `ADMIN_TOKEN` | No | Bearer token — enables `/admin/*` queue tuning when set |
+| `ADMIN_TOKEN` | No | Bearer token for admin actions and cache snapshot downloads |
 
 **Solana** (`IQ_CHAIN=solana`)
 
@@ -246,7 +246,7 @@ bun run scripts/deploy-site.ts ./my-site ./keypair.json
 | `GET /cache/entries/{id}` | One disk-cache entry with a bounded decoded preview when possible. |
 | `GET /cache/blob/{id}` | Raw cached bytes for a disk-cache entry. |
 | `GET /cache/memory` | Process-local memory-cache counts, or paginated searchable keys/previews with `cache=<name>&q=<text>&includeValues=true`. Memory clears on restart; value-preview pages are capped lower than key-only pages. |
-| `GET /cache/snapshot` | Streamed `tar.gz` of the full cache (cache.db + blob dirs). VACUUM-INTO consistent. Public read; lets a cold gateway warm up from a hot peer without re-fetching every entry from chain. See [Cache Snapshot](#cache-snapshot) below. |
+| `GET /cache/snapshot` | Streamed `tar.gz` of the full cache (cache.db + blob dirs). VACUUM-INTO consistent. Requires the peer's admin bearer token. Lets a cold gateway warm up from a hot peer without re-fetching every entry from chain. See [Cache Snapshot](#cache-snapshot) below. |
 
 ### System
 
@@ -316,20 +316,14 @@ That's the whole contract — port, env, a persistent `CACHE_DIR`, and a proxy i
 
 ## Cache Snapshot
 
-Public read-only snapshot of the gateway's disk cache so a cold peer can bootstrap from a hot one without re-fetching every entry from Solana. The snapshot streams `tar -czf -` directly — first byte arrives quickly even for large caches, and Cloudflare's 100s edge timeout doesn't bite.
+Authenticated read-only snapshot of the gateway's disk cache so a cold peer can bootstrap from a hot one without re-fetching entries from chain. The peer must set `ADMIN_TOKEN`, and snapshot requests must present it as a bearer token. The snapshot streams `tar -czf -` directly, so the first byte arrives quickly even for large caches and Cloudflare's 100s edge timeout doesn't bite.
 
 ### Local bootstrap
 
 ```bash
-# warm a cold gateway from a peer's hot cache
-./scripts/bootstrap-cache-from-peer.sh https://gateway.iqlabs.dev ./cache
+# Set PEER_ADMIN_TOKEN from your secret store to the HTTPS peer's ADMIN_TOKEN.
+./scripts/bootstrap-cache-from-peer.sh https://peer-gateway.example ./cache
 # then start (or restart) your gateway
-```
-
-### Or inline
-
-```bash
-curl -sS https://peer-gateway/cache/snapshot | tar -xz -C ./cache
 ```
 
 | Endpoint | Description |
@@ -339,7 +333,7 @@ curl -sS https://peer-gateway/cache/snapshot | tar -xz -C ./cache
 | `GET /cache/entries/{id}` | one disk-cache entry with metadata + bounded preview |
 | `GET /cache/blob/{id}` | raw cached bytes for an entry |
 | `GET /cache/memory` | process-local memory-cache counts, searchable keys, and optional bounded previews |
-| `GET /cache/snapshot` | streamed `tar.gz` of the full cache (cache.db + blob dirs). VACUUM-INTO consistent. public read. |
+| `GET /cache/snapshot` | streamed `tar.gz` of the full cache (cache.db + blob dirs). Consistent SQLite snapshot. Requires the peer's admin bearer token. |
 
 The gateway is read-only by design — no `POST /cache/restore` or `/sync-from-peer`. Operators write to their own cache directory directly (filesystem op on their own host); they don't write across the network.
 
