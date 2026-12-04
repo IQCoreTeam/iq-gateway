@@ -1,4 +1,4 @@
-import { Connection, PublicKey } from "@solana/web3.js";
+import { Connection, PublicKey, type VersionedTransactionResponse } from "@solana/web3.js";
 import { BorshInstructionCoder } from "@coral-xyz/anchor";
 import iqlabs from "@iqlabs-official/solana-sdk";
 import { createHash } from "node:crypto";
@@ -11,6 +11,7 @@ import {
   heliusBatchGetTransactions,
 } from "./helius";
 import { enqueueRpc, getQueueStats, getQueueConfig, type Priority } from "../rpc-queue";
+import { isSolanaId } from "../../utils";
 
 const PRIMARY_RPC = HELIUS_RPC || process.env.SOLANA_RPC_ENDPOINT || "https://api.mainnet-beta.solana.com";
 const FALLBACK_RPC = process.env.SOLANA_RPC_ENDPOINT || "https://api.mainnet-beta.solana.com";
@@ -244,18 +245,93 @@ function extractRawTxMeta(raw: any): { signer?: string; blockTime?: number; acco
   };
 }
 
+function toBase58Key(k: any): string {
+  if (typeof k === "string") return k;
+  if (k && typeof k.toBase58 === "function") return k.toBase58();
+  if (k?.pubkey) return toBase58Key(k.pubkey);
+  return String(k ?? "");
+}
+
+export function collectAccountKeys(tx: any): string[] {
+  const msg = tx?.transaction?.message;
+  if (!msg) return [];
+  if (typeof msg.getAccountKeys === "function") {
+    try {
+      const keys = msg.getAccountKeys({ accountKeysFromLookups: tx.meta?.loadedAddresses });
+      const out: string[] = [];
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys.get(i);
+        if (k) out.push(k.toBase58());
+      }
+      if (out.length > 0) return out;
+    } catch {}
+  }
+  const baseKeys: any[] = msg.staticAccountKeys ?? msg.accountKeys ?? [];
+  const out = baseKeys.map(toBase58Key).filter(Boolean);
+  for (const k of tx.meta?.loadedAddresses?.writable ?? []) out.push(toBase58Key(k));
+  for (const k of tx.meta?.loadedAddresses?.readonly ?? []) out.push(toBase58Key(k));
+  return out;
+}
+
+/**
+ * Fetch a single finalized transaction for /notify validation (meta.err and
+ * table-PDA membership) and return the fetched VersionedTransactionResponse so
+ * readSingleRow can decode it directly without a second getTransaction call.
+ * Returns undefined for non-Solana test signatures, { found: false } if the
+ * RPC cannot serve the tx yet, or { found: true, ... } when present.
+ */
+export async function readOuterNotifyTx(txSig: string): Promise<
+  | undefined
+  | { found: false }
+  | {
+      found: true;
+      tx: VersionedTransactionResponse;
+      err: unknown;
+      accountKeys: string[];
+      signer?: string;
+      blockTime?: number;
+    }
+> {
+  if (!isSolanaId(txSig) || txSig.length < 80) return undefined;
+  return withRetry(async () => {
+    const tx = await solConnection.getTransaction(txSig, {
+      maxSupportedTransactionVersion: 1,
+      commitment: "finalized",
+    });
+    if (!tx) return { found: false as const };
+    const accountKeys = collectAccountKeys(tx);
+    return {
+      found: true as const,
+      tx,
+      err: tx.meta?.err ?? null,
+      accountKeys,
+      signer: accountKeys[0],
+      blockTime: typeof tx.blockTime === "number" ? tx.blockTime : undefined,
+    };
+  });
+}
+
 export async function readSingleRow(
   sig: string,
-  preloaded?: { signer?: string; blockTime?: number; onChainPath?: string },
+  preloaded?: { signer?: string; blockTime?: number; onChainPath?: string; tx?: VersionedTransactionResponse },
 ): Promise<Record<string, unknown> | null> {
   return withRetry(async () => {
     try {
+      const readOpts = assetReadRps === undefined ? undefined : {
+        maxRps: assetReadRps, maxConcurrency: getQueueConfig().concurrency,
+      };
+      if (preloaded?.tx) {
+        const codeIn = await iqlabs.reader.readUserInventoryCodeInFromTx(preloaded.tx, readOpts);
+        const signer = preloaded.signer ?? collectAccountKeys(preloaded.tx)[0];
+        const blockTime = preloaded.blockTime ?? (preloaded.tx.blockTime ?? undefined);
+        return formatRow(sig, codeIn.data, codeIn.metadata, signer, blockTime, preloaded.onChainPath);
+      }
       // Skip getTransaction when the caller already pulled signer+blockTime from
-      // a Helius raw tx — kills one redundant RPC on the Helius-succeeded-but-
+      // a Helius raw tx - kills one redundant RPC on the Helius-succeeded-but-
       // undecodable path (see readMultipleRows fallback).
       const needTx = !preloaded || preloaded.signer === undefined || preloaded.blockTime === undefined;
       const [codeIn, tx] = await Promise.all([
-        iqlabs.reader.readCodeIn(sig),
+        iqlabs.reader.readCodeIn(sig, readOpts),
         needTx ? solConnection.getTransaction(sig, { maxSupportedTransactionVersion: 1 }) : Promise.resolve(null),
       ]);
       const signer = preloaded?.signer ?? tx?.transaction.message.getAccountKeys().get(0)?.toBase58();
