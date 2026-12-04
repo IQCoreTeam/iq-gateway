@@ -199,7 +199,7 @@ const HTML = `<!doctype html>
 <div class="ep"><code>GET /gate/{tablePda}/check/{wallet}</code><span class="desc">server-side token-gate check</span></div>
 <div class="ep"><code>GET /cache/info</code><span class="desc">cache stats — entries, size, by-type</span></div>
 <div class="ep"><code>GET /cache/entries</code><span class="desc">paginated disk-cache index for explorers</span></div>
-<div class="ep"><code>GET /cache/snapshot</code><span class="desc">streamed tar.gz of full cache (public; bootstrap a cold peer)</span></div>
+<div class="ep"><code>GET /cache/snapshot</code><span class="desc">authenticated tar.gz of full cache for bootstrapping a cold peer</span></div>
 <p>EVM (<code>0x</code> ids, optionally <code>?network=</code>): <code>/data/{txHash}</code>, <code>/meta/{txHash}.json</code>, <code>/table/{dbRootId}/{tableName}/rows</code>, <code>/ens/{name}</code> (forward/reverse). Same shapes as the Solana routes above.</p>
 <p>full schema at <a href="/openapi.json">/openapi.json</a> &middot; interactive at <a href="/docs">/docs</a></p>
 
@@ -217,8 +217,8 @@ cp .env.example .env
 # or lock one chain: IQ_CHAIN=solana | evm
 bun run dev</div>
 <p>Containerized via the repo <code>Dockerfile</code> (chain-agnostic image). Unset <code>IQ_CHAIN</code> serves every configured chain at once; set it to lock to one. To bootstrap a cold cache from a peer:</p>
-<div class="pre-code">curl -H "X-Cache-Snapshot-Token: \$TOK" \\
-     https://&lt;peer-gateway&gt;/cache/snapshot | tar -xz -C ./cache</div>
+<div class="pre-code"># Set PEER_ADMIN_TOKEN to the peer's ADMIN_TOKEN.
+./scripts/bootstrap-cache-from-peer.sh https://&lt;peer-gateway&gt; ./cache</div>
 <p>Pulls the peer's full <code>cache.db</code> + blob dirs. Each entry is keyed by an on-chain identifier so you can verify any subset against chain. Skips the cold-start RPC storm.</p>
 
 <h2><span class="num">$</span> caching</h2>

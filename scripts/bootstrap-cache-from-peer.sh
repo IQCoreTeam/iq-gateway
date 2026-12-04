@@ -3,13 +3,14 @@
 #
 #   ./scripts/bootstrap-cache-from-peer.sh <peer-url> [cache-dir]
 #
+# Set PEER_ADMIN_TOKEN to the HTTPS peer's ADMIN_TOKEN before running.
 # Streams the peer's /cache/snapshot into <cache-dir> (default ./cache). Run
 # before starting the gateway, or restart it afterwards to pick up the cache.
 # How you wire this into your deployment (stop/start, volume mount, etc.) is
 # your platform's concern — this script just fetches into a directory.
 #
 # Example:
-#   ./scripts/bootstrap-cache-from-peer.sh https://gateway.iqlabs.dev ./cache
+#   ./scripts/bootstrap-cache-from-peer.sh https://peer-gateway.example ./cache
 
 set -euo pipefail
 
@@ -20,6 +21,11 @@ if [ -z "$PEER_URL" ]; then
   exit 1
 fi
 PEER_URL="${PEER_URL%/}"
+if [[ "$PEER_URL" != https://* ]]; then
+  echo "[bootstrap] use an HTTPS peer URL" >&2
+  exit 1
+fi
+: "${PEER_ADMIN_TOKEN:?Set PEER_ADMIN_TOKEN to the peer gateway ADMIN_TOKEN}"
 
 echo "[bootstrap] peer:      $PEER_URL"
 echo "[bootstrap] cache-dir: $CACHE_DIR"
@@ -29,7 +35,9 @@ echo "[bootstrap] peer cache: $INFO"
 
 mkdir -p "$CACHE_DIR"
 echo "[bootstrap] downloading + extracting snapshot ..."
-curl -sSf "$PEER_URL/cache/snapshot" | tar -xz -C "$CACHE_DIR"
+printf 'Authorization: Bearer %s\n' "$PEER_ADMIN_TOKEN" |
+  curl -q --proto '=https' -sSf --header @- "$PEER_URL/cache/snapshot" |
+  tar -xz -C "$CACHE_DIR"
 
 [ -f "$CACHE_DIR/cache.db" ] || { echo "[bootstrap] no cache.db in extracted snapshot" >&2; exit 3; }
 
