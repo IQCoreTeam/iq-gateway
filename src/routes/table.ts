@@ -5,6 +5,7 @@ import { BorshAccountsCoder } from "@coral-xyz/anchor";
 import { createHash } from "node:crypto";
 import iqlabs from "@iqlabs-official/solana-sdk";
 import { fetchSignatureIndex, readRowsBySignatures, fetchRecentSignatures, readMultipleRows, readSingleRow, getTableMetaCached } from "../chain/solana";
+import { readOuterNotifyTx } from "../chain/solana/reader";
 import { MemoryCache, TTL, getDiskCache, setDiskCache, deleteDiskCache, deduped } from "../cache";
 import { ingestRow } from "../cache/catalog-ingest";
 import { invalidateUserAssets } from "./user";
@@ -887,10 +888,6 @@ tableRouter.post("/:tablePda/notify", async (c) => {
   const txSig = body?.txSignature;
   const signer = body?.signer;
 
-  // Drop the writer's cached assets list so their next /user/.../assets
-  // call returns the new note instead of stale cache.
-  if (typeof signer === "string") invalidateUserAssets(signer);
-
   if (!txSig || typeof txSig !== "string") {
     return c.json({ error: "txSignature required" }, 400);
   }
@@ -899,10 +896,29 @@ tableRouter.post("/:tablePda/notify", async (c) => {
     return c.json({ error: "invalid table PDA" }, 400);
   }
 
-  // /notify is unauthenticated, so the request only names a tx: the row is
-  // always decoded from chain and any `row` in the body is ignored. A tx the
-  // RPC cannot serve yet falls through to the invalidate path below.
-  const row = await readSingleRow(txSig).catch(() => null);
+  // /notify is unauthenticated: fetch the single finalized outer tx once and
+  // enforce (a) meta.err === null and (b) :tablePda is referenced in accountKeys,
+  // then pass the fetched tx straight into readSingleRow so live /notify never
+  // makes a second getTransaction RPC call. Any body.row remains ignored.
+  const outer = await readOuterNotifyTx(txSig).catch(() => ({ found: false as const }));
+  if (outer?.found) {
+    if (outer.err !== null && outer.err !== undefined) {
+      return c.json({ error: "transaction failed on chain" }, 400);
+    }
+    if (!outer.accountKeys.includes(tablePda)) {
+      return c.json({ error: "transaction does not reference target table" }, 403);
+    }
+  }
+
+  // Drop the writer's cached assets list only after tx/table checks pass.
+  if (typeof signer === "string") invalidateUserAssets(signer);
+
+  const row = outer && !outer.found
+    ? null
+    : await readSingleRow(
+        txSig,
+        outer?.found ? { signer: outer.signer, blockTime: outer.blockTime, tx: outer.tx } : undefined,
+      ).catch(() => null);
 
   if (!row) {
     // Even if we can't get the row, invalidate cache so next fetch is fresh.
