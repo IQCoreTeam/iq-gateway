@@ -54,6 +54,7 @@ const MIME_TYPES: Record<string, string> = {
   mjs: "application/javascript;charset=UTF-8",
   json: "application/json;charset=UTF-8",
   txt: "text/plain;charset=UTF-8",
+  md: "text/plain;charset=UTF-8",
   xml: "application/xml;charset=UTF-8",
   svg: "image/svg+xml",
   png: "image/png",
