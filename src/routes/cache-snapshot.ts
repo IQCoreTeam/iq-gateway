@@ -664,3 +664,57 @@ cacheRouter.get("/backup", async (c) => {
     return c.json({ exists: false, path: BACKUP_FILE });
   }
 });
+
+async function sha256File(filePath: string): Promise<string> {
+  const hash = createHash("sha256");
+  const file = Bun.file(filePath);
+  const buf = new Uint8Array(await file.arrayBuffer());
+  hash.update(buf);
+  return hash.digest("hex");
+}
+
+// Authenticated SHA-256 manifest of cached blobs and SQLite index for
+// incremental/verifiable snapshot syncing.
+cacheRouter.get("/manifest.json", async (c) => {
+  if (!isSnapshotAuthorized(c.req.header("authorization"))) {
+    return c.json({ error: "unauthorized" }, 401);
+  }
+
+  const db = openReadonlyDb();
+  const entries: Array<{ key: string; type: string; size: number; sha256: string }> = [];
+  if (db) {
+    try {
+      const rows = db.query<CacheRow, []>(
+        "SELECT key, type, path, size, created_at, last_accessed FROM cache_entries ORDER BY key ASC LIMIT 10000",
+      ).all();
+      for (const row of rows) {
+        const paths = await candidatePaths(row);
+        if (paths.length === 0) continue;
+        try {
+          const sha256 = await sha256File(paths[0]);
+          entries.push({ key: row.key, type: row.type, size: row.size, sha256 });
+        } catch {
+          // Skip concurrently evicted blob.
+        }
+      }
+    } finally {
+      db.close();
+    }
+  }
+
+  let dbSha256: string | null = null;
+  const liveDb = dbPath();
+  if (existsSync(liveDb)) {
+    try {
+      dbSha256 = await sha256File(liveDb);
+    } catch {}
+  }
+
+  return c.json({
+    version: 1,
+    generatedAt: Date.now(),
+    dbSha256,
+    count: entries.length,
+    entries,
+  });
+});

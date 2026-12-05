@@ -5,6 +5,7 @@ import { Hono } from "hono";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { getQueueStats, setQueueConfig } from "../chain/rpc-queue";
 import { isNetworkMode } from "../chain/evm/networks";
+import { blockContent, unblockContent, listBlockedContent } from "../cache/moderation";
 
 function sha256Buf(value: string): Buffer {
   return createHash("sha256").update(value, "utf8").digest();
@@ -99,4 +100,35 @@ adminRouter.post("/evm-index", async (c) => {
   } catch (e) {
     return c.json({ error: e instanceof Error ? e.message : "backfill failed" }, 500);
   }
+});
+
+// Content moderation (HTTP 451 Unavailable For Legal Reasons)
+adminRouter.get("/block-data", async (c) => {
+  const limit = Number(c.req.query("limit") || 200);
+  const offset = Number(c.req.query("offset") || 0);
+  const entries = await listBlockedContent({
+    limit: Number.isFinite(limit) ? limit : 200,
+    offset: Number.isFinite(offset) ? offset : 0,
+  });
+  return c.json({ count: entries.length, blocked: entries });
+});
+
+adminRouter.post("/block-data", async (c) => {
+  let body: Record<string, unknown>;
+  try { body = await c.req.json(); }
+  catch { return c.json({ error: "invalid JSON body" }, 400); }
+  const id = typeof body.id === "string" ? body.id.trim() : "";
+  if (!id) return c.json({ error: "id is required" }, 400);
+  const reason = typeof body.reason === "string" ? body.reason : "";
+  const source = typeof body.source === "string" ? body.source : "admin";
+  const entry = await blockContent({ id, reason, source });
+  return c.json({ blocked: true, entry }, 201);
+});
+
+adminRouter.delete("/block-data/:id", async (c) => {
+  const id = c.req.param("id");
+  if (!id) return c.json({ error: "id is required" }, 400);
+  const removed = await unblockContent(id);
+  if (!removed) return c.json({ error: "not blocked" }, 404);
+  return c.json({ unblocked: true, id });
 });

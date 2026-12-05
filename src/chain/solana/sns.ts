@@ -16,10 +16,39 @@ import { withSolanaRpc } from "./rpc-pool";
 const TX_SIG_RE = /^[1-9A-HJ-NP-Za-km-z]{86,90}$/;
 const SITE_PATH_RE = /\/site\/([1-9A-HJ-NP-Za-km-z]{86,90})(\/[^\s?#]*)?/;
 const SNS_TTL_MS = 5 * 60 * 1000;
+export const SNS_MIN_TTL_SECONDS = 60;
+export const SNS_MAX_TTL_SECONDS = 86_400;
 const NEGATIVE_MARKER = "__none__";
 
 export const snsCache = new MemoryCache<string>(500);
 export const snsInflight = new Map<string, Promise<string | null>>();
+
+/** Clamp SNS resolution TTL to [60, 86400] seconds. */
+export function clampSnsTtlSeconds(rawSeconds?: number): number {
+  if (typeof rawSeconds !== "number" || !Number.isFinite(rawSeconds)) {
+    return Math.round(SNS_TTL_MS / 1000);
+  }
+  return Math.min(SNS_MAX_TTL_SECONDS, Math.max(SNS_MIN_TTL_SECONDS, Math.round(rawSeconds)));
+}
+
+/** Parse `<undername>_<domain>` (e.g. `blog_alice` from `blog_alice.sol.site`)
+ *  into `{ undername, domain, snsLookupName }`. Plain `alice` returns `undername: null`. */
+export function parseSnsHostLabel(rawLabel: string): {
+  undername: string | null;
+  domain: string;
+  snsLookupName: string;
+} {
+  const cleaned = rawLabel.trim().toLowerCase().replace(/\.sol(\.site)?$/, "");
+  const sep = cleaned.indexOf("_");
+  if (sep > 0 && sep < cleaned.length - 1) {
+    const undername = cleaned.slice(0, sep);
+    const domain = cleaned.slice(sep + 1);
+    if (/^[a-z0-9-]+$/.test(undername) && /^[a-z0-9-]+$/.test(domain)) {
+      return { undername, domain, snsLookupName: `${undername}.${domain}` };
+    }
+  }
+  return { undername: null, domain: cleaned, snsLookupName: cleaned };
+}
 
 function parseSiteTarget(value: string): string | null {
   const trimmed = value.trim();
@@ -38,7 +67,8 @@ function isMissingDomainError(e: unknown): boolean {
 }
 
 export async function resolveDomainToSig(domain: string, fresh = false): Promise<string | null> {
-  const key = domain.toLowerCase();
+  const parsed = parseSnsHostLabel(domain);
+  const key = parsed.snsLookupName;
 
   if (!fresh) {
     const mem = snsCache.get(key);

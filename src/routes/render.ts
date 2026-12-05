@@ -1,6 +1,9 @@
 import { IQ_LOGO, SOLANA_INTERNET_LOGO, RENDER_REVISION } from "../branding";
 import { Hono } from "hono";
 import { imageCache, TTL, getDiskCache, setDiskCache, deduped } from "../cache";
+import { getBlockedContent, blockedContentResponse, writeUnlessDenied } from "../cache/moderation";
+import { evaluateSiteSandbox, applySandboxHeaders, sandboxRedirectResponse } from "../site-sandbox";
+import { buildVerifiabilityHeaders, etagMatches } from "../http-verifiability";
 import { SVG_SANDBOX_CSP } from "../verified/sites";
 import { resolveAdapter, type AdapterEnv } from "../chain/adapter";
 
@@ -170,6 +173,23 @@ renderRouter.get("/:id", async (c) => {
     return c.text(chain.kind === "evm" ? "invalid tx hash" : "invalid signature", 400);
   }
 
+  const blocked = await getBlockedContent(id);
+  if (blocked) return blockedContentResponse(blocked);
+
+  const reqUrl = new URL(c.req.url, "http://localhost");
+  const sandbox = evaluateSiteSandbox({
+    host: c.req.header("host"),
+    route: "render",
+    id,
+    rawPath: c.req.path,
+    search: reqUrl.search,
+    method: c.req.method,
+    accept: c.req.header("accept"),
+    secFetchDest: c.req.header("sec-fetch-dest"),
+  });
+  if (sandbox.action === "reject") return c.text(sandbox.message, sandbox.status);
+  if (sandbox.action === "redirect") return sandboxRedirectResponse(sandbox.location);
+
   const isPng = Resvg !== null;
   const format = isPng ? "png" : "svg";
   const renderKey = `${RENDER_REVISION}-${format}:${id}`;
@@ -207,8 +227,10 @@ renderRouter.get("/:id", async (c) => {
         } else {
           outBuf = Buffer.from(svg, "utf-8");
         }
-        imageCache.set(cacheKey, outBuf, TTL.IMAGE);
-        await setDiskCache("render", renderKey, outBuf, network);
+        await writeUnlessDenied(id, async () => {
+          imageCache.set(cacheKey, outBuf, TTL.IMAGE);
+          await setDiskCache("render", renderKey, outBuf, network);
+        });
         return outBuf;
       });
       if (rendered === "redirect-img") return c.redirect(`/img/${id}`, 302);
@@ -221,15 +243,25 @@ renderRouter.get("/:id", async (c) => {
     }
   }
 
-  const contentType = isPng ? "image/png" : "image/svg+xml";
-  const etag = chain.generateETag(buf);
-  if (c.req.header("If-None-Match") === etag) return c.body(null, 304);
+  const blockedAfter = await getBlockedContent(id);
+  if (blockedAfter) return blockedContentResponse(blockedAfter);
 
-  return c.body(new Uint8Array(buf), 200, {
+  const contentType = isPng ? "image/png" : "image/svg+xml";
+  const verif = buildVerifiabilityHeaders({
+    body: buf,
+    resolvedId: id,
+    chain: network,
+  });
+  if (etagMatches(c.req.header("If-None-Match"), verif.ETag)) {
+    return c.body(null, 304, { ETag: verif.ETag, "X-IQ-Resolved-Id": id, "X-IQ-Chain": network });
+  }
+
+  const res = c.body(new Uint8Array(buf), 200, {
     "Content-Type": contentType,
     "Cache-Control": "public, max-age=300, must-revalidate",
     "X-Content-Type-Options": "nosniff",
     ...(isPng ? {} : { "Content-Security-Policy": SVG_SANDBOX_CSP }),
-    ETag: etag,
+    ...verif,
   });
+  return sandbox.action === "serve" ? applySandboxHeaders(res, sandbox.sandboxHost) : res;
 });

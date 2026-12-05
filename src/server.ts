@@ -7,6 +7,8 @@ import { existsSync, statSync } from "node:fs";
 import { join, resolve, relative } from "node:path";
 import { initCacheStore } from "./cache/store";
 import { initChain } from "./chain";
+import { observabilityMiddleware, renderPrometheusMetrics } from "./metrics";
+import { isWellKnownPath } from "./site-hosts";
 import type { Context, Next } from "hono";
 import type { EvmWrapper } from "./chain/wrappers";
 
@@ -64,7 +66,19 @@ initChain();
 
 const app = new Hono<{ Variables: { chain?: EvmWrapper; network?: string } }>();
 app.use("*", cors());
+app.use("*", observabilityMiddleware);
 app.use("*", logger());
+
+app.get("/metrics", async () => {
+  const body = await renderPrometheusMetrics();
+  return new Response(body, {
+    status: 200,
+    headers: {
+      "Content-Type": "text/plain; version=0.0.4; charset=utf-8",
+      "Cache-Control": "no-store",
+    },
+  });
+});
 
 const port = Number(process.env.PORT) || 3000;
 
@@ -260,6 +274,12 @@ if (MODE === "evm") {
   app.all("/*", async (c) => {
     const path = c.req.path;
 
+    // /.well-known/* is reserved for gateway/ACME/TLS checks and must never fall
+    // through into tenant site routing or chain ID dispatch.
+    if (isWellKnownPath(path)) {
+      return c.text("not found", 404);
+    }
+
     if (startsWithAny(path, SOLANA_ONLY)) {
       if (!wrappers.solana) return c.json({ error: "solana not configured on this gateway" }, 503);
       return solApp.fetch(c.req.raw);
@@ -380,23 +400,40 @@ async function bootSolana(target: Hono<any>): Promise<void> {
 
 async function mountSolSiteMiddleware(target: Hono<any>): Promise<void> {
   const { serveManifestPath } = await import("./routes/site");
-  const { resolveDomainToSig } = await import("./chain/solana/sns");
-  const { isReservedGatewayPath, normalizeHost, isSafePath } = await import("./site-hosts");
+  const { resolveDomainToSig, clampSnsTtlSeconds } = await import("./chain/solana/sns");
+  const { shouldBypassTenantHost, normalizeHost, isSafePath } = await import("./site-hosts");
+  const { isDnsTxtHostsEnabled, resolveCustomDomain } = await import("./site-custom-domains");
 
   target.use("/*", async (c: Context, next: Next) => {
-    if (isReservedGatewayPath(c.req.path)) return next();
+    if (shouldBypassTenantHost(c.req.path)) return next();
     const host = normalizeHost(c.req.header("host"));
     if (!host) return next();
+
+    let sig: string | null = null;
+    let recordPath = "";
+    let resolvedTtlSeconds: number | null = null;
+
     const SOL_SITE = ".sol.site";
-    if (!host.endsWith(SOL_SITE)) return next();
-    const domain = host.slice(0, -SOL_SITE.length);
-    if (!domain) return next();
-    const resolved = await resolveDomainToSig(domain);
-    if (!resolved) return next();
+    if (host.endsWith(SOL_SITE)) {
+      const domain = host.slice(0, -SOL_SITE.length);
+      if (!domain) return next();
+      const resolved = await resolveDomainToSig(domain);
+      if (!resolved) return next();
+      const slash = resolved.indexOf("/");
+      sig = slash === -1 ? resolved : resolved.slice(0, slash);
+      recordPath = slash === -1 ? "" : resolved.slice(slash + 1);
+      resolvedTtlSeconds = clampSnsTtlSeconds();
+    } else if (isDnsTxtHostsEnabled()) {
+      const custom = await resolveCustomDomain(host);
+      if (!custom) return next();
+      sig = custom.sig;
+      recordPath = custom.recordPath;
+      resolvedTtlSeconds = custom.ttlSeconds;
+    } else {
+      return next();
+    }
+
     if (!isSafePath(c.req.path)) return c.text("bad path", 400);
-    const slash = resolved.indexOf("/");
-    const sig = slash === -1 ? resolved : resolved.slice(0, slash);
-    const recordPath = slash === -1 ? "" : resolved.slice(slash + 1);
     const reqPath = c.req.path;
     const filePath = (reqPath === "/" || reqPath === "") && recordPath ? `/${recordPath}` : reqPath;
     const response = await serveManifestPath({
@@ -405,12 +442,14 @@ async function mountSolSiteMiddleware(target: Hono<any>): Promise<void> {
       spaFallback: true,
       ifNoneMatch: c.req.header("If-None-Match") ?? null,
       range: c.req.header("Range") ?? null,
+      resolvedTtlSeconds,
     });
-    if (response.status === 304) return c.body(null, 304);
-    const headers: Record<string, string> = {};
-    response.headers.forEach((v, k) => { headers[k] = v; });
-    const body = await response.arrayBuffer();
-    return c.body(body, response.status as 200 | 206 | 416, headers);
+    if (response.status === 304) {
+      const hdrs: Record<string, string> = {};
+      response.headers.forEach((v, k) => { hdrs[k] = v; });
+      return c.body(null, 304, hdrs);
+    }
+    return response;
   });
 }
 

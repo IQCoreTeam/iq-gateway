@@ -1,6 +1,8 @@
 import { Hono } from "hono";
 import { parseRecord } from "../chain/solana/reader";
 import { imageCache, TTL, getDiskCache, setDiskCache, deduped } from "../cache";
+import { getBlockedContent, blockedContentResponse, writeUnlessDenied } from "../cache/moderation";
+import { buildVerifiabilityHeaders, etagMatches } from "../http-verifiability";
 import { evaluateGatewayImageSecurity } from "../verified/sites";
 import { resolveAdapter, type AdapterEnv } from "../chain/adapter";
 
@@ -15,6 +17,9 @@ imgRouter.get("/:id", async (c) => {
   if (!chain.validateId(id)) {
     return c.text(chain.kind === "evm" ? "invalid tx hash" : "invalid signature", 400);
   }
+
+  const blocked = await getBlockedContent(id);
+  if (blocked) return blockedContentResponse(blocked);
 
   const cacheKey = chain.kind === "solana" ? `img:${id}` : `${network}:img:${id}`;
 
@@ -33,8 +38,10 @@ imgRouter.get("/:id", async (c) => {
         const { data } = await chain.readAsset(id);
         if (!data) return null;
         const decoded = chain.decodeAssetData(data);
-        imageCache.set(cacheKey, decoded, TTL.IMAGE);
-        await setDiskCache("img", id, decoded, network);
+        await writeUnlessDenied(id, async () => {
+          imageCache.set(cacheKey, decoded, TTL.IMAGE);
+          await setDiskCache("img", id, decoded, network);
+        });
         return decoded;
       });
       if (!buf) return c.text("not found", 404);
@@ -44,6 +51,9 @@ imgRouter.get("/:id", async (c) => {
       return c.text("failed to fetch", 500);
     }
   }
+
+  const blockedAfter = await getBlockedContent(id);
+  if (blockedAfter) return blockedContentResponse(blockedAfter);
 
   const row = parseRecord(buf);
   if (row && (row.kind === "image" || row.kind === "file") && typeof row.body === "string") {
@@ -55,22 +65,30 @@ imgRouter.get("/:id", async (c) => {
         chain.detectImageType(decoded) === match[1].toLowerCase()
       ) {
         buf = decoded;
-        imageCache.set(cacheKey, buf, TTL.IMAGE);
-        await setDiskCache("img", id, buf, network);
+        await writeUnlessDenied(id, async () => {
+          imageCache.set(cacheKey, buf!, TTL.IMAGE);
+          await setDiskCache("img", id, buf!, network);
+        });
       }
     }
   }
 
   const contentType = chain.detectImageType(buf) || "image/png";
   const sec = evaluateGatewayImageSecurity(contentType);
+  const verif = buildVerifiabilityHeaders({
+    body: buf,
+    resolvedId: id,
+    chain: network,
+  });
 
-  const etag = chain.generateETag(buf);
-  if (c.req.header("If-None-Match") === etag) return c.body(null, 304);
+  if (etagMatches(c.req.header("If-None-Match"), verif.ETag)) {
+    return c.body(null, 304, { ETag: verif.ETag, "X-IQ-Resolved-Id": id, "X-IQ-Chain": network });
+  }
 
   return c.body(new Uint8Array(buf), 200, {
     "Content-Type": contentType,
     "Cache-Control": "public, max-age=31536000, immutable",
     ...sec.headers,
-    ETag: etag,
+    ...verif,
   });
 });

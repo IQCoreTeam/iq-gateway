@@ -3,6 +3,9 @@ import { parseRecord } from "../chain/solana/reader";
 import { isPreformattedText } from "../inscription-layout";
 import { RENDER_REVISION, SOLANA_INTERNET_LOGO } from "../branding";
 import { imageCache, TTL, getDiskCache, setDiskCache, deduped } from "../cache";
+import { getBlockedContent, blockedContentResponse, writeUnlessDenied } from "../cache/moderation";
+import { evaluateSiteSandbox, applySandboxHeaders, sandboxRedirectResponse } from "../site-sandbox";
+import { buildVerifiabilityHeaders, etagMatches } from "../http-verifiability";
 import { escapeMarkup } from "./render";
 import { evaluateViewProto, sanitizeHostHeader, VIEW_STRICT_CSP } from "../verified/sites";
 import { resolveAdapter, type AdapterEnv } from "../chain/adapter";
@@ -316,6 +319,23 @@ viewRouter.get("/:id", async (c) => {
     return c.text(chain.kind === "evm" ? "invalid tx hash" : "invalid signature", 400);
   }
 
+  const blocked = await getBlockedContent(id);
+  if (blocked) return blockedContentResponse(blocked);
+
+  const reqUrl = new URL(c.req.url, "http://localhost");
+  const sandbox = evaluateSiteSandbox({
+    host: c.req.header("host"),
+    route: "view",
+    id,
+    rawPath: c.req.path,
+    search: reqUrl.search,
+    method: c.req.method,
+    accept: c.req.header("accept"),
+    secFetchDest: c.req.header("sec-fetch-dest"),
+  });
+  if (sandbox.action === "reject") return c.text(sandbox.message, sandbox.status);
+  if (sandbox.action === "redirect") return sandboxRedirectResponse(sandbox.location);
+
   const cacheKey = chain.kind === "solana" ? `view:${id}` : `${network}:view:${id}`;
   let buf = imageCache.get(cacheKey);
   if (!buf) {
@@ -328,8 +348,10 @@ viewRouter.get("/:id", async (c) => {
         const { data } = await chain.readAsset(id);
         if (!data) return null;
         const decoded = chain.decodeAssetData(data);
-        imageCache.set(cacheKey, decoded, TTL.IMAGE);
-        await setDiskCache("view", id, decoded, network);
+        await writeUnlessDenied(id, async () => {
+          imageCache.set(cacheKey, decoded, TTL.IMAGE);
+          await setDiskCache("view", id, decoded, network);
+        });
         return decoded;
       });
       if (!buf) return c.text("not found", 404);
@@ -340,6 +362,9 @@ viewRouter.get("/:id", async (c) => {
       return c.text("failed to fetch", 500);
     }
   }
+
+  const blockedAfter = await getBlockedContent(id);
+  if (blockedAfter) return blockedContentResponse(blockedAfter);
 
   const proto = evaluateViewProto(c.req.header("X-Forwarded-Proto"));
   const host = sanitizeHostHeader(c.req.header("Host"), "gateway.iqlabs.dev");
@@ -357,12 +382,19 @@ viewRouter.get("/:id", async (c) => {
     html = renderPage(id, baseUrl, screen, ogDesc, "SOLANA", chain.explorerTxUrl(id));
   }
 
-  const etag = chain.generateETag(html);
-  if (c.req.header("If-None-Match") === etag) return c.body(null, 304);
-  return c.html(html, 200, {
+  const verif = buildVerifiabilityHeaders({
+    body: html,
+    resolvedId: id,
+    chain: network,
+  });
+  if (etagMatches(c.req.header("If-None-Match"), verif.ETag)) {
+    return c.body(null, 304, { ETag: verif.ETag, "X-IQ-Resolved-Id": id, "X-IQ-Chain": network });
+  }
+  const res = c.html(html, 200, {
     "Cache-Control": "public, max-age=300, must-revalidate",
     "X-Content-Type-Options": "nosniff",
     "Content-Security-Policy": VIEW_STRICT_CSP,
-    ETag: etag,
+    ...verif,
   });
+  return sandbox.action === "serve" ? applySandboxHeaders(res, sandbox.sandboxHost) : res;
 });

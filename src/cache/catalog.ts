@@ -10,6 +10,7 @@
 
 import type { Database } from "bun:sqlite";
 import { getDb } from "./store";
+import { getBlockedIdSet, normalizeModerationId } from "./moderation";
 
 export interface CatalogEntry {
   kind: "dbroot" | "table" | "row";
@@ -179,6 +180,12 @@ export async function searchCatalog(
   if (tokens.length === 0) return [];
   const tooShort = tokens.some((t) => t.length < 3);
 
+  const blockedIds = await getBlockedIdSet();
+  const filterBlocked = (hits: SearchHit[]): SearchHit[] =>
+    blockedIds.size === 0
+      ? hits
+      : hits.filter((h) => !blockedIds.has(normalizeModerationId(h.id)));
+
   if (tooShort) {
     const escape = (s: string) => s.replace(/[\\%_]/g, "\\$&");
     const patterns = tokens.map((t) => `%${escape(t)}%`);
@@ -199,7 +206,7 @@ export async function searchCatalog(
            FROM catalog_fts WHERE ${where}${kindClause}${netClause}
            ORDER BY label LIMIT ?`,
       );
-      return stmt.all(...args) as SearchHit[];
+      return filterBlocked(stmt.all(...args) as SearchHit[]);
     } catch (e) {
       console.warn("[catalog] LIKE search error:", e instanceof Error ? e.message : e);
       return [];
@@ -220,7 +227,7 @@ export async function searchCatalog(
 
   try {
     const stmt = db.prepare(sql);
-    return stmt.all(...args) as SearchHit[];
+    return filterBlocked(stmt.all(...args) as SearchHit[]);
   } catch (e) {
     console.warn("[catalog] FTS search error:", e instanceof Error ? e.message : e);
     return [];
