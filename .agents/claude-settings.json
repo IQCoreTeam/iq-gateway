@@ -1,0 +1,53 @@
+{
+  "permissions": {
+    "deny": [
+      "Edit(/gen/**)",
+      "Edit(/apps/*/gen/**)",
+      "Edit(/packages/*/gen/**)",
+      "Edit(/**/spec/lock.json)",
+      "Edit(/**/.spec-cache/**)",
+      "Edit(/**/.studio/**)",
+      "Edit(/**/lemmascript.json)",
+      "Write(/gen/**)",
+      "Write(/apps/*/gen/**)",
+      "Write(/packages/*/gen/**)",
+      "Write(/**/spec/lock.json)",
+      "Write(/**/.spec-cache/**)",
+      "Write(/**/.studio/**)",
+      "Write(/**/lemmascript.json)"
+    ],
+    "ask": [
+      "Bash(pnpm accept:*)",
+      "Bash(pnpm run accept:*)",
+      "Bash(pnpm exec spec accept:*)",
+      "Bash(pnpm exec vibestack accept:*)",
+      "Bash(npx vibestack accept:*)",
+      "Bash(pnpm vibestack accept:*)"
+    ]
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/vibestack-hook\"; [ -x \"$f\" ] && \"$f\" worktrees hook session-start --host claude || true",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Create|Bash|Execute",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/vibestack-hook\"; [ -x \"$f\" ] && \"$f\" worktrees hook pre-tool || true",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

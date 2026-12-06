@@ -16,3 +16,31 @@ sdk-override/
 deploy-backfill.yaml
 deploy-production.yaml
 *.tsbuildinfo
+
+# vibestack:start
+node_modules/
+gen/
+.spec-cache/
+.studio/
+dist/
+.vibe/
+.cache/
+.turbo/
+.alchemy/
+.wrangler/
+.worktrees/
+test/__traces__/
+/.claude/
+/CLAUDE.md
+/.codex/skills
+/.cursor/skills
+/.droid/skills
+/.factory/skills
+/.gemini/skills
+/.grok/skills
+/.grokbot/skills
+/.muse/skills
+/.t3/skills
+/.muse/worktrees/
+/.worktrees.json*
+# vibestack:end

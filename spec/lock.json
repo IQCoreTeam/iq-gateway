@@ -1,0 +1,433 @@
+{
+  "version": 1,
+  "specs": {
+    "spec/cache/cacheLifecycle.md": {
+      "@document": [
+        "f8ae12a4c153"
+      ],
+      "## Story: Cache domains, capacity constants, and snapshot request validation": [
+        "ee8b28db960f"
+      ],
+      "Story: Cache domains, capacity constants, and snapshot request validation / Actors, storage tiers, moderation states, and snapshot phases": [
+        "7c7b1487713f",
+        "51c0d9d351da"
+      ],
+      "Story: Cache domains, capacity constants, and snapshot request validation / Snapshot requests require authenticated admin credentials and a SQLite busy timeout": [
+        "0afdbbc83e20",
+        "ecb2ea78ef34",
+        "a3c1e7d396e3"
+      ],
+      "Story: Cache domains, capacity constants, and snapshot request validation / A freshly initialized cache starts empty, allowed, and idle": [
+        "b44fb202edfc",
+        "f226043d79fb",
+        "a3c1e7d396e3"
+      ],
+      "## Story: Single-flight coalescing, bounded LRU eviction, and compact TTL lifecycle": [
+        "55cbee0dded1"
+      ],
+      "Story: Single-flight coalescing, bounded LRU eviction, and compact TTL lifecycle / A cold cache miss elects one single-flight leader and issues one RPC call": [
+        "939a46847aed",
+        "d1f261688aec",
+        "2d0e0dfb40b0"
+      ],
+      "Story: Single-flight coalescing, bounded LRU eviction, and compact TTL lifecycle / Concurrent callers coalesce onto the active leader with zero extra RPC calls": [
+        "ddcb505441fc",
+        "e767b76a9fb8",
+        "2d0e0dfb40b0"
+      ],
+      "Story: Single-flight coalescing, bounded LRU eviction, and compact TTL lifecycle / Completing a single-flight write enforces writeUnlessDenied, compact refs, and bounded eviction": [
+        "ee6d81478b7e",
+        "97fbd2a7c7da",
+        "2d0e0dfb40b0"
+      ],
+      "Story: Single-flight coalescing, bounded LRU eviction, and compact TTL lifecycle / An in-flight fetch whose key became denied or errored exits without writing cache": [
+        "7da631077204",
+        "3a499f5d776a",
+        "2d0e0dfb40b0"
+      ],
+      "Story: Single-flight coalescing, bounded LRU eviction, and compact TTL lifecycle / Mutable compact /rows refs and SNS records expire cleanly once their TTL elapses": [
+        "a3c79d01233d",
+        "3499e0611ad5",
+        "2d0e0dfb40b0"
+      ],
+      "Story: Single-flight coalescing, bounded LRU eviction, and compact TTL lifecycle / Durable SQLite row-index writes persist across LRU cache pruning": [
+        "955a4e7ddeda",
+        "b70330d52592",
+        "2d0e0dfb40b0"
+      ],
+      "## Story: HTTP 451 moderation and authenticated WAL-safe snapshots": [
+        "bd0f4e5d3102"
+      ],
+      "Story: HTTP 451 moderation and authenticated WAL-safe snapshots / Denying content for HTTP 451 is admin-only and immediately purges cached tiers": [
+        "9f9ee3996311",
+        "9634265169f5",
+        "2d0e0dfb40b0"
+      ],
+      "Story: HTTP 451 moderation and authenticated WAL-safe snapshots / Starting a cache snapshot requires admin authentication, busy timeout, and the concurrency lock": [
+        "1d7ec20945c5",
+        "b7a28bcc3cac",
+        "3300df9de314"
+      ],
+      "Story: HTTP 451 moderation and authenticated WAL-safe snapshots / A successful VACUUM INTO transitions the snapshot into tar streaming": [
+        "fc35df12213c",
+        "206520a04231",
+        "2d0e0dfb40b0"
+      ],
+      "Story: HTTP 451 moderation and authenticated WAL-safe snapshots / Finishing or aborting a snapshot always removes /tmp staging and never falls back to raw WAL copy": [
+        "026732c41bf3",
+        "0dd5943784b3",
+        "2d0e0dfb40b0"
+      ],
+      "## Story: Cache, moderation, and snapshot safety invariants": [
+        "12f6120f2e99"
+      ],
+      "Story: Cache, moderation, and snapshot safety invariants / Memory and disk usage always stay within their configured ceilings": [
+        "1c56ebbaaaf0",
+        "a8f290a50be6",
+        "2d0e0dfb40b0"
+      ],
+      "Story: Cache, moderation, and snapshot safety invariants / HTTP 451 denied content is never held in memory or disk cache": [
+        "c326d6df19bf",
+        "705f78ae7aed",
+        "2d0e0dfb40b0"
+      ],
+      "Story: Cache, moderation, and snapshot safety invariants / Coalesced waiters exist only while an active single-flight leader holds the key": [
+        "de5d7864e13a",
+        "9bf579c79311",
+        "2d0e0dfb40b0"
+      ],
+      "Story: Cache, moderation, and snapshot safety invariants / At most one snapshot runs at a time, /tmp is zero when idle, and raw WAL copy never happens": [
+        "caa67ed62225",
+        "e743c27d4f57",
+        "2d0e0dfb40b0"
+      ],
+      "Story: Cache, moderation, and snapshot safety invariants / Coalescing concurrent callers issues zero extra RPC calls": [
+        "99b0da6d20b9",
+        "a4078d59f0ab",
+        "2d0e0dfb40b0"
+      ],
+      "Story: Cache, moderation, and snapshot safety invariants / Writing a cached entry requires ModAllowed before and after the step": [
+        "b2fbf021f343",
+        "dc6d4caed22b",
+        "2d0e0dfb40b0"
+      ],
+      "Story: Cache, moderation, and snapshot safety invariants / Durable SQLite row-index rows are never pruned by cache eviction": [
+        "8916506f41c3",
+        "8909981c50b8",
+        "2d0e0dfb40b0"
+      ],
+      "Story: Cache, moderation, and snapshot safety invariants / Starting a snapshot only happens via beginSnapshot and never uses raw WAL copy": [
+        "122565283b8f",
+        "a0e5b3b860ac",
+        "2d0e0dfb40b0"
+      ],
+      "Story: Cache, moderation, and snapshot safety invariants / Single-flight bursts, 451 denial, TTL expiry, and both snapshot outcomes are reachable": [
+        "e89386972c30",
+        "310ac0010ba7",
+        "2d0e0dfb40b0"
+      ]
+    },
+    "spec/chain/txv1Read.md": {
+      "@document": [
+        "de366c2b3923"
+      ],
+      "## Story: Chain domains, SPL BigInt gates, and EVM ABI layout": [
+        "6f7f5f4c248c"
+      ],
+      "Story: Chain domains, SPL BigInt gates, and EVM ABI layout / On-chain read domains cover Solana and EVM execution states": [
+        "836dfa65b251",
+        "ee1355313753"
+      ],
+      "Story: Chain domains, SPL BigInt gates, and EVM ABI layout / SPL u64 gate amounts above JS safe integer require BigInt comparison": [
+        "4f1b2a8576f0",
+        "9c7da547e71e"
+      ],
+      "Story: Chain domains, SPL BigInt gates, and EVM ABI layout / EVM ABI decoders map each code-in function to its exact onChainPath and data slots": [
+        "5d7dd5f73665",
+        "f396d689a0ae",
+        "229c71c83bf3"
+      ],
+      "Story: Chain domains, SPL BigInt gates, and EVM ABI layout / A new on-chain read starts idle with no cached result or decoded error": [
+        "052aba75fbd4",
+        "f10ba488f045",
+        "229c71c83bf3"
+      ],
+      "## Story: Linked-list txv1 traversal, ALT safety, and SPL gate checks": [
+        "08d7aa74d5fd"
+      ],
+      "Story: Linked-list txv1 traversal, ALT safety, and SPL gate checks / Resolving db_root and table metadata prepares a bounded chunk chain": [
+        "ae84a7e20a34",
+        "f604a3a0541e",
+        "4776fa0ff4b4"
+      ],
+      "Story: Linked-list txv1 traversal, ALT safety, and SPL gate checks / Checking an SPL access gate enforces BigInt safety for u64 thresholds": [
+        "adf4c38e6a3a",
+        "cd4134a017d3",
+        "2e581a158b75"
+      ],
+      "Story: Linked-list txv1 traversal, ALT safety, and SPL gate checks / Starting a chunk walk requires complete Solana ALT lookups or a valid EVM code-in function": [
+        "754b0aacfc5d",
+        "80671b12bc3d",
+        "9bb4cd41b1d6"
+      ],
+      "Story: Linked-list txv1 traversal, ALT safety, and SPL gate checks / Missing Solana ALT lookups fail transiently without crashing or pinning null": [
+        "2781187ffb7c",
+        "ba9deeb743b1",
+        "4776fa0ff4b4"
+      ],
+      "Story: Linked-list txv1 traversal, ALT safety, and SPL gate checks / Walking a chunk fails closed on meta.err and never caches transient RPC errors": [
+        "4b9d634fe44a",
+        "312cfb97685d",
+        "4776fa0ff4b4"
+      ],
+      "Story: Linked-list txv1 traversal, ALT safety, and SPL gate checks / Completed or aborted reads reset cleanly to idle": [
+        "3506bdb4c980",
+        "25bbc49998d1",
+        "4776fa0ff4b4"
+      ],
+      "## Story: On-chain read safety invariants and reachability witnesses": [
+        "7342fff74865"
+      ],
+      "Story: On-chain read safety invariants and reachability witnesses / Failed transactions are never decoded as valid rows or reassembled assets": [
+        "45f8069d480b",
+        "3e8a2faff753",
+        "4776fa0ff4b4"
+      ],
+      "Story: On-chain read safety invariants and reachability witnesses / Transient RPC errors are never pinned into the cache": [
+        "f2d4c05335ae",
+        "0c2085e5ef1b",
+        "4776fa0ff4b4"
+      ],
+      "Story: On-chain read safety invariants and reachability witnesses / Chunk progress stays bounded and cache writes require full reassembly": [
+        "84eca961deeb",
+        "1bf8e1704d04",
+        "4776fa0ff4b4"
+      ],
+      "Story: On-chain read safety invariants and reachability witnesses / Active walks enforce complete Solana ALT lookups and recognized EVM ABI functions": [
+        "b02b7040dbce",
+        "ab26bd595f16",
+        "9bb4cd41b1d6"
+      ],
+      "Story: On-chain read safety invariants and reachability witnesses / Reaching reassembly requires confirming the final chunk in a walk": [
+        "15dc92cec167",
+        "8fe2be313e06",
+        "4776fa0ff4b4"
+      ],
+      "Story: On-chain read safety invariants and reachability witnesses / Failed on-chain transactions never advance chunk progress": [
+        "1316472ce6cb",
+        "a731eaade3a2",
+        "4776fa0ff4b4"
+      ],
+      "Story: On-chain read safety invariants and reachability witnesses / Every core Solana, EVM, gate, and failure path is reachable": [
+        "025e91dd619b",
+        "fb044d0d4d0b",
+        "4776fa0ff4b4"
+      ]
+    },
+    "spec/index.md": {
+      "@document": [
+        "7b1a605b8a53"
+      ]
+    },
+    "spec/ingest/notifyAndIndex.md": {
+      "@document": [
+        "688b461d4148"
+      ],
+      "## Story: Ingest domains, body-size cap, and fail-closed chain proof checks": [
+        "4af3b9318ef0"
+      ],
+      "Story: Ingest domains, body-size cap, and fail-closed chain proof checks / Chain kinds, notify outcomes, and payload size constants": [
+        "ae2b34cd78e3",
+        "0dd0a9caf39a"
+      ],
+      "Story: Ingest domains, body-size cap, and fail-closed chain proof checks / Notify request bodies above 16 KB are rejected before parsing": [
+        "3e8f1172f402",
+        "79b5a51c53ae",
+        "9b4b51e78c3e"
+      ],
+      "Story: Ingest domains, body-size cap, and fail-closed chain proof checks / Indexing a notified row requires a verified on-chain receipt and exact table membership": [
+        "a0c768e8fc9e",
+        "3cbe8f4dfae6",
+        "9b4b51e78c3e"
+      ],
+      "Story: Ingest domains, body-size cap, and fail-closed chain proof checks / A new ingestion table starts empty with zero unverified writes and no cursor": [
+        "70a1480236a5",
+        "1c94bf036681",
+        "9b4b51e78c3e"
+      ],
+      "## Story: Hardened /notify ingestion and pagination cursor preservation": [
+        "f43e15af9aaa"
+      ],
+      "Story: Hardened /notify ingestion and pagination cursor preservation / Oversize /notify payloads return HTTP 413 without touching RPC or the index": [
+        "0d5aeb76ad90",
+        "e1274019e7f8",
+        "dbbab505fdc8"
+      ],
+      "Story: Hardened /notify ingestion and pagination cursor preservation / Within-cap requests with malformed tx identifiers return HTTP 400": [
+        "da6a2315267a",
+        "1154ceaecea1",
+        "dbbab505fdc8"
+      ],
+      "Story: Hardened /notify ingestion and pagination cursor preservation / Verified on-chain /notify rows are indexed and prepend without dropping an active cursor": [
+        "30bec78a6ee3",
+        "b44a83a25e4c",
+        "9e879a91578f"
+      ],
+      "Story: Hardened /notify ingestion and pagination cursor preservation / Unverified or unindexed /notify transactions never write to the durable index": [
+        "6ef6d7efb495",
+        "8cba9a3479e9",
+        "9e879a91578f"
+      ],
+      "Story: Hardened /notify ingestion and pagination cursor preservation / Scanning a page derives nextCursor from scanned signatures, never from decoded row count": [
+        "3958871ff816",
+        "dd552a7d5671",
+        "dbbab505fdc8"
+      ],
+      "## Story: Ingestion and pagination safety invariants": [
+        "16e803867b0f"
+      ],
+      "Story: Ingestion and pagination safety invariants / No unverified or body-supplied row ever enters the index": [
+        "7266a9661c11",
+        "93c2173d52c5",
+        "dbbab505fdc8"
+      ],
+      "Story: Ingestion and pagination safety invariants / Decoded row counts stay bounded by scanned signatures and pagination never loses its cursor": [
+        "f46244e10e00",
+        "3ee5c67567d0",
+        "dbbab505fdc8"
+      ],
+      "Story: Ingestion and pagination safety invariants / Oversize rejections always emit HTTP 413": [
+        "b06fc972a643",
+        "bf1a33bb5a23",
+        "dbbab505fdc8"
+      ],
+      "Story: Ingestion and pagination safety invariants / Index growth only happens through verified chain ingestion": [
+        "3b7bfcaa5e10",
+        "10520e94ef7b",
+        "dbbab505fdc8"
+      ],
+      "Story: Ingestion and pagination safety invariants / Rejected or unindexed notify attempts never mutate the durable index": [
+        "d0b470637819",
+        "7395212e492a",
+        "dbbab505fdc8"
+      ],
+      "Story: Ingestion and pagination safety invariants / Prepending a notified row never clears an existing continuation cursor": [
+        "a55d13f08eac",
+        "37edc735f79c",
+        "dbbab505fdc8"
+      ],
+      "Story: Ingestion and pagination safety invariants / All Solana, EVM, 413, poisoning-rejection, and cursor-preservation goals are reachable": [
+        "01fe56a2a17d",
+        "9236e4b3fdb1",
+        "dbbab505fdc8"
+      ]
+    },
+    "spec/sites/siteRouting.md": {
+      "@document": [
+        "39951322c6e7"
+      ],
+      "## Story: Routing domains, proto allowlist, and byte-range bounds": [
+        "c4b246069a09"
+      ],
+      "Story: Routing domains, proto allowlist, and byte-range bounds / Host, path, route target, content, CSP, range, and cache domains": [
+        "6735a6693f14",
+        "19f75308df5a"
+      ],
+      "Story: Routing domains, proto allowlist, and byte-range bounds / X-Forwarded-Proto is strictly allowlisted to http or https": [
+        "75ec0a4e9139",
+        "148de35fb51e",
+        "0be06b03d65e"
+      ],
+      "Story: Routing domains, proto allowlist, and byte-range bounds / Byte ranges are checked against the known asset size before slicing": [
+        "fe0716743f67",
+        "3ebd2a37a1ef"
+      ],
+      "Story: Routing domains, proto allowlist, and byte-range bounds / A new request pipeline starts clean on HTTPS with no target or headers emitted": [
+        "c6060e5558a1",
+        "4c599cece9c1",
+        "0be06b03d65e"
+      ],
+      "## Story: Host routing, /.well-known reservation, and origin sandboxing": [
+        "baea37da78ea"
+      ],
+      "Story: Host routing, /.well-known reservation, and origin sandboxing / Incoming host and path routing reserves /.well-known and blocks traversal": [
+        "98bc654fa736",
+        "f0b56122ea03",
+        "6a0c13c97f38"
+      ],
+      "## Story: Manifest v2 resolution, Range/416 streaming, and XSS/SVG defenses": [
+        "bfc4f502c0d4"
+      ],
+      "Story: Manifest v2 resolution, Range/416 streaming, and XSS/SVG defenses / Resolving a Manifest v1 or v2 path handles direct hits and SPA index fallback": [
+        "5dd60b71b213",
+        "186b2e21cc42",
+        "6a0c13c97f38"
+      ],
+      "Story: Manifest v2 resolution, Range/416 streaming, and XSS/SVG defenses / Serving resolved site files enforces Range/416, SVG CSP sandboxing, and immutable vs mutable caching": [
+        "f9825db2a236",
+        "a39ac744e711",
+        "a2da535139b2"
+      ],
+      "Story: Manifest v2 resolution, Range/416 streaming, and XSS/SVG defenses / Serving /img/:sig always attaches sandboxed CSP to SVG payloads": [
+        "09ca35c15032",
+        "931cc24203be",
+        "6a0c13c97f38"
+      ],
+      "Story: Manifest v2 resolution, Range/416 streaming, and XSS/SVG defenses / Serving /view/:sig strictly allowlists X-Forwarded-Proto and sets strict view CSP": [
+        "6ed0fd7e94bf",
+        "e21ffb789b91",
+        "d6d2072ed2e3"
+      ],
+      "Story: Manifest v2 resolution, Range/416 streaming, and XSS/SVG defenses / Completed requests reset cleanly for the next HTTP cycle": [
+        "ae4724509f5c",
+        "b810cd46fe62",
+        "6a0c13c97f38"
+      ],
+      "## Story: Site routing and content security invariants": [
+        "193fb4ad7fb3"
+      ],
+      "Story: Site routing and content security invariants / /.well-known and reserved gateway APIs are never routed to a tenant site": [
+        "3146fdbbac15",
+        "937b0b955c14",
+        "6a0c13c97f38"
+      ],
+      "Story: Site routing and content security invariants / Path traversal attempts are always blocked with HTTP 400 and never resolve a manifest": [
+        "f7e79d9272c9",
+        "c16777d3a473",
+        "6a0c13c97f38"
+      ],
+      "Story: Site routing and content security invariants / Tenant sites always execute on a sandboxed origin": [
+        "33b5f806c13f",
+        "e43baf5382b3",
+        "6a0c13c97f38"
+      ],
+      "Story: Site routing and content security invariants / Every served SVG carries sandboxed CSP and effectiveProto is always allowlisted": [
+        "db02cda017e5",
+        "e539a572c31e",
+        "d6d2072ed2e3"
+      ],
+      "Story: Site routing and content security invariants / Range 416 responses are never cached and unversioned HTML is never cached as immutable": [
+        "5f7984129065",
+        "a68154809246",
+        "6a0c13c97f38"
+      ],
+      "Story: Site routing and content security invariants / Manifest resolution only runs on a sandboxed tenant target": [
+        "58d34853a104",
+        "38d47c3b3776",
+        "6a0c13c97f38"
+      ],
+      "Story: Site routing and content security invariants / Serving a partial 206 range requires a previously resolved manifest": [
+        "432bd270b195",
+        "f5ecd06fa9b3",
+        "6a0c13c97f38"
+      ],
+      "Story: Site routing and content security invariants / Every routing, streaming, and XSS defense milestone is reachable": [
+        "ebd164ed1771",
+        "3808315be99c",
+        "6a0c13c97f38"
+      ]
+    }
+  },
+  "contracts": {},
+  "unproved": {}
+}
