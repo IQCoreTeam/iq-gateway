@@ -1,16 +1,19 @@
-FROM oven/bun:1
+FROM rust:1.97-slim AS builder
 WORKDIR /app
 
-COPY package.json bun.lock ./
-RUN bun install
+COPY Cargo.toml Cargo.lock ./
+COPY gen ./gen
+COPY crates ./crates
 
-COPY src ./src
-COPY fonts ./fonts
-COPY public ./public
-COPY config ./config
+RUN cargo build --release -p iq-gateway
 
-# Chain-agnostic image. Set IQ_CHAIN=solana|evm (+ the matching network vars)
-# at runtime via env / k8s secret. Defaults to solana.
-ENV NODE_ENV=production
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY --from=builder /app/target/release/iq-gateway /usr/local/bin/iq-gateway
+
+ENV HOST=0.0.0.0
+ENV PORT=3000
+ENV CACHE_DIR=/data/cache
 EXPOSE 3000
-CMD ["bun", "run", "src/server.ts"]
+CMD ["iq-gateway"]
