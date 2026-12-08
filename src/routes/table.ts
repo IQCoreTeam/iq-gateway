@@ -378,6 +378,12 @@ async function backgroundRefresh(
   console.log(`[rows:bg] ${tablePda.slice(0,8)} +${newRows.length} rows`);
 }
 
+// Head page catch-up, out of band and throttled to one pass per 30s per key.
+function refreshHead(tablePda: string, key: string, limit: number, ttl: number): void {
+  if (!shouldRefresh(key)) return;
+  deduped(inflight, rowsInflightKey("refresh", key), () => backgroundRefresh(tablePda, key, limit, ttl)).catch(() => {});
+}
+
 tableRouter.get("/:tablePda/rows", async (c) => {
   const tablePda = c.req.param("tablePda");
   const limit = Math.min(Number(c.req.query("limit")) || 50, 100);
@@ -396,10 +402,7 @@ tableRouter.get("/:tablePda/rows", async (c) => {
     // Memory cache hit
     const mem = rowsCache.get(key);
     if (mem) {
-      // Head page: throttled background refresh (max once per 30s per key)
-      if (isHead && shouldRefresh(key)) {
-        deduped(inflight, rowsInflightKey("refresh", key), () => backgroundRefresh(tablePda, key, limit, ttl)).catch(() => {});
-      }
+      if (isHead) refreshHead(tablePda, key, limit, ttl);
       return respondWithEtag(c, { ...JSON.parse(mem.json), cached: true }, etagFor(mem.json));
     }
 
@@ -412,6 +415,9 @@ tableRouter.get("/:tablePda/rows", async (c) => {
       // Lazy ingest on disk promote: the FTS5 index lives in a separate
       // table that disk-cache promotion alone doesn't touch.
       if (isHead && entry.rows) lazyIngestRows(tablePda, entry.rows);
+      // A client polling at or past the memory TTL only ever lands here, so
+      // the promoted page must catch up too or it never sees a new row.
+      if (isHead) refreshHead(tablePda, key, limit, ttl);
       return respondWithEtag(c, { ...JSON.parse(json), cached: true }, etagFor(json));
     }
   }
