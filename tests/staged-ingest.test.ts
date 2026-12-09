@@ -371,6 +371,22 @@ describe("Cryptographically Verified Staged Ingest (Zero getTransaction chunk re
     });
     expect(symRes).toBeNull();
     expect(getStagedIngestStats().missingChunkFallbacks).toBe(1);
+
+    // Symlinked sessionDir pointing outside stageRoot rejected
+    const outsideDir = await mkdtemp(join(tmpdir(), "iq-staged-outside-"));
+    try {
+      await writeFile(join(outsideDir, "0.tx"), good.raw);
+      await rm(sessionDir, { recursive: true, force: true });
+      await symlink(outsideDir, sessionDir);
+      const symDirRes = await tryReadVerifiedStagedMedia(srcSig, {
+        getTransaction: async () => makeCodeInTx(signer.pubkeyB58, sessionPda, 1),
+        getSignatureStatuses: async () => [{ err: null, confirmationStatus: "finalized" }],
+      });
+      expect(symDirRes).toBeNull();
+      expect(getStagedIngestStats().missingChunkFallbacks).toBe(2);
+    } finally {
+      await rm(outsideDir, { recursive: true, force: true });
+    }
   });
 
   test("unset IQ_STAGED_CHUNK_DIR disables staged ingest cleanly", async () => {

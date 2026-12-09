@@ -6,7 +6,7 @@ import {
   parseMediaDataUrlHeader,
   streamDecodeMediaPayload,
 } from "../media-encoding";
-import { CACHE_DIR, DEFAULT_NETWORK, chainOnKey, ensureCacheDir, hashKey, storeKey } from "./disk";
+import { DEFAULT_NETWORK, cacheBaseDir, chainOnKey, ensureCacheDir, hashKey, storeKey } from "./disk";
 import { normalizeSha256Hex, recordDedupEntry } from "./dedup-index";
 import { isContentBlocked, writeUnlessDenied } from "./moderation";
 import { getEntry, recordEntry, removeEntry } from "./store";
@@ -52,7 +52,7 @@ export function mediaPathsFor(
   network: string,
   id: string,
 ): { binPath: string; metaPath: string; legacyJsonPath: string } {
-  const base = network === DEFAULT_NETWORK ? CACHE_DIR : join(CACHE_DIR, network);
+  const base = cacheBaseDir(network);
   const hashed = hashKey(id);
   return {
     binPath: join(base, "media", `${hashed}.bin`),
