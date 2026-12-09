@@ -10,7 +10,8 @@ const MEDIA_TYPES = new Set([
   "audio/mpeg", "audio/mp3", "audio/wav", "audio/x-wav", "audio/ogg",
   "audio/mp4", "audio/aac", "audio/flac", "video/mp4", "video/webm", "video/ogg",
 ]);
-const MAX_ENCODED_BYTES = 8 * 1024 * 1024;
+// 100 MiB of media. A row carries it as base64, four characters to three bytes.
+const MAX_ENCODED_BYTES = Math.ceil(100 * 1024 * 1024 / 3) * 4;
 const cache = new MemoryCache<{ mime: string; bytes: Buffer }>(16);
 const inflight = new Map<string, Promise<Record<string, unknown> | null>>();
 
@@ -31,7 +32,7 @@ mediaRouter.get("/:id", async (c) => {
     if (!row) return c.json({ error: "inscription not found" }, 404);
     const body = row.body ?? row.data;
     if (typeof body !== "string") return c.json({ error: "unsupported media payload" }, 415);
-    if (body.length > MAX_ENCODED_BYTES) return c.json({ error: "media exceeds the 8 MiB encoded limit" }, 413);
+    if (body.length > MAX_ENCODED_BYTES) return c.json({ error: "media exceeds the 100 MiB limit" }, 413);
     // Code In filename parameters are ignored, never reflected in headers.
     const match = /^data:([^;,]+)(?:;name=(?:[A-Za-z0-9_.!~*'()-]|%[0-9A-Fa-f]{2})*)?;base64,([A-Za-z0-9+/]*={0,2})$/.exec(body);
     if (!match || !MEDIA_TYPES.has(match[1].toLowerCase())) return c.json({ error: "unsupported media type" }, 415);

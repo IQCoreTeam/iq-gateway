@@ -69,7 +69,7 @@ test("invalid IDs never reach chain reads", async () => {
 test("missing and oversized records have explicit statuses", async () => {
   const missing = fixture("solana", null);
   expect((await missing.app.request(`/media/${missing.id}`)).status).toBe(404);
-  const large = fixture("solana", {body:'A'.repeat(8*1024*1024+1)});
+  const large = fixture("solana", {body:'A'.repeat(Math.ceil(100*1024*1024/3)*4+1)});
   expect((await large.app.request(`/media/${large.id}`)).status).toBe(413);
 });
 
@@ -85,3 +85,11 @@ for (const body of [
     expect((await f.app.request(`/media/${f.id}`)).status).toBe(415);
   });
 }
+
+test("a video past the old 8 MiB limit is served", async () => {
+  const bytes = Buffer.alloc(9 * 1024 * 1024, 7);
+  const f = fixture("solana", { body: "data:video/mp4;base64," + bytes.toString("base64") });
+  const res = await f.app.request(`/media/${f.id}`, { headers: { Range: "bytes=0-99" } });
+  expect(res.status).toBe(206);
+  expect(res.headers.get("Content-Range")).toBe(`bytes 0-99/${bytes.length}`);
+});

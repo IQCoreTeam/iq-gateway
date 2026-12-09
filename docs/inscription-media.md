@@ -7,7 +7,7 @@ The route supports `Range` and returns the original media MIME type.
 
 The row must contain a `body` or `data` string in `data:<mime>;base64,<bytes>` form.
 External URLs, HTML, SVG and executable formats are not served. The limit is
-8 MiB of encoded content. A bounded in-memory cache avoids reconstructing the
+100 MiB of media. A bounded in-memory cache avoids reconstructing the
 same inscription on every range request. Missing, invalid and unreadable rows
 produce explicit errors; this endpoint never fetches a URL found inside a row.
 
