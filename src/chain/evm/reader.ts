@@ -244,7 +244,7 @@ export function createEvmReader(network: NetworkMode, rpcOverride?: string) {
       });
     },
 
-    readSingleRow(txHash: string): Promise<Row | null> {
+    readSingleRow(txHash: string, _preloaded?: unknown, priority: Priority = "interactive"): Promise<Row | null> {
       return withRetry(async () => {
         const tx = await provider.getTransaction(txHash);
         if (!tx) return null;
@@ -271,7 +271,7 @@ export function createEvmReader(network: NetworkMode, rpcOverride?: string) {
           ? metadata
           : await iqlabs.reader.readSendCodeChain(onChainPath);
         return formatRow(txHash, data, null, signer, blockTime, tx.blockNumber);
-      });
+      }, 2, priority);
     },
 
     getNativeBalance(address: string): Promise<{ wei: bigint; formatted: string }> {
@@ -324,7 +324,7 @@ export function readConnection(d: string, a: string, b: string) { return _defaul
 export function getTablelistFromRoot(d: string) { return _default.getTablelistFromRoot(d); }
 export function fetchTableMeta(d: string, t: string) { return _default.fetchTableMeta(d, t); }
 export function readTableRows(d: string, t: string, o?: { limit?: number }) { return _default.readTableRows(d, t, o); }
-export function readSingleRow(txHash: string) { return _default.readSingleRow(txHash); }
+export function readSingleRow(txHash: string, preloaded?: unknown, priority?: Priority) { return _default.readSingleRow(txHash, preloaded, priority); }
 export function getNativeBalance(address: string) { return _default.getNativeBalance(address); }
 
 export { iqlabs };

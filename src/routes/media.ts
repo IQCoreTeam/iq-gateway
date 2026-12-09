@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { open } from "node:fs/promises";
 import { MemoryCache, TTL, deduped, diskCachePath, setDiskCache } from "../cache";
+import type { Priority } from "../chain/rpc-queue";
 import type { ChainWrapper } from "../chain/wrappers";
 import { isSolanaId, isTxHash } from "../utils";
 import { parseRange } from "./site";
@@ -14,27 +15,26 @@ const MEDIA_TYPES = new Set([
 // Code In filename parameters are ignored, never reflected in headers.
 const HEAD = /^data:([^;,]+)(?:;name=(?:[A-Za-z0-9_.!~*'()-]|%[0-9A-Fa-f]{2})*)?;base64,/;
 
-// A stored media file is its data URL as written on chain. Base64 maps every
-// three bytes to four characters at fixed positions, so any byte range is read
-// straight from the file: `offset` is where the base64 starts, `size` the
-// decoded length. No file is ever loaded whole to answer a request.
-type Stored = { path: string; mime: string; offset: number; size: number };
+export const MAX_PREWARM_CONCURRENCY = 2;
+export const MAX_PREWARM_PENDING = 8;
+
+export type MediaChain = {
+  kind: ChainWrapper["kind"];
+  network: string;
+  readSingleRow: (id: string, preloaded?: undefined, priority?: Priority) => Promise<Record<string, unknown> | null>;
+  declaredEncodedSize?: (id: string) => Promise<number | null>;
+};
+
+export type Stored = { path: string; mime: string; offset: number; size: number };
 export const mediaCache = new MemoryCache<Stored>(2000);
-// What an inscription can never be served as. The answer does not change, and
-// reaching it means rebuilding the file, so it is kept: a page that embeds
-// such a file must not make every visitor pay for the rebuild again.
 const refused = new MemoryCache<string>(2000);
-type Found = Stored | { error: string; status: 404 | 415 | 502 };
-const inflight = new Map<string, Promise<Found>>();
-// Large files being rebuilt right now. A request for one is told to come back
-// instead of being held open for minutes: the first starts the rebuild, every
-// later one is answered at once and starts nothing.
+type MediaLoadResult =
+  | { ok: true; media: Stored }
+  | { ok: false; status: 400 | 404 | 413 | 415 | 422 | 502; error: string };
+const inflight = new Map<string, Promise<MediaLoadResult>>();
 const preparing = new Set<string>();
 const PREPARING = { status: "preparing", retryAfterSeconds: 5 };
 
-// Rebuilding a large file reads thousands of transactions and decodes each.
-// Large rebuilds wait their turn here, one at a time, so they never pile up;
-// small ones do not queue and so are always served first.
 export const LARGE_ENCODED_BYTES = 8 * 1024 * 1024;
 let largeTail: Promise<unknown> = Promise.resolve();
 export function oneLargeAtATime<T>(work: () => Promise<T>): Promise<T> {
@@ -43,8 +43,32 @@ export function oneLargeAtATime<T>(work: () => Promise<T>): Promise<T> {
   return run;
 }
 
-// Read the stored file's own header and length. null if it is not a data URL
-// of an allowed media type.
+interface PrewarmJob {
+  id: string;
+  key: string;
+  chain: MediaChain;
+}
+
+let activePrewarms = 0;
+const prewarmQueue: PrewarmJob[] = [];
+const activePrewarmKeys = new Set<string>();
+const queuedPrewarmKeys = new Set<string>();
+const prewarmCounters = {
+  scheduled: 0,
+  completed: 0,
+  skipped: 0,
+  dropped: 0,
+  failed: 0,
+};
+
+function isValidMediaId(id: string, kind: MediaChain["kind"]): boolean {
+  return kind === "solana" ? id.length >= 80 && isSolanaId(id) : isTxHash(id);
+}
+
+function mediaKey(network: string, id: string): string {
+  return `${network}:media:${id}`;
+}
+
 async function describe(path: string): Promise<Stored | null> {
   const file = await open(path, "r");
   try {
@@ -62,9 +86,8 @@ async function describe(path: string): Promise<Stored | null> {
   } finally { await file.close(); }
 }
 
-// Decoded bytes [start, end] of a stored file, read in pieces of at most 3 MB.
 function bytesOf(stored: Stored, start: number, end: number): ReadableStream<Uint8Array> {
-  const PIECE = 3 * 1024 * 1024; // a multiple of three: pieces align to base64 groups
+  const PIECE = 3 * 1024 * 1024;
   let at = start - (start % 3);
   let file: Awaited<ReturnType<typeof open>> | null = null;
   return new ReadableStream({
@@ -82,52 +105,192 @@ function bytesOf(stored: Stored, start: number, end: number): ReadableStream<Uin
   });
 }
 
-export const mediaRouter = new Hono<{ Variables: { chain: Pick<ChainWrapper, "kind" | "network" | "readSingleRow"> & { declaredEncodedSize?: (id: string) => Promise<number | null> } } }>();
+function settle(key: string, found: MediaLoadResult): MediaLoadResult {
+  if (!found.ok) {
+    if (found.status === 415) refused.set(key, found.error, TTL.META_IMMUTABLE);
+    return found;
+  }
+  mediaCache.set(key, found.media, TTL.META_IMMUTABLE);
+  return found;
+}
+
+function fetchMediaFromChain(
+  id: string,
+  chain: MediaChain,
+  key: string,
+  priority: Priority,
+  large = false,
+): Promise<MediaLoadResult> {
+  return deduped(inflight, key, async (): Promise<MediaLoadResult> => {
+    let row: Record<string, unknown> | null;
+    try {
+      const doRead = () =>
+        priority === "background"
+          ? chain.readSingleRow(id, undefined, "background")
+          : chain.readSingleRow(id);
+      row = await (large ? oneLargeAtATime(doRead) : doRead());
+    } catch {
+      return { ok: false, status: 502, error: "could not read inscription" };
+    }
+    if (!row) return { ok: false, status: 404, error: "inscription not found" };
+    const body = row.body ?? row.data;
+    if (typeof body !== "string") return { ok: false, status: 415, error: "unsupported media payload" };
+    const head = HEAD.exec(body.slice(0, 1024));
+    if (!head || !MEDIA_TYPES.has(head[1].toLowerCase())) return { ok: false, status: 415, error: "unsupported media type" };
+    const chars = body.length - head[0].length;
+    const base64 = /[A-Za-z0-9+/]*={0,2}/y;
+    base64.lastIndex = head[0].length;
+    if (!chars || chars % 4 || !base64.test(body) || base64.lastIndex !== body.length) return { ok: false, status: 415, error: "unsupported media type" };
+    await setDiskCache("media", id, body, chain.network);
+    const path = await diskCachePath("media", id, chain.network);
+    const stored = path ? await describe(path) : null;
+    if (!stored) return { ok: false, status: 502, error: "could not store media" };
+    mediaCache.set(key, stored, TTL.META_IMMUTABLE);
+    return { ok: true, media: stored };
+  });
+}
+
+export async function loadMedia(
+  id: string,
+  chain: MediaChain,
+  priority: Priority = "interactive",
+): Promise<MediaLoadResult> {
+  if (!isValidMediaId(id, chain.kind)) {
+    return { ok: false, status: 400, error: "invalid transaction ID" };
+  }
+  const key = mediaKey(chain.network, id);
+  const no = refused.get(key);
+  if (no) return { ok: false, status: 415, error: no };
+
+  const cached = mediaCache.get(key);
+  if (cached) return { ok: true, media: cached };
+
+  const active = inflight.get(key);
+  if (active) return active;
+
+  const kept = await diskCachePath("media", id, chain.network);
+  const stored = kept ? await describe(kept) : null;
+  if (stored) {
+    mediaCache.set(key, stored, TTL.META_IMMUTABLE);
+    return { ok: true, media: stored };
+  }
+
+  return settle(key, await fetchMediaFromChain(id, chain, key, priority));
+}
+
+function startPrewarm(job: PrewarmJob): void {
+  activePrewarms++;
+  activePrewarmKeys.add(job.key);
+  void runPrewarm(job);
+}
+
+function drainPrewarmQueue(): void {
+  while (activePrewarms < MAX_PREWARM_CONCURRENCY && prewarmQueue.length > 0) {
+    const next = prewarmQueue.shift()!;
+    queuedPrewarmKeys.delete(next.key);
+    if (mediaCache.get(next.key) || inflight.has(next.key) || activePrewarmKeys.has(next.key)) {
+      prewarmCounters.skipped++;
+      continue;
+    }
+    startPrewarm(next);
+  }
+}
+
+async function runPrewarm(job: PrewarmJob): Promise<void> {
+  try {
+    if (mediaCache.get(job.key) || inflight.has(job.key)) {
+      prewarmCounters.skipped++;
+      return;
+    }
+    const kept = await diskCachePath("media", job.id, job.chain.network);
+    if (kept !== null) {
+      prewarmCounters.skipped++;
+      return;
+    }
+    if (mediaCache.get(job.key) || inflight.has(job.key)) {
+      prewarmCounters.skipped++;
+      return;
+    }
+    const large = ((await job.chain.declaredEncodedSize?.(job.id)) ?? 0) > LARGE_ENCODED_BYTES;
+    const result = settle(job.key, await fetchMediaFromChain(job.id, job.chain, job.key, "background", large));
+    if (!result.ok) {
+      prewarmCounters.failed++;
+      console.warn(`[media:prewarm] skipped ${job.id.slice(0, 12)}... (${result.status}: ${result.error})`);
+      return;
+    }
+    prewarmCounters.completed++;
+  } catch (e) {
+    prewarmCounters.failed++;
+    console.warn(`[media:prewarm] failed ${job.id.slice(0, 12)}...:`, e instanceof Error ? e.message : e);
+  } finally {
+    activePrewarmKeys.delete(job.key);
+    activePrewarms--;
+    drainPrewarmQueue();
+  }
+}
+
+export function prewarmMedia(id: string, chain: MediaChain): boolean {
+  if (!isValidMediaId(id, chain.kind)) {
+    prewarmCounters.skipped++;
+    return false;
+  }
+  const key = mediaKey(chain.network, id);
+  if (mediaCache.get(key) || refused.get(key) || preparing.has(key) || inflight.has(key) || activePrewarmKeys.has(key) || queuedPrewarmKeys.has(key)) {
+    prewarmCounters.skipped++;
+    return false;
+  }
+  if (activePrewarms >= MAX_PREWARM_CONCURRENCY && prewarmQueue.length >= MAX_PREWARM_PENDING) {
+    prewarmCounters.dropped++;
+    console.warn(`[media:prewarm] dropped ${id.slice(0, 12)}... (active=${activePrewarms}, pending=${prewarmQueue.length})`);
+    return false;
+  }
+  prewarmCounters.scheduled++;
+  if (activePrewarms < MAX_PREWARM_CONCURRENCY) {
+    startPrewarm({ id, key, chain });
+  } else {
+    queuedPrewarmKeys.add(key);
+    prewarmQueue.push({ id, key, chain });
+  }
+  return true;
+}
+
+export function getPrewarmStats() {
+  return {
+    active: activePrewarms,
+    pending: prewarmQueue.length,
+    maxConcurrency: MAX_PREWARM_CONCURRENCY,
+    maxPending: MAX_PREWARM_PENDING,
+    ...prewarmCounters,
+  };
+}
+
+export function resetPrewarmState(): void {
+  prewarmQueue.length = 0;
+  queuedPrewarmKeys.clear();
+  prewarmCounters.scheduled = 0;
+  prewarmCounters.completed = 0;
+  prewarmCounters.skipped = 0;
+  prewarmCounters.dropped = 0;
+  prewarmCounters.failed = 0;
+}
+
+export const mediaRouter = new Hono<{ Variables: { chain: MediaChain } }>();
 
 mediaRouter.get("/:id", async (c) => {
   const id = c.req.param("id");
   const chain = c.get("chain");
-  if (chain.kind === "solana" ? !(id.length >= 80 && isSolanaId(id)) : !isTxHash(id)) {
+  if (!isValidMediaId(id, chain.kind)) {
     return c.json({ error: "invalid transaction ID" }, 400);
   }
-  const key = `${chain.network}:media:${id}`;
+  const key = mediaKey(chain.network, id);
   const no = refused.get(key);
   if (no) return c.json({ error: no }, 415);
 
   const comeBack = () => c.json(PREPARING, 202, { "Retry-After": String(PREPARING.retryAfterSeconds), "Cache-Control": "no-store", "Access-Control-Allow-Origin": "*" });
   if (preparing.has(key)) return comeBack();
 
-  // What the rebuild found goes into the caches the next request reads.
-  const settle = (found: Found): Stored | null => {
-    if ("error" in found) {
-      if (found.status === 415) refused.set(key, found.error, TTL.META_IMMUTABLE);
-      return null;
-    }
-    mediaCache.set(key, found, TTL.META_IMMUTABLE);
-    return found;
-  };
-  const rebuild = (large: boolean) => deduped(inflight, key, async (): Promise<Found> => {
-    let row;
-    try { row = await (large ? oneLargeAtATime(() => chain.readSingleRow(id)) : chain.readSingleRow(id)); }
-    catch { return { error: "could not read inscription", status: 502 }; }
-    if (!row) return { error: "inscription not found", status: 404 };
-    const body = row.body ?? row.data;
-    if (typeof body !== "string") return { error: "unsupported media payload", status: 415 };
-    const head = HEAD.exec(body.slice(0, 1024));
-    if (!head || !MEDIA_TYPES.has(head[1].toLowerCase())) return { error: "unsupported media type", status: 415 };
-    // The payload must be well-formed base64, since ranges are cut from it by position.
-    const chars = body.length - head[0].length;
-    const base64 = /[A-Za-z0-9+/]*={0,2}/y;
-    base64.lastIndex = head[0].length;
-    if (!chars || chars % 4 || !base64.test(body) || base64.lastIndex !== body.length) return { error: "unsupported media type", status: 415 };
-    await setDiskCache("media", id, body, chain.network);
-    const path = await diskCachePath("media", id, chain.network);
-    return (path && await describe(path)) || { error: "could not store media", status: 502 };
-  });
-
   let media: Stored | null = mediaCache.get(key);
   if (!media) {
-    // A file already on disk is served as it is, whatever its size.
     const kept = await diskCachePath("media", id, chain.network);
     media = kept ? await describe(kept) : null;
     if (media) mediaCache.set(key, media, TTL.META_IMMUTABLE);
@@ -136,15 +299,16 @@ mediaRouter.get("/:id", async (c) => {
     if (((await chain.declaredEncodedSize?.(id)) ?? 0) > LARGE_ENCODED_BYTES) {
       if (!preparing.has(key)) {
         preparing.add(key);
-        rebuild(true).then(settle, () => {}).finally(() => preparing.delete(key));
+        fetchMediaFromChain(id, chain, key, "interactive", true)
+          .then((found) => settle(key, found), () => {})
+          .finally(() => preparing.delete(key));
       }
       return comeBack();
     }
-    const found = await rebuild(false);
-    media = settle(found);
-    if ("error" in found) return c.json({ error: found.error }, found.status);
+    const result = settle(key, await fetchMediaFromChain(id, chain, key, "interactive", false));
+    if (!result.ok) return c.json({ error: result.error }, result.status);
+    media = result.media;
   }
-  if (!media) return c.json({ error: "could not read inscription" }, 502);
 
   const headers: Record<string, string> = {
     "Content-Type": media.mime, "X-Content-Type-Options": "nosniff",

@@ -265,6 +265,7 @@ function extractRawTxMeta(raw: any): { signer?: string; blockTime?: number; acco
 export async function readSingleRow(
   sig: string,
   preloaded?: { signer?: string; blockTime?: number; onChainPath?: string },
+  priority: Priority = "interactive",
 ): Promise<Record<string, unknown> | null> {
   return withRetry(async () => {
     try {
@@ -285,7 +286,7 @@ export async function readSingleRow(
       }
       throw err;
     }
-  });
+  }, priority);
 }
 
 // Decode code_in instructions from raw Helius batch JSON (no web3.js class methods).
