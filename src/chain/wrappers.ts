@@ -36,6 +36,7 @@ export function buildSolanaWrapper() {
     // shared surface
     readAsset: sol.readAsset,
     readSingleRow: sol.readSingleRow,
+    readStagedMedia: sol.readStagedMedia,
     listUserAssets: sol.listUserAssets,
     readUserState: sol.readUserState,
     fetchUserConnections: sol.fetchUserConnections,

@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { MemoryCache, TTL, deduped, getDiskCache, setDiskCache } from "../cache";
 import type { Priority } from "../chain/rpc-queue";
+import type { StagedMediaResult } from "../chain/solana/staged-ingest";
 import type { ChainWrapper } from "../chain/wrappers";
 import { isSolanaId, isTxHash } from "../utils";
 import { parseRange } from "./site";
@@ -22,6 +23,7 @@ export type MediaChain = {
   kind: ChainWrapper["kind"];
   network: string;
   readSingleRow: (id: string, preloaded?: undefined, priority?: Priority) => Promise<Record<string, unknown> | null>;
+  readStagedMedia?: (id: string, priority?: Priority) => Promise<StagedMediaResult | null>;
 };
 
 export type MediaEntry = { mime: string; bytes: Buffer };
@@ -76,6 +78,26 @@ function fetchMediaFromChain(
   priority: Priority,
 ): Promise<MediaLoadResult> {
   return deduped(inflight, key, async (): Promise<MediaLoadResult> => {
+    if (chain.kind === "solana" && chain.readStagedMedia) {
+      try {
+        const staged = await chain.readStagedMedia(id, priority);
+        if (staged) {
+          const parsed = parseMediaPayload(staged.body);
+          if (!parsed.ok) return parsed;
+          mediaCache.set(key, parsed.media, TTL.META_IMMUTABLE);
+          const diskWrite = setDiskCache("media", id, parsed.encoded, chain.network)
+            .then(() => staged.cleanup())
+            .catch(() => {});
+          return { ok: true, media: parsed.media, diskWrite };
+        }
+      } catch (e) {
+        console.warn(
+          `[media:staged] failed for ${id.slice(0, 12)}..., falling back to chain read:`,
+          e instanceof Error ? e.message : e,
+        );
+      }
+    }
+
     let row: Record<string, unknown> | null;
     try {
       row = priority === "background"

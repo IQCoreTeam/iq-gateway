@@ -11,6 +11,11 @@ import {
   heliusBatchGetTransactions,
 } from "./helius";
 import { enqueueRpc, getQueueStats, getQueueConfig, type Priority } from "../rpc-queue";
+import {
+  getStagedChunkDir,
+  tryReadVerifiedStagedMedia,
+  type StagedMediaResult,
+} from "./staged-ingest";
 
 const PRIMARY_RPC = HELIUS_RPC || process.env.SOLANA_RPC_ENDPOINT || "https://api.mainnet-beta.solana.com";
 const FALLBACK_RPC = process.env.SOLANA_RPC_ENDPOINT || "https://api.mainnet-beta.solana.com";
@@ -244,6 +249,31 @@ function extractRawTxMeta(raw: any): { signer?: string; blockTime?: number; acco
   };
 }
 
+export async function readStagedMedia(
+  srcSig: string,
+  priority: Priority = "interactive",
+): Promise<StagedMediaResult | null> {
+  if (!getStagedChunkDir()) return null;
+  return tryReadVerifiedStagedMedia(
+    srcSig,
+    {
+      getTransaction: (sig, p) =>
+        withRetry(
+          () => solConnection.getTransaction(sig, { maxSupportedTransactionVersion: 1, commitment: "confirmed" }),
+          p ?? priority,
+        ),
+      getSignatureStatuses: async (sigs, p) => {
+        const res = await withRetry(
+          () => solConnection.getSignatureStatuses(sigs, { searchTransactionHistory: true }),
+          p ?? priority,
+        );
+        return res.value;
+      },
+    },
+    { priority },
+  );
+}
+
 export async function readSingleRow(
   sig: string,
   preloaded?: { signer?: string; blockTime?: number; onChainPath?: string },
@@ -251,17 +281,20 @@ export async function readSingleRow(
 ): Promise<Record<string, unknown> | null> {
   return withRetry(async () => {
     try {
-      // Skip getTransaction when the caller already pulled signer+blockTime from
-      // a Helius raw tx — kills one redundant RPC on the Helius-succeeded-but-
-      // undecodable path (see readMultipleRows fallback).
       const needTx = !preloaded || preloaded.signer === undefined || preloaded.blockTime === undefined;
-      const [codeIn, tx] = await Promise.all([
-        iqlabs.reader.readCodeIn(sig),
-        needTx ? solConnection.getTransaction(sig, { maxSupportedTransactionVersion: 1 }) : Promise.resolve(null),
-      ]);
-      const signer = preloaded?.signer ?? tx?.transaction.message.getAccountKeys().get(0)?.toBase58();
-      const blockTime = preloaded?.blockTime ?? (tx?.blockTime ?? undefined);
-      return formatRow(sig, codeIn.data, codeIn.metadata, signer, blockTime, preloaded?.onChainPath);
+      if (needTx) {
+        const tx = await solConnection.getTransaction(sig, {
+          maxSupportedTransactionVersion: 1,
+          commitment: "confirmed",
+        });
+        if (!tx) throw new Error("transaction not found");
+        const codeIn = await iqlabs.reader.readUserInventoryCodeInFromTx(tx);
+        const signer = preloaded?.signer ?? tx.transaction.message.getAccountKeys().get(0)?.toBase58();
+        const blockTime = preloaded?.blockTime ?? (tx.blockTime ?? undefined);
+        return formatRow(sig, codeIn.data, codeIn.metadata, signer, blockTime, preloaded?.onChainPath);
+      }
+      const codeIn = await iqlabs.reader.readCodeIn(sig);
+      return formatRow(sig, codeIn.data, codeIn.metadata, preloaded.signer, preloaded.blockTime, preloaded.onChainPath);
     } catch (err) {
       if (err instanceof Error && err.message.includes("instruction not found")) {
         return null;
