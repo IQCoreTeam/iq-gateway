@@ -38,12 +38,17 @@ imgRouter.get("/:sig", async (c) => {
     }
   }
 
-  // Code-In rows wrap images in a {kind,body,who} envelope. Unwrap via the
-  // shared parser (also covers old memory/disk entries containing the JSON).
+  // Code-In rows wrap images in a {kind,body,who} envelope, and a SolTube row
+  // {src,poster,...} carries its video's poster frame. Unwrap via the shared
+  // parser (also covers old memory/disk entries containing the JSON).
   // Existing standalone images never enter this path.
   const row = parseRecord(buf);
-  if (row && (row.kind === "image" || row.kind === "file") && typeof row.body === "string") {
-    const match = /^data:(image\/(?:png|jpeg|gif|webp))(?:;[^,]*)?;base64,([A-Za-z0-9+/]+={0,2})$/i.exec(row.body);
+  const wrapped = !row ? null
+    : (row.kind === "image" || row.kind === "file") && typeof row.body === "string" ? row.body
+    : typeof row.src === "string" && typeof row.poster === "string" ? row.poster
+    : null;
+  if (wrapped) {
+    const match = /^data:(image\/(?:png|jpeg|gif|webp))(?:;[^,]*)?;base64,([A-Za-z0-9+/]+={0,2})$/i.exec(wrapped);
     if (match) {
       const decoded = Buffer.from(match[2], "base64");
       // Reject malformed base64 and mislabeled/non-image bodies. Do not

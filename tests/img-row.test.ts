@@ -21,6 +21,8 @@ test("img unwraps image rows and repairs caches without changing legacy images",
         [webp, webp, "image/webp"],
         [row("image", "data:image/png;base64,"+png.toString("base64")), png, "image/png"],
         [row("file", "data:image/webp;name=test.webp;base64,"+webp.toString("base64")), webp, "image/webp"],
+        // a SolTube video row serves its poster frame
+        [Buffer.from(JSON.stringify({src:"s".repeat(88), title:"clip", poster:"data:image/webp;base64,"+webp.toString("base64"), dur:4, who:"owner"})), webp, "image/webp"],
       ];
       for (const input of [
         row("text", "data:image/png;base64,"+png.toString("base64")),
