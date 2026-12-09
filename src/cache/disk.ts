@@ -40,10 +40,18 @@ function pathFor(network: Network, type: string, key: string): string {
   return join(base, type, hashKey(key) + ext);
 }
 
-// Disk cache is permanent for immutable on-chain data (rows, meta, img).
-// User data is mutable (profile updates, connections) so it still expires.
-const DISK_TTL: Partial<Record<string, number>> = {
-  user: 2 * 60 * 1000,    // 2 minutes — mutable profile/connection data
+// Immutable on-chain payloads (meta, img, site, site-file) stay permanent on disk.
+// Mutable or derived caches (user, rows, sns, ens) expire so stale snapshots do not accumulate.
+const ROWS_DISK_TTL_MS = (() => {
+  const raw = Number(process.env.ROWS_DISK_TTL_MS);
+  return Number.isFinite(raw) && raw > 0 ? raw : 24 * 60 * 60 * 1000;
+})();
+
+export const DISK_TTL: Partial<Record<string, number>> = {
+  user: 2 * 60 * 1000,      // 2 minutes: mutable profile/connection data
+  rows: ROWS_DISK_TTL_MS,   // 24 hours: paginated row snapshots and indexes
+  sns: 24 * 60 * 60 * 1000, // 24 hours: mutable SNS domain records
+  ens: 24 * 60 * 60 * 1000, // 24 hours: mutable ENS domain records
 };
 
 type CacheType = "meta" | "img" | "media" | "rows" | "user" | "render" | "view" | "site" | "site-file" | "signer-index" | "sns" | "ens";

@@ -22,8 +22,24 @@ function parseSize(size: string): number {
 }
 
 const MAX_CACHE_SIZE = parseSize(process.env.MAX_CACHE_SIZE || "10GB");
+const MAX_ROWS_CACHE_SIZE = process.env.MAX_ROWS_CACHE_SIZE !== undefined
+  ? parseSize(process.env.MAX_ROWS_CACHE_SIZE)
+  : Math.floor(MAX_CACHE_SIZE * 0.1);
+const PRUNE_BATCH_SIZE = 500;
+const TRANSIENT_TYPES_SQL = "'rows', 'user', 'sns', 'ens'";
 
 let db: Database | null = null;
+let totalSize = 0;
+const typeSizes = new Map<string, number>();
+let pruneTail: Promise<void> = Promise.resolve();
+
+function adjustSize(type: string, delta: number): void {
+  if (delta === 0) return;
+  totalSize = Math.max(0, totalSize + delta);
+  const next = Math.max(0, (typeSizes.get(type) ?? 0) + delta);
+  if (next === 0) typeSizes.delete(type);
+  else typeSizes.set(type, next);
+}
 
 export function ensureCacheSearchIndex(database: Database): boolean {
   try {
@@ -94,8 +110,17 @@ export async function getDb(): Promise<Database> {
   }
   db.run(`CREATE INDEX IF NOT EXISTS idx_last_accessed ON cache_entries(last_accessed)`);
   db.run(`CREATE INDEX IF NOT EXISTS idx_type ON cache_entries(type)`);
+  db.run(`CREATE INDEX IF NOT EXISTS idx_type_last_accessed ON cache_entries(type, last_accessed)`);
   db.run(`CREATE INDEX IF NOT EXISTS idx_network ON cache_entries(network)`);
   ensureCacheSearchIndex(db);
+  totalSize = 0;
+  typeSizes.clear();
+  for (const row of db.query<{ type: string; total: number }, []>(
+    "SELECT type, COALESCE(SUM(size), 0) AS total FROM cache_entries GROUP BY type",
+  ).all()) {
+    typeSizes.set(row.type, row.total);
+    totalSize += row.total;
+  }
   return db;
 }
 
@@ -104,9 +129,8 @@ export async function initCacheStore(): Promise<void> {
 }
 
 export async function getTotalSize(): Promise<number> {
-  const db = await getDb();
-  const result = db.query<{ total: number }, []>("SELECT COALESCE(SUM(size), 0) as total FROM cache_entries").get();
-  return result?.total || 0;
+  await getDb();
+  return totalSize;
 }
 
 export async function recordEntry(
@@ -118,11 +142,16 @@ export async function recordEntry(
 ): Promise<void> {
   const db = await getDb();
   const now = Date.now();
+  const prev = db.query<{ type: string; size: number }, [string]>(
+    "SELECT type, size FROM cache_entries WHERE key = ?",
+  ).get(key);
   db.run(
     `INSERT OR REPLACE INTO cache_entries (key, type, path, size, created_at, last_accessed, network)
      VALUES (?, ?, ?, ?, ?, ?, ?)`,
     [key, type, path, size, now, now, network]
   );
+  if (prev) adjustSize(prev.type, -prev.size);
+  adjustSize(type, size);
   recordCacheSearchKey(db, key);
   await pruneIfNeeded();
 }
@@ -134,11 +163,14 @@ export async function touchEntry(key: string): Promise<void> {
 
 export async function removeEntry(key: string): Promise<void> {
   const db = await getDb();
-  const entry = db.query<{ path: string }, [string]>("SELECT path FROM cache_entries WHERE key = ?").get(key);
+  const entry = db.query<{ type: string; path: string; size: number }, [string]>(
+    "SELECT type, path, size FROM cache_entries WHERE key = ?",
+  ).get(key);
   if (entry) {
-    await unlink(entry.path).catch(() => {});
     db.run("DELETE FROM cache_entries WHERE key = ?", [key]);
+    adjustSize(entry.type, -entry.size);
     removeCacheSearchKey(db, key);
+    await unlink(entry.path).catch(() => {});
   }
 }
 
@@ -156,24 +188,54 @@ export async function getEntry(key: string, maxAgeMs?: number): Promise<{ path: 
   return entry;
 }
 
-async function pruneIfNeeded(): Promise<void> {
-  if (MAX_CACHE_SIZE === 0) return; // No limit
+async function evictOldest(
+  database: Database,
+  whereSql: string,
+  shouldStop: () => boolean,
+): Promise<void> {
+  while (!shouldStop()) {
+    const batch = database.query<{ key: string; type: string; path: string; size: number }, [number]>(
+      `SELECT key, type, path, size FROM cache_entries ${whereSql} ORDER BY last_accessed ASC LIMIT ?`,
+    ).all(PRUNE_BATCH_SIZE);
+    if (batch.length === 0) break;
 
-  let total = await getTotalSize();
-  if (total <= MAX_CACHE_SIZE) return;
-
-  const db = await getDb();
-  const entries = db.query<{ key: string; path: string; size: number }, []>(
-    "SELECT key, path, size FROM cache_entries ORDER BY last_accessed ASC"
-  ).all();
-
-  for (const entry of entries) {
-    if (total <= MAX_CACHE_SIZE * 0.9) break; // Prune to 90% to avoid constant pruning
-    await unlink(entry.path).catch(() => {});
-    db.run("DELETE FROM cache_entries WHERE key = ?", [entry.key]);
-    removeCacheSearchKey(db, entry.key);
-    total -= entry.size;
+    const toUnlink: string[] = [];
+    for (const entry of batch) {
+      if (shouldStop()) break;
+      database.run("DELETE FROM cache_entries WHERE key = ?", [entry.key]);
+      adjustSize(entry.type, -entry.size);
+      removeCacheSearchKey(database, entry.key);
+      toUnlink.push(entry.path);
+    }
+    if (toUnlink.length === 0) break;
+    await Promise.all(toUnlink.map((p) => unlink(p).catch(() => {})));
   }
+}
+
+async function pruneIfNeeded(): Promise<void> {
+  const needsRowsPrune = MAX_ROWS_CACHE_SIZE > 0 && (typeSizes.get("rows") ?? 0) > MAX_ROWS_CACHE_SIZE;
+  const needsTotalPrune = MAX_CACHE_SIZE > 0 && totalSize > MAX_CACHE_SIZE;
+  if (!needsRowsPrune && !needsTotalPrune) return;
+
+  pruneTail = pruneTail.catch(() => {}).then(async () => {
+    const database = await getDb();
+
+    // Enforce dedicated budget for transient rows cache first so it cannot crowd out immutable entries.
+    if (MAX_ROWS_CACHE_SIZE > 0 && (typeSizes.get("rows") ?? 0) > MAX_ROWS_CACHE_SIZE) {
+      const target = MAX_ROWS_CACHE_SIZE * 0.9;
+      await evictOldest(database, "WHERE type = 'rows'", () => (typeSizes.get("rows") ?? 0) <= target);
+    }
+
+    if (MAX_CACHE_SIZE === 0 || totalSize <= MAX_CACHE_SIZE) return;
+
+    const target = MAX_CACHE_SIZE * 0.9;
+    // Evict transient entries first, preserving immutable blobs (meta, img, site, site-file) whenever possible.
+    await evictOldest(database, `WHERE type IN (${TRANSIENT_TYPES_SQL})`, () => totalSize <= target);
+    if (totalSize > target) {
+      await evictOldest(database, `WHERE type NOT IN (${TRANSIENT_TYPES_SQL})`, () => totalSize <= target);
+    }
+  });
+  await pruneTail;
 }
 
 export async function getStats(): Promise<{
