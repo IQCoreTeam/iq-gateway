@@ -8,7 +8,8 @@ import { fetchSignatureIndex, readRowsBySignatures, fetchRecentSignatures, readM
 import { MemoryCache, TTL, getDiskCache, setDiskCache, deleteDiskCache, deduped } from "../cache";
 import { ingestRow } from "../cache/catalog-ingest";
 import { invalidateUserAssets } from "./user";
-import { isValidPublicKey } from "../utils";
+import { prewarmMedia, type MediaChain } from "./media";
+import { isSolanaId, isValidPublicKey } from "../utils";
 
 export const tableRouter = new Hono();
 
@@ -887,6 +888,27 @@ tableRouter.get("/:tablePda/slice", async (c) => {
 // (100), the max (500), and the common small pages.
 const THREADS_NOTIFY_LIMITS = [100, 500, 50, 20, 10, 5];
 
+// Delegate through the live module binding so test mocks of chain/solana stay wired.
+const solanaMediaChain: MediaChain = {
+  kind: "solana",
+  network: "solana",
+  readSingleRow: (id, preloaded, priority) => readSingleRow(id, preloaded, priority),
+};
+
+// Extract the media tx signature from a chain-verified SolTube/media row.
+// Matches SolTube row fields ({src, poster, dur, res, size}; see routes/img.ts).
+function mediaPrewarmSrc(row: Row, txSig: string): string | null {
+  const src = row.src;
+  if (typeof src !== "string" || src === txSig || src.length < 80 || !isSolanaId(src)) return null;
+  const isMediaRow =
+    typeof row.poster === "string" ||
+    (typeof row.dur === "number" && Number.isFinite(row.dur)) ||
+    (typeof row.res === "number" && Number.isFinite(row.res)) ||
+    typeof row.res === "string" ||
+    (typeof row.size === "number" && Number.isFinite(row.size));
+  return isMediaRow ? src : null;
+}
+
 tableRouter.post("/:tablePda/notify", async (c) => {
   const tablePda = c.req.param("tablePda");
   const body = await c.req.json().catch(() => null);
@@ -1012,6 +1034,17 @@ tableRouter.post("/:tablePda/notify", async (c) => {
       console.warn("[catalog] ingestRow failed:", e instanceof Error ? e.message : e);
     }
   })();
+
+  // Fire-and-forget media prewarm for chain-verified SolTube/media rows so the
+  // first GET /media/:id serves from disk cache instead of assembling chunks cold.
+  const mediaSrc = mediaPrewarmSrc(row, txSig);
+  if (mediaSrc) {
+    try {
+      prewarmMedia(mediaSrc, solanaMediaChain);
+    } catch (e) {
+      console.warn("[notify] media prewarm trigger failed:", e instanceof Error ? e.message : e);
+    }
+  }
 
   console.log(`[notify] ${tablePda.slice(0, 12)}… tx:${txSig.slice(0, 12)}… injected`);
   return c.json({ ok: true, cached: true });
