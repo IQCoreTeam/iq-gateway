@@ -22,11 +22,14 @@ import { getDiskCache } from "../src/cache";
 import {
   IQLABS_PROGRAM_ID,
   POST_CHUNK_DISCRIMINATOR,
+  SIGS_FOR_ADDRESS_EXTRA_PAGES,
+  SIGS_FOR_ADDRESS_PAGE_SIZE,
   STATUS_BATCH_SIZE,
   getStagedIngestStats,
   parseAndVerifyStagedChunkTx,
   resetStagedIngestStats,
   tryReadVerifiedStagedMedia,
+  type ConfirmedSignatureInfoLike,
   type SignatureStatusLike,
   type StagedIngestRpc,
 } from "../src/chain/solana/staged-ingest";
@@ -596,5 +599,264 @@ describe("Cryptographically Verified Staged Ingest (Zero getTransaction chunk re
     });
     expect(disabledRes).toBeNull();
     expect(disabledRpcCalls).toBe(0);
+  });
+
+  test("getSignaturesForAddress 1000/page fast-path paginates sessionPda with 0 getSignatureStatuses and 0 getTransaction chunk reads", async () => {
+    const writer = Keypair.generate();
+    const sessionPda = Keypair.generate().publicKey;
+    const blockhash = bs58.encode(Buffer.alloc(32, 0x55));
+
+    // 1,250 chunks exercises 2 pages of getSignaturesForAddress (1000 + 250) with before cursor
+    // and confirms 0 getSignatureStatuses calls and 0 getTransaction chunk reads.
+    const totalChunks = 1250;
+    const rawMp4 = Buffer.alloc(4500);
+    for (let i = 0; i < rawMp4.length; i++) rawMp4[i] = (i * 17 + 3) & 0xff;
+    const dataUrl = `data:video/mp4;base64,${rawMp4.toString("base64")}`;
+    const baseLen = Math.floor(dataUrl.length / totalChunks);
+    const chunks: string[] = [];
+    for (let i = 0; i < totalChunks; i++) {
+      const start = i * baseLen;
+      const end = i === totalChunks - 1 ? dataUrl.length : (i + 1) * baseLen;
+      chunks.push(dataUrl.slice(start, end));
+    }
+    expect(chunks.join("")).toBe(dataUrl);
+
+    const sessionDir = join(tempStageDir, sessionPda.toBase58());
+    await mkdir(sessionDir, { recursive: true });
+
+    const chunkSigs: string[] = [];
+    for (let i = 0; i < totalChunks; i++) {
+      const ix = buildPostChunkIx(writer.publicKey, sessionPda, i, chunks[i]!);
+      const built = buildSignedV1Tx(writer, [ix], blockhash);
+      chunkSigs.push(built.signature);
+      await writeFile(join(sessionDir, `${i}.tx`), built.raw);
+    }
+
+    const { srcSig, txResponse } = makeFinalizedSrcTxResponse(writer, sessionPda, totalChunks);
+
+    // Simulate newest-first Solana history on sessionPda: finalize tx + chunks (newest->oldest) + create_session.
+    const history: ConfirmedSignatureInfoLike[] = [
+      { signature: srcSig, err: null, confirmationStatus: "finalized" },
+      ...[...chunkSigs].reverse().map((sig, idx) => ({
+        signature: sig,
+        err: null,
+        confirmationStatus: idx % 2 === 0 ? "confirmed" : "finalized",
+      })),
+      { signature: bs58.encode(Buffer.alloc(64, 0x99)), err: null, confirmationStatus: "finalized" },
+    ];
+
+    const getTxCalls: string[] = [];
+    const sigAddrCalls: Array<{ address: string; limit?: number; before?: string }> = [];
+    let statusCalls = 0;
+
+    const mockRpc: StagedIngestRpc = {
+      getTransaction: async (sig) => {
+        getTxCalls.push(sig);
+        return sig === srcSig ? txResponse : null;
+      },
+      getSignaturesForAddress: async (address, options) => {
+        sigAddrCalls.push({ address, limit: options?.limit, before: options?.before });
+        const limit = options?.limit ?? SIGS_FOR_ADDRESS_PAGE_SIZE;
+        let startIdx = 0;
+        if (options?.before) {
+          const found = history.findIndex((h) => h.signature === options.before);
+          if (found === -1) return [];
+          startIdx = found + 1;
+        }
+        return history.slice(startIdx, startIdx + limit);
+      },
+      getSignatureStatuses: async () => {
+        statusCalls++;
+        throw new Error("getSignatureStatuses must not be called when getSignaturesForAddress confirms all chunks");
+      },
+    };
+
+    const res = await tryReadVerifiedStagedMedia(srcSig, mockRpc);
+    expect(res).not.toBeNull();
+    expect(res!.rawAssembled).toBe(dataUrl);
+    expect(res!.sigAddressPages).toBe(2);
+    expect(res!.statusBatches).toBe(0);
+    expect(getTxCalls).toEqual([srcSig]);
+    expect(statusCalls).toBe(0);
+    expect(sigAddrCalls.length).toBe(2);
+    expect(sigAddrCalls[0]).toEqual({
+      address: sessionPda.toBase58(),
+      limit: SIGS_FOR_ADDRESS_PAGE_SIZE,
+      before: undefined,
+    });
+    expect(sigAddrCalls[1]).toEqual({
+      address: sessionPda.toBase58(),
+      limit: SIGS_FOR_ADDRESS_PAGE_SIZE,
+      before: history[SIGS_FOR_ADDRESS_PAGE_SIZE - 1]!.signature,
+    });
+
+    const stats = getStagedIngestStats();
+    expect(stats.verified).toBe(1);
+    expect(stats.totalChunksVerified).toBe(totalChunks);
+    expect(stats.totalSigAddressPages).toBe(2);
+    expect(stats.totalStatusBatches).toBe(0);
+    expect(stats.getTransactionChunkReads).toBe(0);
+    await res!.cleanup();
+  });
+
+  test("getSignaturesForAddress falls back to batched getSignatureStatuses when window exhausted, processed-only, or RPC errors, and rejects err !== null immediately", async () => {
+    const writer = Keypair.generate();
+    const blockhash = bs58.encode(Buffer.alloc(32, 0x66));
+    const chunks = ["data:video/mp4;base64,", "AQID", "BA==", "BQ==", "Bg=="];
+
+    // Case 1: Very active session pushes 2 chunks past ceil(5/1000) + 2 = 3 pages -> automatic getSignatureStatuses fallback confirms them.
+    {
+      const sessionPda = Keypair.generate().publicKey;
+      const sessionDir = join(tempStageDir, sessionPda.toBase58());
+      await mkdir(sessionDir, { recursive: true });
+
+      const chunkSigs: string[] = [];
+      for (let i = 0; i < chunks.length; i++) {
+        const built = buildSignedV1Tx(
+          writer,
+          [buildPostChunkIx(writer.publicKey, sessionPda, i, chunks[i]!)],
+          blockhash,
+        );
+        chunkSigs.push(built.signature);
+        await writeFile(join(sessionDir, `${i}.tx`), built.raw);
+      }
+      const { srcSig, txResponse } = makeFinalizedSrcTxResponse(writer, sessionPda, chunks.length);
+
+      const expectedMaxPages = Math.ceil(chunks.length / SIGS_FOR_ADDRESS_PAGE_SIZE) + SIGS_FOR_ADDRESS_EXTRA_PAGES;
+      let pagesFetched = 0;
+      const fallbackBatches: string[][] = [];
+
+      const mockRpc: StagedIngestRpc = {
+        getTransaction: async (sig) => (sig === srcSig ? txResponse : null),
+        getSignaturesForAddress: async (_addr, opts) => {
+          const pageIdx = pagesFetched++;
+          const limit = opts?.limit ?? SIGS_FOR_ADDRESS_PAGE_SIZE;
+          const page: ConfirmedSignatureInfoLike[] = [];
+          // Put only chunks 0, 1, 2 across the first 3 pages; bury chunks 3, 4 beyond maxPages.
+          if (pageIdx < 3) {
+            page.push({ signature: chunkSigs[pageIdx]!, err: null, confirmationStatus: "confirmed" });
+          }
+          while (page.length < limit) {
+            page.push({
+              signature: `noise-${pageIdx}-${page.length}`,
+              err: null,
+              confirmationStatus: "finalized",
+            });
+          }
+          return page;
+        },
+        getSignatureStatuses: async (sigs) => {
+          fallbackBatches.push(sigs);
+          return sigs.map(() => ({ err: null, confirmationStatus: "finalized" }));
+        },
+      };
+
+      const res = await tryReadVerifiedStagedMedia(srcSig, mockRpc);
+      expect(res).not.toBeNull();
+      expect(pagesFetched).toBe(expectedMaxPages);
+      expect(res!.sigAddressPages).toBe(expectedMaxPages);
+      expect(res!.statusBatches).toBe(1);
+      // Only the 2 chunks missing from the bounded window were queried via getSignatureStatuses!
+      expect(fallbackBatches).toEqual([[chunkSigs[3]!, chunkSigs[4]!]]);
+      await res!.cleanup();
+    }
+
+    // Case 2: getSignaturesForAddress returns confirmationStatus="processed" -> NOT accepted, falls back to getSignatureStatuses, rejects if still processed.
+    {
+      const sessionPda = Keypair.generate().publicKey;
+      const sessionDir = join(tempStageDir, sessionPda.toBase58());
+      await mkdir(sessionDir, { recursive: true });
+
+      const built = buildSignedV1Tx(
+        writer,
+        [buildPostChunkIx(writer.publicKey, sessionPda, 0, "data:video/mp4;base64,AQIDBA==")],
+        blockhash,
+      );
+      await writeFile(join(sessionDir, "0.tx"), built.raw);
+      const { srcSig, txResponse } = makeFinalizedSrcTxResponse(writer, sessionPda, 1);
+
+      const fallbackQueried: string[] = [];
+      const mockRpc: StagedIngestRpc = {
+        getTransaction: async (sig) => (sig === srcSig ? txResponse : null),
+        getSignaturesForAddress: async () => [
+          { signature: built.signature, err: null, confirmationStatus: "processed" },
+        ],
+        getSignatureStatuses: async (sigs) => {
+          fallbackQueried.push(...sigs);
+          return sigs.map(() => ({ err: null, confirmationStatus: "processed" }));
+        },
+      };
+
+      const res = await tryReadVerifiedStagedMedia(srcSig, mockRpc);
+      expect(res).toBeNull();
+      expect(fallbackQueried).toEqual([built.signature]);
+      expect(getStagedIngestStats().rejectedUnlanded).toBe(1);
+    }
+
+    // Case 3: getSignaturesForAddress returns err !== null -> rejected immediately with 0 getSignatureStatuses calls.
+    {
+      const sessionPda = Keypair.generate().publicKey;
+      const sessionDir = join(tempStageDir, sessionPda.toBase58());
+      await mkdir(sessionDir, { recursive: true });
+
+      const built = buildSignedV1Tx(
+        writer,
+        [buildPostChunkIx(writer.publicKey, sessionPda, 0, "data:video/mp4;base64,AQIDBA==")],
+        blockhash,
+      );
+      await writeFile(join(sessionDir, "0.tx"), built.raw);
+      const { srcSig, txResponse } = makeFinalizedSrcTxResponse(writer, sessionPda, 1);
+
+      let statusCalls = 0;
+      const mockRpc: StagedIngestRpc = {
+        getTransaction: async (sig) => (sig === srcSig ? txResponse : null),
+        getSignaturesForAddress: async () => [
+          { signature: built.signature, err: { InstructionError: [0, "Custom"] }, confirmationStatus: "confirmed" },
+        ],
+        getSignatureStatuses: async () => {
+          statusCalls++;
+          return [];
+        },
+      };
+
+      const res = await tryReadVerifiedStagedMedia(srcSig, mockRpc);
+      expect(res).toBeNull();
+      expect(statusCalls).toBe(0);
+      expect(getStagedIngestStats().rejectedUnlanded).toBe(2);
+    }
+
+    // Case 4: getSignaturesForAddress throws -> falls back cleanly to getSignatureStatuses.
+    {
+      const sessionPda = Keypair.generate().publicKey;
+      const sessionDir = join(tempStageDir, sessionPda.toBase58());
+      await mkdir(sessionDir, { recursive: true });
+
+      const built = buildSignedV1Tx(
+        writer,
+        [buildPostChunkIx(writer.publicKey, sessionPda, 0, "data:video/mp4;base64,AQIDBA==")],
+        blockhash,
+      );
+      await writeFile(join(sessionDir, "0.tx"), built.raw);
+      const { srcSig, txResponse } = makeFinalizedSrcTxResponse(writer, sessionPda, 1);
+
+      let statusCalls = 0;
+      const mockRpc: StagedIngestRpc = {
+        getTransaction: async (sig) => (sig === srcSig ? txResponse : null),
+        getSignaturesForAddress: async () => {
+          throw new Error("RPC temporary 503");
+        },
+        getSignatureStatuses: async (sigs) => {
+          statusCalls++;
+          return sigs.map(() => ({ err: null, confirmationStatus: "confirmed" }));
+        },
+      };
+
+      const res = await tryReadVerifiedStagedMedia(srcSig, mockRpc);
+      expect(res).not.toBeNull();
+      expect(res!.sigAddressPages).toBe(0);
+      expect(res!.statusBatches).toBe(1);
+      expect(statusCalls).toBe(1);
+      await res!.cleanup();
+    }
   });
 });

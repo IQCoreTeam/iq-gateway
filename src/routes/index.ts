@@ -15,3 +15,4 @@ export { cacheRouter } from "./cache-snapshot";
 export { dbrootsRouter } from "./dbroots";
 export { searchRouter } from "./search";
 export { adminRouter, isAdminEnabled, checkAdminAuth } from "./admin";
+export { tpuRouter, createTpuRouter, getTpuRelayUrl, isTpuRelayConfigured, parseTpuRelayUrl } from "./tpu";

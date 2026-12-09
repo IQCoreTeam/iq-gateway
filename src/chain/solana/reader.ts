@@ -262,6 +262,19 @@ export async function readStagedMedia(
           () => solConnection.getTransaction(sig, { maxSupportedTransactionVersion: 1, commitment: "confirmed" }),
           p ?? priority,
         ),
+      getSignaturesForAddress: (address, options, p) =>
+        withRetry(
+          () =>
+            solConnection.getSignaturesForAddress(
+              new PublicKey(address),
+              {
+                limit: options?.limit ?? 1000,
+                ...(options?.before ? { before: options.before } : {}),
+              },
+              "confirmed",
+            ),
+          p ?? priority,
+        ),
       getSignatureStatuses: async (sigs, p) => {
         const res = await withRetry(
           () => solConnection.getSignatureStatuses(sigs, { searchTransactionHistory: true }),
