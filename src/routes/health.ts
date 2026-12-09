@@ -3,7 +3,7 @@ import pkg from "../../package.json" with { type: "json" };
 import { metaCache, imageCache, userStateCache } from "../cache/memory";
 import { snsCache, snsInflight } from "../chain/solana/sns";
 import { getStats } from "../cache/store";
-import { getRpcMetrics } from "../chain/solana";
+import { getRpcMetrics, getStagedIngestStats } from "../chain/solana";
 import { rowsCache, indexCache, sliceCache, inflight } from "./table";
 
 export const healthRouter = new Hono();
@@ -28,6 +28,7 @@ healthRouter.get("/health", async (c) => {
     status: "ok",
     uptime: Math.floor((Date.now() - START_TIME) / 1000),
     rpc: getRpcMetrics(),
+    stagedIngest: getStagedIngestStats(),
     cache: {
       memory: {
         meta: metaCache.size(),

@@ -4,7 +4,7 @@ import { Connection, PublicKey } from "@solana/web3.js";
 import { BorshAccountsCoder } from "@coral-xyz/anchor";
 import { createHash } from "node:crypto";
 import iqlabs from "@iqlabs-official/solana-sdk";
-import { fetchSignatureIndex, readRowsBySignatures, fetchRecentSignatures, readMultipleRows, readSingleRow, getTableMetaCached } from "../chain/solana";
+import { fetchSignatureIndex, readRowsBySignatures, fetchRecentSignatures, readMultipleRows, readSingleRow, readStagedMedia, getTableMetaCached } from "../chain/solana";
 import { MemoryCache, TTL, getDiskCache, setDiskCache, deleteDiskCache, deduped } from "../cache";
 import { ingestRow } from "../cache/catalog-ingest";
 import { invalidateUserAssets } from "./user";
@@ -893,6 +893,7 @@ const solanaMediaChain: MediaChain = {
   kind: "solana",
   network: "solana",
   readSingleRow: (id, preloaded, priority) => readSingleRow(id, preloaded, priority),
+  readStagedMedia: (id, priority) => readStagedMedia(id, priority),
 };
 
 // Extract the media tx signature from a chain-verified SolTube/media row.

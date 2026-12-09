@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { open } from "node:fs/promises";
 import { MemoryCache, TTL, deduped, diskCachePath, setDiskCache } from "../cache";
 import type { Priority } from "../chain/rpc-queue";
+import type { StagedMediaResult } from "../chain/solana/staged-ingest";
 import type { ChainWrapper } from "../chain/wrappers";
 import { isSolanaId, isTxHash } from "../utils";
 import { parseRange } from "./site";
@@ -23,6 +24,7 @@ export type MediaChain = {
   network: string;
   readSingleRow: (id: string, preloaded?: undefined, priority?: Priority) => Promise<Record<string, unknown> | null>;
   declaredEncodedSize?: (id: string) => Promise<number | null>;
+  readStagedMedia?: (id: string, priority?: Priority) => Promise<StagedMediaResult | null>;
 };
 
 export type Stored = { path: string; mime: string; offset: number; size: number };
@@ -122,6 +124,23 @@ function fetchMediaFromChain(
   large = false,
 ): Promise<MediaLoadResult> {
   return deduped(inflight, key, async (): Promise<MediaLoadResult> => {
+    if (chain.kind === "solana" && chain.readStagedMedia) {
+      try {
+        const staged = await chain.readStagedMedia(id, priority);
+        if (staged) {
+          const stored = await storeMediaBody(id, chain.network, key, staged.body);
+          if (!stored.ok) return stored;
+          await staged.cleanup().catch(() => {});
+          return stored;
+        }
+      } catch (e) {
+        console.warn(
+          `[media:staged] failed for ${id.slice(0, 12)}..., falling back to chain read:`,
+          e instanceof Error ? e.message : e,
+        );
+      }
+    }
+
     let row: Record<string, unknown> | null;
     try {
       const doRead = () =>
@@ -133,21 +152,29 @@ function fetchMediaFromChain(
       return { ok: false, status: 502, error: "could not read inscription" };
     }
     if (!row) return { ok: false, status: 404, error: "inscription not found" };
-    const body = row.body ?? row.data;
-    if (typeof body !== "string") return { ok: false, status: 415, error: "unsupported media payload" };
-    const head = HEAD.exec(body.slice(0, 1024));
-    if (!head || !MEDIA_TYPES.has(head[1].toLowerCase())) return { ok: false, status: 415, error: "unsupported media type" };
-    const chars = body.length - head[0].length;
-    const base64 = /[A-Za-z0-9+/]*={0,2}/y;
-    base64.lastIndex = head[0].length;
-    if (!chars || chars % 4 || !base64.test(body) || base64.lastIndex !== body.length) return { ok: false, status: 415, error: "unsupported media type" };
-    await setDiskCache("media", id, body, chain.network);
-    const path = await diskCachePath("media", id, chain.network);
-    const stored = path ? await describe(path) : null;
-    if (!stored) return { ok: false, status: 502, error: "could not store media" };
-    mediaCache.set(key, stored, TTL.META_IMMUTABLE);
-    return { ok: true, media: stored };
+    return storeMediaBody(id, chain.network, key, row.body ?? row.data);
   });
+}
+
+async function storeMediaBody(
+  id: string,
+  network: string,
+  key: string,
+  body: unknown,
+): Promise<MediaLoadResult> {
+  if (typeof body !== "string") return { ok: false, status: 415, error: "unsupported media payload" };
+  const head = HEAD.exec(body.slice(0, 1024));
+  if (!head || !MEDIA_TYPES.has(head[1].toLowerCase())) return { ok: false, status: 415, error: "unsupported media type" };
+  const chars = body.length - head[0].length;
+  const base64 = /[A-Za-z0-9+/]*={0,2}/y;
+  base64.lastIndex = head[0].length;
+  if (!chars || chars % 4 || !base64.test(body) || base64.lastIndex !== body.length) return { ok: false, status: 415, error: "unsupported media type" };
+  await setDiskCache("media", id, body, network);
+  const path = await diskCachePath("media", id, network);
+  const stored = path ? await describe(path) : null;
+  if (!stored) return { ok: false, status: 502, error: "could not store media" };
+  mediaCache.set(key, stored, TTL.META_IMMUTABLE);
+  return { ok: true, media: stored };
 }
 
 export async function loadMedia(

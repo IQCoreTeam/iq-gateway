@@ -37,6 +37,7 @@ export function buildSolanaWrapper() {
     readAsset: sol.readAsset,
     readSingleRow: sol.readSingleRow,
     declaredEncodedSize: sol.declaredEncodedSize,
+    readStagedMedia: sol.readStagedMedia,
     listUserAssets: sol.listUserAssets,
     readUserState: sol.readUserState,
     fetchUserConnections: sol.fetchUserConnections,
