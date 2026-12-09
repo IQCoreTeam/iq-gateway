@@ -97,7 +97,7 @@ export function formatContentDigest(sha256Hex: string): string {
 }
 
 export function formatIqDigest(sha256Hex: string): string {
-  return `sha256:${sha256Hex}`;
+  return `sha256=${sha256Hex}`;
 }
 
 export function mediaPathsFor(

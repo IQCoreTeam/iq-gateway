@@ -260,6 +260,7 @@ mediaRouter.get("/:id", async (c) => {
   const result = await loadMedia(c.req.param("id"), c.get("chain"));
   if (!result.ok) return c.json({ error: result.error }, result.status);
   const { media } = result;
+  const reprDigest = formatContentDigest(media.sha256);
   const headers: Record<string, string> = {
     "Content-Type": media.mime,
     "X-Content-Type-Options": "nosniff",
@@ -267,9 +268,8 @@ mediaRouter.get("/:id", async (c) => {
     "Cache-Control": "public, max-age=31536000, immutable",
     "Accept-Ranges": "bytes",
     "Access-Control-Allow-Origin": "*",
-    "Access-Control-Expose-Headers": "Content-Digest, X-IQ-Digest, Content-Range, Content-Length, Accept-Ranges",
-    "Content-Digest": formatContentDigest(media.sha256),
-    "X-IQ-Digest": formatIqDigest(media.sha256),
+    "Access-Control-Expose-Headers": "Content-Digest, Repr-Digest, X-IQ-Digest, Content-Range, Content-Length, Accept-Ranges",
+    "Repr-Digest": reprDigest,
   };
   const requested = c.req.header("Range");
   const range = parseRange(requested, media.byteLength);
@@ -283,6 +283,11 @@ mediaRouter.get("/:id", async (c) => {
     headers["Content-Range"] = `bytes ${range.start}-${range.end}/${media.byteLength}`;
     headers["Content-Length"] = String(range.end - range.start + 1);
   } else {
+    // Per RFC 9530 Section 3, Content-Digest (and X-IQ-Digest) cover the full
+    // transmitted message body on 200 OK; partial 206 and empty 416 responses
+    // emit Repr-Digest only so zero-copy Range streaming never mismatches.
+    headers["Content-Digest"] = reprDigest;
+    headers["X-IQ-Digest"] = formatIqDigest(media.sha256);
     headers["Content-Length"] = String(media.byteLength);
   }
 
