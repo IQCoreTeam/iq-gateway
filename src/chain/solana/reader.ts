@@ -11,6 +11,7 @@ import {
   heliusBatchGetTransactions,
 } from "./helius";
 import { enqueueRpc, getQueueStats, getQueueConfig, type Priority } from "../rpc-queue";
+import { decodeCompactDataUrlPayload } from "../../media-encoding";
 
 const PRIMARY_RPC = HELIUS_RPC || process.env.SOLANA_RPC_ENDPOINT || "https://api.mainnet-beta.solana.com";
 const FALLBACK_RPC = process.env.SOLANA_RPC_ENDPOINT || "https://api.mainnet-beta.solana.com";
@@ -117,7 +118,10 @@ export function decodeAssetData(data: string, metadata?: string): Buffer {
     return decoded;
   }
   if (data.startsWith("data:")) {
-    return Buffer.from(data.split(",")[1], "base64");
+    const compact = decodeCompactDataUrlPayload(data);
+    if (compact) return compact;
+    const comma = data.indexOf(",");
+    return Buffer.from(comma >= 0 ? data.slice(comma + 1) : "", "base64");
   }
   if (/^[A-Za-z0-9+/=]+$/.test(data.slice(0, 100)) && data.length > 100) {
     return Buffer.from(data, "base64");

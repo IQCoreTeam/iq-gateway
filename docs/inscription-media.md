@@ -1,15 +1,27 @@
 # Inscription media
 
 `GET /media/:transactionId?network=solana` reconstructs a row through the existing
-chain reader and returns its embedded base64 image, audio or video. EVM requests
+chain reader and returns its embedded image, audio or video. EVM requests
 use the same route with the configured network name and a transaction hash.
 The route supports `Range` and returns the original media MIME type.
 
-The row must contain a `body` or `data` string in `data:<mime>;base64,<bytes>` form.
+The row must contain a `body` or `data` string in `data:<mime>;<encoding>,<bytes>` form,
+where `<encoding>` is one of:
+
+- `base64` (+33.33% over raw bytes): legacy universal default.
+- `z85` (+25.00% over raw bytes, -6.25% vs base64): printable ASCII with zero JSON
+  escaping, safe inside JSON table rows (`writeRow`) and inline metadata.
+- `base128` (+14.29% over raw bytes, -14.29% vs base64): 7-bit ASCII (`0x00..0x7F`,
+  MSB-first packing, 7 bytes per 8 characters). Valid single-byte UTF-8 across deployed
+  Solana (`post_chunk`/`send_code`) and EVM (`sendCode`) string instructions without
+  contract or SDK changes; intended for standalone `codeIn` inscriptions such as
+  SolTube videos (not JSON-wrapped rows, where control bytes would be JSON-escaped).
+
 External URLs, HTML, SVG and executable formats are not served. The limit is
-100 MiB of media. A bounded in-memory cache avoids reconstructing the
-same inscription on every range request. Missing, invalid and unreadable rows
-produce explicit errors; this endpoint never fetches a URL found inside a row.
+100 MiB of decoded media across all supported encodings. A bounded in-memory cache
+and persistent disk cache avoid reconstructing the same inscription on every range
+request or restart. Missing, invalid and unreadable rows produce explicit errors;
+this endpoint never fetches a URL found inside a row.
 
 ## Local verification
 
