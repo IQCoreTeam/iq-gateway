@@ -57,15 +57,9 @@ export interface MediaDiskRecord extends MediaDiskMeta {
   bytes?: Buffer;
 }
 
-export type MediaStreamError = {
-  ok: false;
-  status: 413 | 415 | 422 | 502;
-  error: string;
-};
-
 export type MediaStreamResult =
   | { ok: true; media: MediaDiskRecord }
-  | MediaStreamError;
+  | { ok: false; status: 413 | 415 | 422 | 502; error: string };
 
 let mediaWriteSeq = 0;
 
@@ -143,15 +137,23 @@ async function writeAll(fh: FileHandle, buf: Uint8Array, length: number): Promis
 function validateDataUrlHeader(
   body: unknown,
 ):
-  | { ok: true; mime: string; b64Start: number; b64End: number; expectedBytes: number }
+  | {
+      ok: true;
+      mime: string;
+      b64Start: number;
+      b64End: number;
+      expectedBytes: number;
+      maxMib: number;
+      maxBytes: number;
+    }
   | { ok: false; status: 413 | 415 | 422; error: string } {
   if (typeof body !== "string") {
     return { ok: false, status: 415, error: "unsupported media payload" };
   }
 
   const maxMib = getMaxMediaMib();
-  const maxBytes = getMaxMediaBytes();
-  const maxEncodedChars = getMaxEncodedBase64Chars();
+  const maxBytes = Math.floor(maxMib * MIB);
+  const maxEncodedChars = Math.ceil(maxBytes / 3) * 4;
 
   const headerProbe = body.slice(0, MAX_DATA_URL_HEADER_LEN);
   const commaIdx = headerProbe.indexOf(",");
@@ -202,7 +204,7 @@ function validateDataUrlHeader(
     return { ok: false, status: 413, error: `media exceeds the ${maxMib} MiB limit` };
   }
 
-  return { ok: true, mime, b64Start, b64End, expectedBytes };
+  return { ok: true, mime, b64Start, b64End, expectedBytes, maxMib, maxBytes };
 }
 
 /**
@@ -220,10 +222,8 @@ export async function streamMediaToDisk(
   const checked = validateDataUrlHeader(body);
   if (!checked.ok) return checked;
 
-  const { mime, b64Start, b64End, expectedBytes } = checked;
+  const { mime, b64Start, b64End, expectedBytes, maxBytes, maxMib } = checked;
   const rawBody = body as string;
-  const maxBytes = getMaxMediaBytes();
-  const maxMib = getMaxMediaMib();
 
   const sk = storeKey(network, "media", id);
   let result: MediaStreamResult = { ok: false, status: 502, error: "failed to persist media" };
@@ -412,6 +412,29 @@ async function tryReadBinAndMeta(
   }
 }
 
+async function findBinAndMeta(
+  entryPath: string,
+  canonical: { binPath: string; metaPath: string },
+): Promise<{ binPath: string; meta: MediaDiskMeta } | null> {
+  const candidates: Array<[string, string]> = [];
+  if (entryPath.endsWith(".bin")) {
+    candidates.push([entryPath, entryPath.slice(0, -4) + ".meta.json"]);
+  }
+  candidates.push([canonical.binPath, canonical.metaPath]);
+
+  for (const [binPath, metaPath] of candidates) {
+    const found = await tryReadBinAndMeta(binPath, metaPath);
+    if (found) return found;
+  }
+  return null;
+}
+
+function legacyJsonCandidates(entryPath: string, legacyJsonPath: string): string[] {
+  return [entryPath, legacyJsonPath].filter(
+    (p) => p.endsWith(".json") && !p.endsWith(".meta.json"),
+  );
+}
+
 /**
  * Inspect validated `.meta.json` + `.bin` pair on disk without loading binary
  * payload bytes into memory.
@@ -420,24 +443,11 @@ export async function getMediaDiskMeta(
   id: string,
   network: string = DEFAULT_NETWORK,
 ): Promise<(MediaDiskMeta & { binPath: string }) | null> {
-  const sk = storeKey(network, "media", id);
-  const entry = await getEntry(sk);
+  const entry = await getEntry(storeKey(network, "media", id));
   if (!entry) return null;
 
-  const canonical = mediaPathsFor(network, id);
-  const candidates: Array<[string, string]> = [];
-  if (entry.path.endsWith(".bin")) {
-    candidates.push([entry.path, entry.path.slice(0, -4) + ".meta.json"]);
-  }
-  candidates.push([canonical.binPath, canonical.metaPath]);
-
-  for (const [binPath, metaPath] of candidates) {
-    const found = await tryReadBinAndMeta(binPath, metaPath);
-    if (found) {
-      return { ...found.meta, binPath: found.binPath };
-    }
-  }
-  return null;
+  const found = await findBinAndMeta(entry.path, mediaPathsFor(network, id));
+  return found ? { ...found.meta, binPath: found.binPath } : null;
 }
 
 /**
@@ -453,17 +463,9 @@ export async function hasMediaOnDisk(
   if (!entry) return false;
 
   const canonical = mediaPathsFor(network, id);
-  if (entry.path.endsWith(".bin")) {
-    if (await tryReadBinAndMeta(entry.path, entry.path.slice(0, -4) + ".meta.json")) {
-      return true;
-    }
-  }
-  if (await tryReadBinAndMeta(canonical.binPath, canonical.metaPath)) {
-    return true;
-  }
+  if (await findBinAndMeta(entry.path, canonical)) return true;
 
-  for (const legacyPath of [entry.path, canonical.legacyJsonPath]) {
-    if (!legacyPath.endsWith(".json") || legacyPath.endsWith(".meta.json")) continue;
+  for (const legacyPath of legacyJsonCandidates(entry.path, canonical.legacyJsonPath)) {
     try {
       const st = await stat(legacyPath);
       if (st.isFile() && st.size > 0) return true;
@@ -488,20 +490,12 @@ export async function readMediaDiskEntry(
   const entry = await getEntry(sk);
   if (!entry) return null;
 
-  const maxBytes = getMaxMediaBytes();
   const maxMib = getMaxMediaMib();
+  const maxBytes = Math.floor(maxMib * MIB);
   const canonical = mediaPathsFor(network, id);
+  const found = await findBinAndMeta(entry.path, canonical);
 
-  const binCandidates: Array<[string, string]> = [];
-  if (entry.path.endsWith(".bin")) {
-    binCandidates.push([entry.path, entry.path.slice(0, -4) + ".meta.json"]);
-  }
-  binCandidates.push([canonical.binPath, canonical.metaPath]);
-
-  for (const [binPath, metaPath] of binCandidates) {
-    const found = await tryReadBinAndMeta(binPath, metaPath);
-    if (!found) continue;
-
+  if (found) {
     if (found.meta.byteLength > maxBytes) {
       return { ok: false, status: 413, error: `media exceeds the ${maxMib} MiB limit` };
     }
@@ -519,23 +513,19 @@ export async function readMediaDiskEntry(
       try {
         bytes = await readFile(found.binPath);
       } catch {
-        continue;
+        // Fall through to legacy check / removal if the file disappeared mid-read.
+        bytes = undefined;
       }
+      if (bytes) {
+        return { ok: true, media: { ...found.meta, binPath: found.binPath, bytes } };
+      }
+    } else {
+      return { ok: true, media: { ...found.meta, binPath: found.binPath } };
     }
-
-    return {
-      ok: true,
-      media: {
-        ...found.meta,
-        binPath: found.binPath,
-        ...(bytes ? { bytes } : {}),
-      },
-    };
   }
 
   // Legacy data-URL `.json` cache entry migration path.
-  for (const legacyPath of [entry.path, canonical.legacyJsonPath]) {
-    if (!legacyPath.endsWith(".json") || legacyPath.endsWith(".meta.json")) continue;
+  for (const legacyPath of legacyJsonCandidates(entry.path, canonical.legacyJsonPath)) {
     let legacyBody: string;
     try {
       legacyBody = await readFile(legacyPath, "utf8");
@@ -546,15 +536,8 @@ export async function readMediaDiskEntry(
     if (migrated.ok) {
       await unlink(legacyPath).catch(() => {});
       if (!opts?.loadInlineBytes && migrated.media.bytes) {
-        return {
-          ok: true,
-          media: {
-            mime: migrated.media.mime,
-            byteLength: migrated.media.byteLength,
-            sha256: migrated.media.sha256,
-            binPath: migrated.media.binPath,
-          },
-        };
+        const { bytes: _discard, ...diskOnly } = migrated.media;
+        return { ok: true, media: diskOnly };
       }
     }
     return migrated;

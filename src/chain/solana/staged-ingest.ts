@@ -61,10 +61,8 @@ export interface SignatureStatusLike {
   confirmationStatus?: string | null;
 }
 
-export interface ConfirmedSignatureInfoLike {
+export interface ConfirmedSignatureInfoLike extends SignatureStatusLike {
   signature: string;
-  err: unknown;
-  confirmationStatus?: string | null;
 }
 
 export interface StagedIngestRpc {
@@ -95,11 +93,9 @@ export interface StagedMediaResult {
   cleanup: () => Promise<void>;
 }
 
-export type StagedVerifyFailureKind = "malformed" | "tampered" | "mismatch" | "unlanded";
-
 export class StagedVerifyError extends Error {
-  readonly kind: StagedVerifyFailureKind;
-  constructor(kind: StagedVerifyFailureKind, message: string) {
+  readonly kind: "malformed" | "tampered" | "mismatch" | "unlanded";
+  constructor(kind: "malformed" | "tampered" | "mismatch" | "unlanded", message: string) {
     super(message);
     this.name = "StagedVerifyError";
     this.kind = kind;

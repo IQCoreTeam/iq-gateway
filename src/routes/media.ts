@@ -33,13 +33,12 @@ export type MediaChain = {
   readStagedMedia?: (id: string, priority?: Priority) => Promise<StagedMediaResult | null>;
 };
 
-export type MediaEntry = MediaDiskRecord;
-
-type MediaLoadError = { ok: false; status: 400 | 404 | 413 | 415 | 422 | 502; error: string };
-type MediaLoadResult = { ok: true; media: MediaEntry; diskWrite?: Promise<void> } | MediaLoadError;
+type MediaLoadResult =
+  | { ok: true; media: MediaDiskRecord }
+  | { ok: false; status: 400 | 404 | 413 | 415 | 422 | 502; error: string };
 
 // Only holds small media (<= 8 MiB) in RAM. Larger files stream directly from disk.
-export const mediaCache = new MemoryCache<MediaEntry>(16);
+export const mediaCache = new MemoryCache<MediaDiskRecord>(16);
 // Remember permanent 415 refusals so bad inscriptions are not rebuilt per request.
 const refused = new MemoryCache<string>(2000);
 const inflight = new Map<string, Promise<MediaLoadResult>>();
@@ -84,7 +83,7 @@ function mediaKey(network: string, id: string): string {
   return `${network}:media:${id}`;
 }
 
-function maybeCacheSmallMedia(key: string, media: MediaEntry): void {
+function maybeCacheSmallMedia(key: string, media: MediaDiskRecord): void {
   if (media.byteLength <= INLINE_MEDIA_MAX_BYTES && media.bytes) {
     mediaCache.set(key, media, TTL.META_IMMUTABLE);
   }
@@ -95,6 +94,15 @@ function recordRefusal(key: string, result: MediaLoadResult): MediaLoadResult {
     refused.set(key, result.error, TTL.META_IMMUTABLE);
   }
   return result;
+}
+
+function getValidCachedMedia(key: string): MediaLoadResult | null {
+  const cached = mediaCache.get(key);
+  if (!cached) return null;
+  if (cached.byteLength > getMaxMediaBytes()) {
+    return { ok: false, status: 413, error: `media exceeds the ${getMaxMediaMib()} MiB limit` };
+  }
+  return { ok: true, media: cached };
 }
 
 function fetchMediaFromChain(
@@ -153,13 +161,8 @@ export async function loadMedia(
   const no = refused.get(key);
   if (no) return { ok: false, status: 415, error: no };
 
-  const cached = mediaCache.get(key);
-  if (cached) {
-    if (cached.byteLength > getMaxMediaBytes()) {
-      return { ok: false, status: 413, error: `media exceeds the ${getMaxMediaMib()} MiB limit` };
-    }
-    return { ok: true, media: cached };
-  }
+  const cached = getValidCachedMedia(key);
+  if (cached) return cached;
 
   const active = inflight.get(key);
   if (active) return active;
@@ -174,13 +177,8 @@ export async function loadMedia(
     return { ok: true, media: stored.media };
   }
 
-  const hit = mediaCache.get(key);
-  if (hit) {
-    if (hit.byteLength > getMaxMediaBytes()) {
-      return { ok: false, status: 413, error: `media exceeds the ${getMaxMediaMib()} MiB limit` };
-    }
-    return { ok: true, media: hit };
-  }
+  const hit = getValidCachedMedia(key);
+  if (hit) return hit;
 
   return fetchMediaFromChain(id, chain, key, priority);
 }
@@ -225,7 +223,6 @@ async function runPrewarm(job: PrewarmJob): Promise<void> {
       console.warn(`[media:prewarm] skipped ${job.id.slice(0, 12)}... (${result.status}: ${result.error})`);
       return;
     }
-    if (result.diskWrite) await result.diskWrite;
     prewarmCounters.completed++;
   } catch (e) {
     prewarmCounters.failed++;
@@ -305,15 +302,7 @@ mediaRouter.get("/:id", async (c) => {
     });
   if (preparing.has(key)) return comeBack();
 
-  let result: MediaLoadResult | null = null;
-  const cached = mediaCache.get(key);
-  if (cached) {
-    if (cached.byteLength > getMaxMediaBytes()) {
-      result = { ok: false, status: 413, error: `media exceeds the ${getMaxMediaMib()} MiB limit` };
-    } else {
-      result = { ok: true, media: cached };
-    }
-  }
+  let result: MediaLoadResult | null = getValidCachedMedia(key);
   if (!result) {
     const active = inflight.get(key);
     if (active) {
