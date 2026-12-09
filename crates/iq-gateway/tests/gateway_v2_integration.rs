@@ -287,9 +287,10 @@ async fn spawn_harness(
         sse_max_per_table,
         sse_max_global,
         version: "2.0.0-test".to_string(),
+        ..GatewayConfig::default()
     };
 
-    let state = AppState::new(cfg)?;
+    let state = AppState::new(cfg).await?;
     let app = build_router(Arc::clone(&state));
     let gw_listener = TcpListener::bind("127.0.0.1:0").await?;
     let gw_addr = gw_listener.local_addr()?;

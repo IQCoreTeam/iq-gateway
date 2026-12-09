@@ -32,6 +32,10 @@ impl<T: Clone + Send + Sync + 'static> InflightFetches<T> {
         self.flights.lock().await.len()
     }
 
+    pub async fn is_active(&self, key: &str) -> bool {
+        self.flights.lock().await.contains_key(key)
+    }
+
     /// Executes `leader_fn` once per key while concurrent callers wait for the
     /// leader's result. Returns `(value, was_coalesced_waiter)`.
     pub async fn run<F, Fut>(&self, key: &str, leader_fn: F) -> (T, bool)

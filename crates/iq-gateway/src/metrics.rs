@@ -24,6 +24,19 @@ pub struct GatewayMetrics {
     pub sse_rejected_503_total: AtomicU64,
     pub verified_transitions_total: AtomicU64,
     pub total_request_duration_us: AtomicU64,
+    pub media_streamed_total: AtomicU64,
+    pub media_dedup_hits_total: AtomicU64,
+    pub staged_ingest_verified_total: AtomicU64,
+    pub staged_ingest_fallbacks_total: AtomicU64,
+    pub staged_ingest_rejected_total: AtomicU64,
+    pub prewarm_scheduled_total: AtomicU64,
+    pub prewarm_completed_total: AtomicU64,
+    pub prewarm_dropped_total: AtomicU64,
+    pub tpu_batches_total: AtomicU64,
+    pub tpu_txs_blasted_total: AtomicU64,
+    pub tpu_txs_rejected_total: AtomicU64,
+    pub tpu_txs_deduped_total: AtomicU64,
+    pub tpu_txs_staged_total: AtomicU64,
 }
 
 impl GatewayMetrics {
@@ -174,6 +187,84 @@ impl GatewayMetrics {
             "iq_gateway_http_duration_microseconds_total",
             "Cumulative HTTP request handling time in microseconds.",
             self.total_request_duration_us.load(Ordering::Relaxed),
+        );
+        push_counter(
+            &mut out,
+            "iq_gateway_media_streamed_total",
+            "Total media assets decoded via stream-to-disk.",
+            self.media_streamed_total.load(Ordering::Relaxed),
+        );
+        push_counter(
+            &mut out,
+            "iq_gateway_media_dedup_hits_total",
+            "Total SHA-256 content dedup index hits.",
+            self.media_dedup_hits_total.load(Ordering::Relaxed),
+        );
+        push_counter(
+            &mut out,
+            "iq_gateway_staged_ingest_verified_total",
+            "Total media ingests verified from staged raw transactions with zero getTransaction chunk reads.",
+            self.staged_ingest_verified_total.load(Ordering::Relaxed),
+        );
+        push_counter(
+            &mut out,
+            "iq_gateway_staged_ingest_fallbacks_total",
+            "Total staged ingest attempts that fell back to normal chain reads.",
+            self.staged_ingest_fallbacks_total.load(Ordering::Relaxed),
+        );
+        push_counter(
+            &mut out,
+            "iq_gateway_staged_ingest_rejected_total",
+            "Total staged ingest chunks rejected due to signature, allowlist, binding, or landing failures.",
+            self.staged_ingest_rejected_total.load(Ordering::Relaxed),
+        );
+        push_counter(
+            &mut out,
+            "iq_gateway_prewarm_scheduled_total",
+            "Total non-blocking media prewarm jobs scheduled from verified /notify.",
+            self.prewarm_scheduled_total.load(Ordering::Relaxed),
+        );
+        push_counter(
+            &mut out,
+            "iq_gateway_prewarm_completed_total",
+            "Total non-blocking media prewarm jobs completed.",
+            self.prewarm_completed_total.load(Ordering::Relaxed),
+        );
+        push_counter(
+            &mut out,
+            "iq_gateway_prewarm_dropped_total",
+            "Total media prewarm jobs dropped when the bounded queue was full.",
+            self.prewarm_dropped_total.load(Ordering::Relaxed),
+        );
+        push_counter(
+            &mut out,
+            "iq_gateway_tpu_batches_total",
+            "Total in-process TPU QUIC batches processed.",
+            self.tpu_batches_total.load(Ordering::Relaxed),
+        );
+        push_counter(
+            &mut out,
+            "iq_gateway_tpu_txs_blasted_total",
+            "Total IQLabs transactions dispatched over in-process TPU QUIC.",
+            self.tpu_txs_blasted_total.load(Ordering::Relaxed),
+        );
+        push_counter(
+            &mut out,
+            "iq_gateway_tpu_txs_rejected_total",
+            "Total transactions rejected by the in-process IQLabs allowlist/Ed25519 filter.",
+            self.tpu_txs_rejected_total.load(Ordering::Relaxed),
+        );
+        push_counter(
+            &mut out,
+            "iq_gateway_tpu_txs_deduped_total",
+            "Total duplicate transactions suppressed by RecentSigDedup.",
+            self.tpu_txs_deduped_total.load(Ordering::Relaxed),
+        );
+        push_counter(
+            &mut out,
+            "iq_gateway_tpu_txs_staged_total",
+            "Total verified post_chunk raw transactions staged atomically to disk.",
+            self.tpu_txs_staged_total.load(Ordering::Relaxed),
         );
         out
     }
