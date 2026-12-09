@@ -30,6 +30,7 @@ export const openapiSpec = {
     { name: "cache", description: "Disk-cache snapshot and explorer APIs" },
     { name: "system", description: "Health, version" },
   ],
+  components: { securitySchemes: { adminBearer: { type: "http", scheme: "bearer" } } },
   paths: {
     "/table/{dbRootId}/{tableName}/rows": {
       get: {
@@ -203,8 +204,20 @@ export const openapiSpec = {
         responses: { 200: { description: "ok" }, 400: { description: "Invalid filter/cursor" } },
       },
     },
-    "/cache/snapshot": { get: { tags: ["cache"], summary: "Streamed tar.gz of full cache", responses: { 200: { description: "tar.gz stream" } } } },
-
+    "/cache/snapshot": {
+      get: {
+        tags: ["cache"],
+        summary: "Download a tar.gz of the entire cache",
+        description: "Operators can use the snapshot to warm another gateway's disk cache. The download requires the peer's admin bearer token.",
+        security: [{ adminBearer: [] }],
+        responses: {
+          200: { description: "tar.gz stream" },
+          403: { description: "Missing or invalid admin bearer token" },
+          429: { description: "A snapshot is already in progress" },
+          503: { description: "Consistent database snapshot unavailable" },
+        },
+      },
+    },
     "/health": { get: { tags: ["system"], summary: "Health + cache + RPC metrics", responses: { 200: { description: "ok" } } } },
     "/version": { get: { tags: ["system"], summary: "Gateway version", responses: { 200: { description: "{ version }" } } } },
   },

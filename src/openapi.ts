@@ -34,6 +34,7 @@ export const openapiSpec = {
     { name: "search", description: "Full-text catalog search over indexed on-chain data" },
     { name: "system", description: "Health checks, cache stats, version" },
   ],
+  components: { securitySchemes: { adminBearer: { type: "http", scheme: "bearer" } } },
   paths: {
     "/table/{tablePda}/rows": {
       get: {
@@ -477,8 +478,14 @@ export const openapiSpec = {
       get: {
         tags: ["cache"],
         summary: "Download a tar.gz of the entire cache",
-        description: "Public. tar.gz of CACHE_DIR with a VACUUM-INTO consistent cache.db. Operators warming a cold gateway untar this into their CACHE_DIR before/while their gateway runs.",
-        responses: { 200: { description: "tar.gz stream" } },
+        description: "Operators can use the snapshot to warm another gateway's disk cache. The download requires the peer's admin bearer token.",
+        security: [{ adminBearer: [] }],
+        responses: {
+          200: { description: "tar.gz stream" },
+          403: { description: "Missing or invalid admin bearer token" },
+          429: { description: "A snapshot is already in progress" },
+          503: { description: "Consistent database snapshot unavailable" },
+        },
       },
     },
     "/cache/backup": {
