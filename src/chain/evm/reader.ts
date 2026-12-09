@@ -9,6 +9,7 @@ import { NetworkMode, NETWORKS, isNetworkMode } from "./networks";
 import { isAlchemyEnabled, alchemyRpcUrl } from "./alchemy";
 import { recordSignerSig } from "./signer-index";
 import { enqueueRpc, getQueueStats, type Priority } from "../rpc-queue";
+import { decodeCompactDataUrlPayload } from "../../media-encoding";
 import { evaluateReadOutcome, getEvmCodeInArgIndices } from "../../verified/chain";
 
 type Row = Record<string, unknown>;
@@ -60,7 +61,12 @@ export function generateETag(content: string | Buffer): string {
 
 export function decodeAssetData(data: string): Buffer {
   if (typeof data !== "string") return Buffer.from("");
-  if (data.startsWith("data:")) return Buffer.from(data.split(",")[1], "base64");
+  if (data.startsWith("data:")) {
+    const compact = decodeCompactDataUrlPayload(data);
+    if (compact) return compact;
+    const comma = data.indexOf(",");
+    return Buffer.from(comma >= 0 ? data.slice(comma + 1) : "", "base64");
+  }
   if (data.startsWith("0x")) {
     try { return Buffer.from(data.slice(2), "hex"); } catch {}
   }
@@ -343,7 +349,7 @@ export function createEvmReader(network: NetworkMode, rpcOverride?: string) {
       });
     },
 
-    readSingleRow(txHash: string, table?: EvmTableTarget): Promise<Row | null> {
+    readSingleRow(txHash: string, table?: EvmTableTarget, priority: Priority = "interactive"): Promise<Row | null> {
       return withRetry(async (activeProvider) => {
         const tx = await activeProvider.getTransaction(txHash);
         if (!tx) return null;
@@ -420,7 +426,7 @@ export function createEvmReader(network: NetworkMode, rpcOverride?: string) {
           : await iqlabs.reader.readSendCodeChain(onChainPath);
         evaluateReadOutcome("evm", "ok", { evmFn: parsed.name });
         return formatRow(txHash, data, null, signer, blockTime, blockNumber, network);
-      });
+      }, 2, priority);
     },
 
     getNativeBalance(address: string): Promise<{ wei: bigint; formatted: string }> {
@@ -470,7 +476,7 @@ export function readConnection(d: string, a: string, b: string) { return _defaul
 export function getTablelistFromRoot(d: string) { return _default.getTablelistFromRoot(d); }
 export function fetchTableMeta(d: string, t: string) { return _default.fetchTableMeta(d, t); }
 export function readTableRows(d: string, t: string, o?: { limit?: number }) { return _default.readTableRows(d, t, o); }
-export function readSingleRow(txHash: string, table?: EvmTableTarget) { return _default.readSingleRow(txHash, table); }
+export function readSingleRow(txHash: string, table?: EvmTableTarget, priority?: Priority) { return _default.readSingleRow(txHash, table, priority); }
 export function getNativeBalance(address: string) { return _default.getNativeBalance(address); }
 
 export { iqlabs };

@@ -1,6 +1,5 @@
 import { PublicKey, type VersionedTransactionResponse } from "@solana/web3.js";
-import { BorshInstructionCoder } from "@coral-xyz/anchor";
-import iqlabs, { contract } from "@iqlabs-official/solana-sdk";
+import iqlabs from "@iqlabs-official/solana-sdk";
 import { createHash } from "node:crypto";
 import bs58 from "bs58";
 import {
@@ -12,8 +11,20 @@ import {
 import { getQueueConfig, type Priority } from "../rpc-queue";
 import { getSolanaRpcPool, withSolanaRpc } from "./rpc-pool";
 import { recordSignerSig } from "./signer-index";
+import {
+  CODE_IN_INSTRUCTION_NAMES,
+  IQLABS_PROGRAM_ID,
+  collectAccountKeys,
+  getStagedChunkDir,
+  instructionCoder,
+  tryReadVerifiedStagedMedia,
+  type StagedMediaResult,
+} from "./staged-ingest";
+import { decodeCompactDataUrlPayload } from "../../media-encoding";
 import { isSolanaId } from "../../utils";
 import { evaluateReadOutcome } from "../../verified/chain";
+
+export { collectAccountKeys };
 
 iqlabs.setRpcUrl(getSolanaRpcPool().getPrimaryUrl());
 const assetReadRps =
@@ -82,7 +93,10 @@ export function decodeAssetData(data: string, metadata?: string): Buffer {
     return decoded;
   }
   if (data.startsWith("data:")) {
-    return Buffer.from(data.split(",")[1], "base64");
+    const compact = decodeCompactDataUrlPayload(data);
+    if (compact) return compact;
+    const comma = data.indexOf(",");
+    return Buffer.from(comma >= 0 ? data.slice(comma + 1) : "", "base64");
   }
   if (/^[A-Za-z0-9+/=]+$/.test(data.slice(0, 100)) && data.length > 100) {
     return Buffer.from(data, "base64");
@@ -99,38 +113,6 @@ export function detectImageType(buf: Buffer): string | null {
   const head = buf.subarray(0, 256).toString("utf8").replace(/^\uFEFF/, "").trimStart();
   if (/^<(\?xml|svg[\s>])/i.test(head) && /<svg[\s>]/i.test(head)) return "image/svg+xml";
   return null;
-}
-
-function toBase58Key(k: any): string {
-  if (typeof k === "string") return k;
-  if (k && typeof k.toBase58 === "function") return k.toBase58();
-  if (k?.pubkey) return toBase58Key(k.pubkey);
-  return String(k ?? "");
-}
-
-/** Collect all static + ALT loaded account keys from a web3.js or raw JSON tx
- *  without ever crashing on versioned v0/v1 transactions using ALTs. */
-export function collectAccountKeys(tx: any): string[] {
-  const msg = tx?.transaction?.message;
-  if (!msg) return [];
-  if (typeof msg.getAccountKeys === "function") {
-    try {
-      const keys = msg.getAccountKeys({ accountKeysFromLookups: tx.meta?.loadedAddresses });
-      const out: string[] = [];
-      for (let i = 0; i < keys.length; i++) {
-        const k = keys.get(i);
-        if (k) out.push(k.toBase58());
-      }
-      if (out.length > 0) return out;
-    } catch {
-      // Fallback to static + loadedAddresses below when lookups are absent
-    }
-  }
-  const baseKeys: any[] = msg.staticAccountKeys ?? msg.accountKeys ?? [];
-  const out = baseKeys.map(toBase58Key).filter(Boolean);
-  for (const k of tx.meta?.loadedAddresses?.writable ?? []) out.push(toBase58Key(k));
-  for (const k of tx.meta?.loadedAddresses?.readonly ?? []) out.push(toBase58Key(k));
-  return out;
 }
 
 function isTxFailed(tx: any): boolean {
@@ -285,6 +267,44 @@ export async function readOuterNotifyTx(txSig: string): Promise<
   });
 }
 
+export async function readStagedMedia(
+  srcSig: string,
+  priority: Priority = "interactive",
+): Promise<StagedMediaResult | null> {
+  if (!getStagedChunkDir()) return null;
+  return tryReadVerifiedStagedMedia(
+    srcSig,
+    {
+      getTransaction: (sig, p) =>
+        withRetry(
+          (conn) => conn.getTransaction(sig, { maxSupportedTransactionVersion: 1, commitment: "confirmed" }),
+          p ?? priority,
+        ),
+      getSignaturesForAddress: (address, options, p) =>
+        withRetry(
+          (conn) =>
+            conn.getSignaturesForAddress(
+              new PublicKey(address),
+              {
+                limit: options?.limit ?? 1000,
+                ...(options?.before ? { before: options.before } : {}),
+              },
+              "confirmed",
+            ),
+          p ?? priority,
+        ),
+      getSignatureStatuses: async (sigs, p) => {
+        const res = await withRetry(
+          (conn) => conn.getSignatureStatuses(sigs, { searchTransactionHistory: true }),
+          p ?? priority,
+        );
+        return res.value;
+      },
+    },
+    priority,
+  );
+}
+
 export async function readSingleRow(
   sig: string,
   preloaded?: {
@@ -293,6 +313,7 @@ export async function readSingleRow(
     onChainPath?: string;
     tx?: VersionedTransactionResponse;
   },
+  priority: Priority = "interactive",
 ): Promise<Record<string, unknown> | null> {
   return withRetry(async (conn) => {
     try {
@@ -340,20 +361,10 @@ export async function readSingleRow(
       evaluateReadOutcome("solana", "transient");
       throw err;
     }
-  });
+  }, priority);
 }
 
 // Decode code_in instructions from raw Helius batch JSON (no web3.js class methods).
-
-const PROGRAM_ID_B58 = "9KLLchQVJpGkw4jPuUmnvqESdR7mtNCYr3qS4iQLabs";
-const instructionCoder = new BorshInstructionCoder(contract.IQ_IDL);
-const CODE_IN_NAMES = new Set([
-  "user_inventory_code_in",
-  "user_inventory_code_in_for_free",
-  "db_code_in",
-  "db_instruction_code_in",
-  "wallet_connection_code_in",
-]);
 
 export function decodeRawTxRow(
   sig: string,
@@ -371,14 +382,14 @@ export function decodeRawTxRow(
     msg.instructions ?? msg.compiledInstructions ?? [];
 
   for (const ix of ixs) {
-    if (accountKeys[ix.programIdIndex] !== PROGRAM_ID_B58) continue;
+    if (accountKeys[ix.programIdIndex] !== IQLABS_PROGRAM_ID) continue;
     let decoded: ReturnType<typeof instructionCoder.decode> = null;
     try {
       decoded = instructionCoder.decode(Buffer.from(bs58.decode(ix.data)));
     } catch {
       continue;
     }
-    if (!decoded || !CODE_IN_NAMES.has(decoded.name)) continue;
+    if (!decoded || !CODE_IN_INSTRUCTION_NAMES.has(decoded.name)) continue;
 
     const d = decoded.data as { on_chain_path?: string; metadata?: string };
     const onChainPath = d.on_chain_path ?? "";
@@ -497,12 +508,14 @@ export async function readMultipleRows(
   return results;
 }
 
-export interface CodeInRecord { kind?: string; body?: string; who?: string; [k: string]: unknown; }
+export interface CodeInRecord { kind?: string; body?: string; who?: string; src?: string; poster?: string; [k: string]: unknown; }
 export function parseRecord(buf: Buffer): CodeInRecord | null {
   if (!/^\s*\{/.test(buf.subarray(0, 64).toString("utf8"))) return null;
   try {
     const o = JSON.parse(buf.toString("utf8"));
-    if (o && typeof o === "object" && ("kind" in o || "body" in o || "who" in o)) return o as CodeInRecord;
+    if (o && typeof o === "object" && ("kind" in o || "body" in o || "who" in o || ("src" in o && "poster" in o))) {
+      return o as CodeInRecord;
+    }
   } catch { /* not a record */ }
   return null;
 }

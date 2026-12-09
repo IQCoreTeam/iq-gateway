@@ -202,10 +202,10 @@ export const openapiSpec = {
       },
     },
     "/media/{sig}": {
-      get: { tags: ["assets"], summary: "Passive image/audio/video bytes from an inscription row",
-        description: "Accepts base64 data URLs in body/data. Up to 8 MiB encoded. Rejects HTML, SVG and external URLs. Supports a single byte Range.",
+      get: { tags: ["assets"], summary: "Passive image/audio/video/HLS bytes from an inscription row",
+        description: "Accepts base64, z85, or base128 data URLs in body/data. Up to IQ_MAX_MEDIA_MIB (default 100 MiB, max 1024 MiB) of decoded media, streamed to disk with zero-copy Range support, RFC 9530 Repr-Digest/Content-Digest, and X-IQ-Digest headers. Rejects HTML, SVG and external URLs.",
         parameters: [sig, { name: "Range", in: "header", schema: { type: "string" } }],
-        responses: { 200: { description: "Media bytes" }, 206: { description: "Partial media" }, 400: { description: "Invalid signature" }, 404: { description: "Missing inscription" }, 413: { description: "Too large" }, 415: { description: "Unsupported media" }, 416: { description: "Invalid range" }, 422: { description: "Invalid encoding" }, 502: { description: "Chain read failed" } } },
+        responses: { 200: { description: "Media bytes" }, 206: { description: "Partial media" }, 400: { description: "Invalid signature" }, 404: { description: "Missing inscription" }, 413: { description: "Too large" }, 415: { description: "Unsupported media" }, 416: { description: "Invalid range" }, 422: { description: "Invalid encoding" }, 451: { description: "Moderated content" }, 502: { description: "Chain read failed" } } },
     },
     "/data/{sig}": {
       get: {
@@ -605,6 +605,60 @@ export const openapiSpec = {
         responses: {
           302: { description: "Redirect to /site/<sig>/<path>" },
           404: { description: "No IQ record on the domain" },
+        },
+      },
+    },
+    "/dedup/{sha256}": {
+      get: {
+        tags: ["assets"],
+        summary: "Content-addressed SHA-256 deduplication lookup",
+        description:
+          "Read-only lookup in the verified media content_dedup SQLite index so uploaders can skip duplicate inscriptions.",
+        parameters: [
+          {
+            name: "sha256",
+            in: "path",
+            required: true,
+            schema: { type: "string", pattern: "^[0-9a-fA-F]{64}$" },
+            description: "64-character hexadecimal SHA-256 digest of the raw media bytes",
+          },
+          {
+            name: "network",
+            in: "query",
+            required: false,
+            schema: { type: "string" },
+            description: "Optional network filter (e.g. solana, sepolia, monad)",
+          },
+        ],
+        responses: {
+          200: { description: "`{ found: true, txSig, mime, byteLength, sha256, network, indexedAt }`" },
+          400: { description: "Invalid sha256 hex" },
+          404: { description: "`{ found: false }`" },
+        },
+      },
+    },
+    "/tpu/blast": {
+      post: {
+        tags: ["system"],
+        summary: "Opt-in TPU sidecar blast proxy (requires IQ_TPU_RELAY_URL)",
+        responses: {
+          200: { description: "Upstream relay response" },
+          413: { description: "Body exceeds 4 MiB cap" },
+          415: { description: "Unsupported Content-Type" },
+          501: { description: "TPU relay not configured" },
+          502: { description: "Upstream relay error" },
+          504: { description: "Upstream relay timeout" },
+        },
+      },
+    },
+    "/tpu/health": {
+      get: {
+        tags: ["system"],
+        summary: "Opt-in TPU sidecar health proxy",
+        responses: {
+          200: { description: "Relay health or `{ ok: false, configured: false }`" },
+          502: { description: "Upstream relay error" },
+          504: { description: "Upstream relay timeout" },
         },
       },
     },

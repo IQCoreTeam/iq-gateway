@@ -1,0 +1,45 @@
+import { Hono } from "hono";
+import { lookupDedupEntry, normalizeSha256Hex } from "../cache/dedup-index";
+import { getBlockedContent } from "../cache/moderation";
+
+const BASE_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "X-Content-Type-Options": "nosniff",
+} as const;
+
+export const dedupRouter = new Hono();
+
+dedupRouter.get("/:sha256", async (c) => {
+  const sha256 = normalizeSha256Hex(c.req.param("sha256"));
+  if (!sha256) {
+    return c.json(
+      { error: "invalid sha256 hex (expected 64 hexadecimal characters)" },
+      400,
+      { ...BASE_HEADERS, "Cache-Control": "no-store" },
+    );
+  }
+
+  const network = c.req.query("network")?.trim() || undefined;
+  const entry = await lookupDedupEntry(sha256, network);
+  if (!entry || (await getBlockedContent(entry.txSig))) {
+    return c.json(
+      { found: false },
+      404,
+      { ...BASE_HEADERS, "Cache-Control": "no-store" },
+    );
+  }
+
+  return c.json(
+    {
+      found: true,
+      txSig: entry.txSig,
+      mime: entry.mime,
+      byteLength: entry.byteLength,
+      sha256: entry.sha256,
+      network: entry.network,
+      indexedAt: entry.indexedAt,
+    },
+    200,
+    { ...BASE_HEADERS, "Cache-Control": "public, max-age=31536000, immutable" },
+  );
+});

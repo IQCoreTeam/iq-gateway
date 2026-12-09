@@ -1,15 +1,27 @@
 # Inscription media
 
 `GET /media/:transactionId?network=solana` reconstructs a row through the existing
-chain reader and returns its embedded base64 image, audio or video. EVM requests
-use the same route with the configured network name and a transaction hash.
-The route supports `Range` and returns the original media MIME type.
+chain reader and returns its embedded image, audio, video, or passive HLS media.
+EVM requests use the same route with the configured network name and a transaction
+hash. The route supports zero-copy disk-backed `Range` (`206`/`416`), RFC 9530
+`Repr-Digest` / `Content-Digest`, `X-IQ-Digest`, and SQLite `GET /dedup/:sha256`.
 
-The row must contain a `body` or `data` string in `data:<mime>;base64,<bytes>` form.
-External URLs, HTML, SVG and executable formats are not served. The limit is
-8 MiB of encoded content. A bounded in-memory cache avoids reconstructing the
-same inscription on every range request. Missing, invalid and unreadable rows
-produce explicit errors; this endpoint never fetches a URL found inside a row.
+The row must contain a `body` or `data` string in `data:<mime>;<encoding>,<bytes>`
+form, where `<encoding>` is one of:
+
+- `base64` (+33.33% over raw bytes): legacy universal default.
+- `z85` (+25.00% over raw bytes, -6.25% vs base64): printable ASCII with zero JSON
+  escaping, safe inside JSON table rows (`writeRow`) and inline metadata.
+- `base128` (+14.29% over raw bytes, -14.29% vs base64): 7-bit ASCII (`0x00..0x7F`,
+  MSB-first packing, 7 bytes per 8 characters), valid single-byte UTF-8 across deployed
+  Solana and EVM string chunk instructions with zero contract or SDK changes.
+
+External URLs, HTML, SVG and executable formats are not served. The limit defaults to
+100 MiB of decoded media (`IQ_MAX_MEDIA_MIB`, configurable up to 1024 MiB). Payloads
+stream directly to atomic `.bin` + `.meta.json` disk cache files in 64 KiB windows,
+keeping only small files (<= 8 MiB) in RAM while larger media streams zero-copy via
+`Bun.file().slice()`. Missing, invalid and unreadable rows produce explicit errors;
+this endpoint never fetches a URL found inside a row.
 
 ## Local verification
 

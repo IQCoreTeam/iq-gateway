@@ -14,6 +14,9 @@ export const VERIFIABILITY_EXPOSE_HEADERS = [
   "X-IQ-Chain",
   "X-IQ-Slot",
   "X-IQ-Resolved-TTL",
+  "Content-Range",
+  "Content-Length",
+  "Accept-Ranges",
   "Server-Timing",
   "Signature",
   "Signature-Input",
@@ -77,8 +80,10 @@ function getSigningKey(): KeyObject | null {
 }
 
 export interface VerifiabilityOptions {
-  /** Full representation bytes (used for ETag, X-IQ-Digest, and Repr-Digest). */
-  body: Buffer | Uint8Array | string;
+  /** Full representation bytes (used when sha256Hex is not precomputed). */
+  body?: Buffer | Uint8Array | string;
+  /** Precomputed 64-hex SHA-256 of the full representation (zero-copy disk streaming). */
+  sha256Hex?: string;
   /** Optional partial slice bytes when status is 206 (used for Content-Digest if provided). */
   partialBody?: Buffer | Uint8Array;
   resolvedId: string;
@@ -91,12 +96,23 @@ export interface VerifiabilityOptions {
 }
 
 export function buildVerifiabilityHeaders(opts: VerifiabilityOptions): Record<string, string> {
-  const fullDigest = sha256Bytes(opts.body);
-  const fullHex = fullDigest.toString("hex");
-  const fullB64 = fullDigest.toString("base64");
+  let fullHex: string;
+  let fullB64: string;
+  if (opts.sha256Hex) {
+    fullHex = opts.sha256Hex.toLowerCase();
+    fullB64 = Buffer.from(fullHex, "hex").toString("base64");
+  } else {
+    const fullDigest = sha256Bytes(opts.body ?? "");
+    fullHex = fullDigest.toString("hex");
+    fullB64 = fullDigest.toString("base64");
+  }
+
+  const status = opts.status ?? (opts.isPartial ? 206 : 200);
+  const isFullOk = !opts.isPartial && status === 200;
+  const reprDigest = `sha-256=:${fullB64}:`;
 
   const headers: Record<string, string> = {
-    "X-IQ-Digest": `sha256=${fullHex}`,
+    "Repr-Digest": reprDigest,
     "X-IQ-Resolved-Id": opts.resolvedId,
     "X-IQ-Verified": "true",
     "X-IQ-Chain": opts.chain,
@@ -107,14 +123,14 @@ export function buildVerifiabilityHeaders(opts: VerifiabilityOptions): Record<st
     headers["ETag"] = `"sha256-${fullHex}"`;
   }
 
-  if (opts.isPartial) {
-    // RFC 9530: Repr-Digest carries the full representation digest on 206 Partial Content.
-    headers["Repr-Digest"] = `sha-256=:${fullB64}:`;
-    if (opts.partialBody) {
-      headers["Content-Digest"] = `sha-256=:${sha256Base64(opts.partialBody)}:`;
-    }
-  } else {
-    headers["Content-Digest"] = `sha-256=:${fullB64}:`;
+  // Per RFC 9530 Section 3, Repr-Digest applies to 200/206/416 while
+  // Content-Digest and X-IQ-Digest cover the full transmitted message body on
+  // 200 OK (avoiding false digest_mismatch quarantines on zero-copy 206 slices).
+  if (isFullOk) {
+    headers["Content-Digest"] = reprDigest;
+    headers["X-IQ-Digest"] = `sha256=${fullHex}`;
+  } else if (opts.isPartial && opts.partialBody) {
+    headers["Content-Digest"] = `sha-256=:${sha256Base64(opts.partialBody)}:`;
   }
 
   if (typeof opts.slot === "number" && Number.isSafeInteger(opts.slot) && opts.slot >= 0) {
@@ -132,9 +148,8 @@ export function buildVerifiabilityHeaders(opts: VerifiabilityOptions): Record<st
   if (signingKey) {
     const created = Math.floor(Date.now() / 1000);
     const keyid = process.env.GATEWAY_SIGNING_KEY_ID || "iq-gateway-ed25519";
-    const digestHeader = opts.isPartial ? "repr-digest" : "content-digest";
-    const digestVal = opts.isPartial ? headers["Repr-Digest"] : headers["Content-Digest"];
-    const status = opts.status ?? (opts.isPartial ? 206 : 200);
+    const digestHeader = isFullOk ? "content-digest" : "repr-digest";
+    const digestVal = isFullOk ? headers["Content-Digest"] : headers["Repr-Digest"];
     const sigParams = `("@status" "${digestHeader}" "x-iq-resolved-id");created=${created};keyid="${keyid}";alg="ed25519"`;
     const sigBase = [
       `"@status": ${status}`,

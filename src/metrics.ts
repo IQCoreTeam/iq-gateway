@@ -39,7 +39,10 @@ export function normalizeMetricRoute(path: string): string {
     case "collection":
     case "sns":
     case "ens":
+    case "dedup":
       return `/${head}/:id`;
+    case "tpu":
+      return segs.length >= 2 ? `/tpu/${segs[1]}` : "/tpu";
     case "table":
       return segs.length >= 3 ? `/table/:id/${segs[segs.length - 1]}` : "/table/:id";
     case "user":

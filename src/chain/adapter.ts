@@ -4,6 +4,8 @@
 // run chain-agnostically with zero copy-paste duplication.
 
 import type { AssetResult, Row } from "./types";
+import type { Priority } from "./rpc-queue";
+import type { StagedMediaResult } from "./solana/staged-ingest";
 import type { SolanaWrapper, EvmWrapper, ChainWrapper } from "./wrappers";
 import { buildSolanaWrapper } from "./wrappers";
 
@@ -16,7 +18,8 @@ export interface ChainAdapter {
   validateAddress(addr: string): boolean;
   explorerTxUrl(id: string): string;
   readAsset(id: string): Promise<AssetResult & Record<string, unknown>>;
-  readSingleRow(id: string, preloaded?: any): Promise<Row | null>;
+  readSingleRow(id: string, preloaded?: any, priority?: Priority): Promise<Row | null>;
+  readStagedMedia?(id: string, priority?: Priority): Promise<StagedMediaResult | null>;
   listUserAssets(address: string, limit?: number, before?: string): Promise<any[]>;
   listUserSessions?(address: string): Promise<any[]>;
   readUserState(address: string): Promise<any>;

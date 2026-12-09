@@ -4,13 +4,14 @@ import { PublicKey } from "@solana/web3.js";
 import { BorshAccountsCoder } from "@coral-xyz/anchor";
 import { createHash } from "node:crypto";
 import iqlabs from "@iqlabs-official/solana-sdk";
-import { fetchSignatureIndex, readRowsBySignatures, fetchRecentSignatures, readMultipleRows, readSingleRow, readOuterNotifyTx, getTableMetaCached } from "../chain/solana";
+import { fetchSignatureIndex, readRowsBySignatures, fetchRecentSignatures, readMultipleRows, readSingleRow, readStagedMedia, readOuterNotifyTx, getTableMetaCached } from "../chain/solana";
 import { withSolanaRpc } from "../chain/solana/rpc-pool";
 import { MemoryCache, TTL, getDiskCache, setDiskCache, deleteDiskCache, deduped } from "../cache";
 import { ingestRow } from "../cache/catalog-ingest";
 import { invalidateUserAssets } from "./user";
+import { prewarmMedia, type MediaChain } from "./media";
 import { sseHub } from "./sse-hub";
-import { isValidPublicKey, isFreshParam, readJsonBodyWithLimit } from "../utils";
+import { isValidPublicKey, isValidSolanaSignature, isFreshParam, readJsonBodyWithLimit } from "../utils";
 import { evaluateNotifyProof } from "../verified/ingest";
 
 export const tableRouter = new Hono();
@@ -470,6 +471,12 @@ async function backgroundRefresh(
   console.log(`[rows:bg] ${tablePda.slice(0,8)} +${newRows.length} rows`);
 }
 
+// Head page catch-up, out of band and throttled to one pass per 30s per key.
+function refreshHead(tablePda: string, key: string, limit: number, ttl: number): void {
+  if (!shouldRefresh(key)) return;
+  deduped(inflight, rowsInflightKey("refresh", key), () => backgroundRefresh(tablePda, key, limit, ttl)).catch(() => {});
+}
+
 tableRouter.get("/:tablePda/rows", async (c) => {
   const tablePda = c.req.param("tablePda");
   const limit = Math.min(Number(c.req.query("limit")) || 50, 100);
@@ -488,10 +495,7 @@ tableRouter.get("/:tablePda/rows", async (c) => {
     // Memory cache hit
     const mem = rowsCache.get(key);
     if (mem) {
-      // Head page: throttled background refresh (max once per 30s per key)
-      if (isHead && shouldRefresh(key)) {
-        deduped(inflight, rowsInflightKey("refresh", key), () => backgroundRefresh(tablePda, key, limit, ttl)).catch(() => {});
-      }
+      if (isHead) refreshHead(tablePda, key, limit, ttl);
       return respondWithEtag(c, { ...JSON.parse(mem.json), cached: true }, etagFor(mem.json));
     }
 
@@ -502,6 +506,9 @@ tableRouter.get("/:tablePda/rows", async (c) => {
       if (entry) {
         rowsCache.set(key, entry, ttl);
         if (isHead && entry.rows) lazyIngestRows(tablePda, entry.rows);
+        // A client polling at or past the memory TTL only ever lands here, so
+        // the promoted page must catch up too or it never sees a new row.
+        if (isHead) refreshHead(tablePda, key, limit, ttl);
         return respondWithEtag(c, { ...JSON.parse(entry.json), cached: true }, etagFor(entry.json));
       }
     }
@@ -977,6 +984,27 @@ tableRouter.get("/:tablePda/slice", async (c) => {
 // (100), the max (500), and the common small pages.
 const THREADS_NOTIFY_LIMITS = [100, 500, 50, 20, 10, 5];
 
+// Delegate through live module bindings so test mocks of chain/solana stay wired.
+const solanaMediaChain: MediaChain = {
+  kind: "solana",
+  network: "solana",
+  readSingleRow: (id, preloaded, priority) => readSingleRow(id, preloaded, priority),
+  readStagedMedia: (id, priority) => readStagedMedia(id, priority),
+};
+
+// Extract the media tx signature from a chain-verified SolTube/media row.
+function mediaPrewarmSrc(row: Row, txSig: string): string | null {
+  const src = row.src;
+  if (typeof src !== "string" || src === txSig || !isValidSolanaSignature(src)) return null;
+  const isMediaRow =
+    typeof row.poster === "string" ||
+    (typeof row.dur === "number" && Number.isFinite(row.dur)) ||
+    (typeof row.res === "number" && Number.isFinite(row.res)) ||
+    typeof row.res === "string" ||
+    (typeof row.size === "number" && Number.isFinite(row.size));
+  return isMediaRow ? src : null;
+}
+
 tableRouter.post("/:tablePda/notify", async (c) => {
   const tablePda = c.req.param("tablePda");
   const parsedBody = await readJsonBodyWithLimit<{ txSignature?: unknown; signer?: unknown }>(c.req.raw);
@@ -1129,6 +1157,17 @@ tableRouter.post("/:tablePda/notify", async (c) => {
       console.warn("[catalog] ingestRow failed:", e instanceof Error ? e.message : e);
     }
   })();
+
+  // Fire-and-forget media prewarm for chain-verified SolTube/media rows so the
+  // first GET /media/:id serves from disk cache instead of assembling chunks cold.
+  const mediaSrc = mediaPrewarmSrc(row, txSig);
+  if (mediaSrc) {
+    try {
+      prewarmMedia(mediaSrc, solanaMediaChain);
+    } catch (e) {
+      console.warn("[notify] media prewarm trigger failed:", e instanceof Error ? e.message : e);
+    }
+  }
 
   console.log(`[notify] ${tablePda.slice(0, 12)}… tx:${txSig.slice(0, 12)}… injected`);
   return c.json({ ok: true, cached: true });

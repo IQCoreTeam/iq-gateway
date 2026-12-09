@@ -173,6 +173,13 @@ export async function touchEntry(key: string): Promise<void> {
   database.run("UPDATE cache_entries SET last_accessed = ? WHERE key = ?", [now, key]);
 }
 
+async function unlinkWithMeta(filePath: string): Promise<void> {
+  await unlink(filePath).catch(() => {});
+  if (filePath.endsWith(".bin")) {
+    await unlink(filePath.slice(0, -4) + ".meta.json").catch(() => {});
+  }
+}
+
 export async function removeEntry(key: string): Promise<void> {
   const database = await getDb();
   const entry = database
@@ -181,7 +188,7 @@ export async function removeEntry(key: string): Promise<void> {
     )
     .get(key);
   if (entry) {
-    await unlink(entry.path).catch(() => {});
+    await unlinkWithMeta(entry.path);
     removeCacheSearchKeyByRowid(database, entry.rowid);
     database.run("DELETE FROM cache_entries WHERE rowid = ?", [entry.rowid]);
     if (runningTotalSize !== null) {
@@ -231,7 +238,7 @@ async function pruneIfNeeded(): Promise<void> {
           if (batch.length === 0) break;
           for (const entry of batch) {
             if (total <= target) break;
-            await unlink(entry.path).catch(() => {});
+            await unlinkWithMeta(entry.path);
             removeCacheSearchKeyByRowid(database, entry.rowid);
             database.run("DELETE FROM cache_entries WHERE rowid = ?", [entry.rowid]);
             lastTouchAt.delete(entry.key);

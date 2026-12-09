@@ -14,4 +14,6 @@ export { skillRouter, collectionRouter } from "./skill";
 export { cacheRouter } from "./cache-snapshot";
 export { dbrootsRouter } from "./dbroots";
 export { searchRouter } from "./search";
+export { tpuRouter } from "./tpu";
+export { dedupRouter } from "./dedup";
 export { adminRouter, isAdminEnabled, checkAdminAuth } from "./admin";

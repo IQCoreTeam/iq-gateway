@@ -13,6 +13,7 @@ test("img unwraps image rows and repairs caches without changing legacy images",
     try {
       const { imgRouter } = await import("./src/routes/img");
       const { imageCache, getDiskCache, setDiskCache, TTL } = await import("./src/cache");
+      const { encodeMediaDataUrl } = await import("./src/media-encoding");
       const { default: bs58 } = await import("bs58");
       const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a9XkAAAAASUVORK5CYII=", "base64");
       const webp = Buffer.from("RIFF0000WEBPVP8 ");
@@ -22,6 +23,9 @@ test("img unwraps image rows and repairs caches without changing legacy images",
         [webp, webp, "image/webp"],
         [row("image", "data:image/png;base64,"+png.toString("base64")), png, "image/png"],
         [row("file", "data:image/webp;name=test.webp;base64,"+webp.toString("base64")), webp, "image/webp"],
+        // SolTube video rows serve their poster frame (base64 and compact z85)
+        [Buffer.from(JSON.stringify({src:"s".repeat(88), title:"clip", poster:"data:image/webp;base64,"+webp.toString("base64"), dur:4, who:"owner"})), webp, "image/webp"],
+        [Buffer.from(JSON.stringify({src:"s".repeat(88), title:"clip-z85", poster:encodeMediaDataUrl("image/png", png, "z85"), dur:4})), png, "image/png"],
       ];
       for (const input of [
         row("text", "data:image/png;base64,"+png.toString("base64")),

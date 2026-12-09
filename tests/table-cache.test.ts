@@ -571,3 +571,34 @@ describe("notify durability across head-cache expiry", () => {
     });
   }
 });
+
+// A client that polls at or past the 60s memory TTL never gets a memory hit:
+// every read is a disk promote. Regression for a head page that stayed 11h
+// behind the chain while being read once a minute.
+describe("disk-promoted head page catches up", () => {
+  test("a row written without /notify reaches a slow poller", async () => {
+    const limit = 7;
+    const key = createHash("sha256").update(`${GAP_TABLE_PDA}:${limit}:`).digest("hex").slice(0, 24);
+    const old = { __txSignature: "promote-old", value: "old" };
+    const added = { __txSignature: "promote-new", value: "new" };
+    await setDiskCache("rows", key, JSON.stringify({
+      tablePda: GAP_TABLE_PDA,
+      rows: [old],
+      count: 1,
+      limit,
+      before: null,
+      nextCursor: null,
+    }));
+    rowsBySig.set(added.__txSignature, added);
+    signatures = [added.__txSignature, old.__txSignature];
+    metaResponses = [meta(2)];
+
+    const first = await tableRouter.request(`/${GAP_TABLE_PDA}/rows?limit=${limit}`);
+    expect((await first.json()).rows.map((r: Row) => r.__txSignature)).toEqual(["promote-old"]);
+    await waitFor(async () => (await getDiskCache("rows", key))?.toString().includes("promote-new") === true);
+
+    rowsCache.clear(); // next poll arrives after memory TTL expiry
+    const second = await tableRouter.request(`/${GAP_TABLE_PDA}/rows?limit=${limit}`);
+    expect((await second.json()).rows.map((r: Row) => r.__txSignature)).toEqual(["promote-new", "promote-old"]);
+  });
+});

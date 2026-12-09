@@ -6,9 +6,13 @@ import { metaCache, imageCache, userStateCache } from "../cache/memory";
 import { snsCache, snsInflight } from "../chain/solana/sns";
 import { ensCache, ensInflight } from "../chain/evm/ens";
 import { getStats } from "../cache/store";
-import { getRpcMetrics as getSolRpcMetrics } from "../chain/solana";
+import { getDedupStats } from "../cache/dedup-index";
+import { getMaxMediaMib } from "../cache/media-disk";
+import { getRpcMetrics as getSolRpcMetrics, getStagedIngestStats } from "../chain/solana";
 import { getSolanaRpcPool } from "../chain/solana/rpc-pool";
 import { getRpcMetrics as getEvmRpcMetrics, NETWORK as EVM_DEFAULT_NETWORK } from "../chain/evm";
+import { getPrewarmStats } from "./media";
+import { isTpuRelayConfigured } from "./tpu";
 import { rowsCache, indexCache, sliceCache, inflight } from "./table";
 import {
   rowsCache as evmRowsCache,
@@ -33,7 +37,10 @@ function formatBytes(bytes: number): string {
 }
 
 healthRouter.get("/health", async (c) => {
-  const diskStats = await getStats();
+  const [diskStats, dedupStats] = await Promise.all([
+    getStats(),
+    getDedupStats().catch(() => ({ entries: 0, totalBytes: 0 })),
+  ]);
   const chain = c.get("chain");
   const isEvm = chain?.kind === "evm";
 
@@ -43,6 +50,10 @@ healthRouter.get("/health", async (c) => {
     uptime: Math.floor((Date.now() - START_TIME) / 1000),
     rpc: isEvm ? getEvmRpcMetrics() : getSolRpcMetrics(),
     rpcPool: isEvm ? undefined : getSolanaRpcPool().getMetrics(),
+    stagedIngest: isEvm ? undefined : getStagedIngestStats(),
+    tpuRelay: isEvm ? undefined : { configured: isTpuRelayConfigured() },
+    media: { maxMediaMib: getMaxMediaMib(), prewarm: getPrewarmStats() },
+    dedup: dedupStats,
     sse: sseHub.stats(),
     cache: {
       memory: {

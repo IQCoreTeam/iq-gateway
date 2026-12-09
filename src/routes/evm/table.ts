@@ -375,14 +375,17 @@ tableRouter.get("/:dbRootId/:tableName/rows", async (c) => {
     dbRootId, tableName,
   );
 
+  const refreshHead = () => {
+    if (!shouldRefresh(key)) return;
+    deduped(inflight, rowsInflightKey("refresh", key), () =>
+      backgroundRefresh(chain, network, dbRootId, tableName, key, limit, ttl),
+    ).catch(() => {});
+  };
+
   if (!fresh) {
     const mem = rowsCache.get(key);
     if (mem) {
-      if (isHead && shouldRefresh(key)) {
-        deduped(inflight, rowsInflightKey("refresh", key), () =>
-          backgroundRefresh(chain, network, dbRootId, tableName, key, limit, ttl),
-        ).catch(() => {});
-      }
+      if (isHead) refreshHead();
       return respondWithEtag(c, { ...JSON.parse(mem.json), cached: true }, etagFor(mem.json));
     }
 
@@ -392,6 +395,7 @@ tableRouter.get("/:dbRootId/:tableName/rows", async (c) => {
       const entry = entryFromJson(json, isHead);
       rowsCache.set(key, entry, ttl);
       if (isHead && entry.rows) lazyIngestRows(network, dbRootId, tableName, entry.rows);
+      if (isHead) refreshHead();
       return respondWithEtag(c, { ...JSON.parse(json), cached: true }, etagFor(json));
     }
   }

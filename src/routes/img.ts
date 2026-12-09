@@ -5,6 +5,9 @@ import { getBlockedContent, blockedContentResponse, writeUnlessDenied } from "..
 import { buildVerifiabilityHeaders, etagMatches } from "../http-verifiability";
 import { evaluateGatewayImageSecurity } from "../verified/sites";
 import { resolveAdapter, type AdapterEnv } from "../chain/adapter";
+import { decodeMediaDataUrl } from "../media-encoding";
+
+const ROW_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 
 export const imgRouter = new Hono<AdapterEnv>();
 const imgInflight = new Map<string, Promise<Buffer | null>>();
@@ -55,21 +58,25 @@ imgRouter.get("/:id", async (c) => {
   const blockedAfter = await getBlockedContent(id);
   if (blockedAfter) return blockedContentResponse(blockedAfter);
 
+  // Code-In rows wrap images in a {kind,body,who} envelope, and SolTube rows
+  // {src,poster,...} carry their video's poster frame. Unwrap via the shared
+  // parser (also repairs old memory/disk entries containing the JSON).
   const row = parseRecord(buf);
-  if (row && (row.kind === "image" || row.kind === "file") && typeof row.body === "string") {
-    const match = /^data:(image\/(?:png|jpeg|gif|webp))(?:;[^,]*)?;base64,([A-Za-z0-9+/]+={0,2})$/i.exec(row.body);
-    if (match) {
-      const decoded = Buffer.from(match[2], "base64");
-      if (
-        decoded.toString("base64").replace(/=+$/, "") === match[2].replace(/=+$/, "") &&
-        chain.detectImageType(decoded) === match[1].toLowerCase()
-      ) {
-        buf = decoded;
-        await writeUnlessDenied(id, async () => {
-          imageCache.set(cacheKey, buf!, TTL.IMAGE);
-          await setDiskCache("img", id, buf!, network);
-        });
-      }
+  const wrapped = !row
+    ? null
+    : (row.kind === "image" || row.kind === "file") && typeof row.body === "string"
+      ? row.body
+      : typeof row.src === "string" && typeof row.poster === "string"
+        ? row.poster
+        : null;
+  if (wrapped) {
+    const decoded = decodeMediaDataUrl(wrapped, ROW_IMAGE_MIMES);
+    if (decoded.ok && chain.detectImageType(decoded.bytes) === decoded.mime) {
+      buf = decoded.bytes;
+      await writeUnlessDenied(id, async () => {
+        imageCache.set(cacheKey, buf!, TTL.IMAGE);
+        await setDiskCache("img", id, buf!, network);
+      });
     }
   }
 

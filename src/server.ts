@@ -104,6 +104,7 @@ if (MODE === "evm") {
 
   const r = await import("./routes/evm/index");
   const { searchRouter } = await import("./routes/search");
+  const { dedupRouter } = await import("./routes/dedup");
   const { adminRouter, isAdminEnabled } = await import("./routes/admin");
   const { openapiSpec } = await import("./openapi.evm");
   const { homeHandler } = await import("./routes/home");
@@ -127,6 +128,7 @@ if (MODE === "evm") {
   app.route("/gate", r.gateRouter);
   app.route("/dbroots", r.dbrootsRouter);
   app.route("/search", searchRouter);
+  app.route("/dedup", dedupRouter);
   if (isAdminEnabled()) {
     app.route("/admin", adminRouter);
     console.log("[admin] /admin routes enabled (ADMIN_TOKEN set)");
@@ -205,12 +207,19 @@ if (MODE === "evm") {
   // Shared / chain-agnostic routes on the top app (matched before the catch-all).
   const { cacheRouter } = await import("./routes/cache-snapshot");
   const { searchRouter } = await import("./routes/search");
+  const { dedupRouter } = await import("./routes/dedup");
   const { adminRouter, isAdminEnabled } = await import("./routes/admin");
   const { buildMultiOpenApiSpec } = await import("./openapi");
   const { sseHub } = await import("./routes/sse-hub");
   const { getSolanaRpcPool } = await import("./chain/solana/rpc-pool");
+  const { getStagedIngestStats } = await import("./chain/solana");
+  const { getDedupStats } = await import("./cache/dedup-index");
+  const { getMaxMediaMib } = await import("./cache/media-disk");
+  const { getPrewarmStats } = await import("./routes/media");
+  const { isTpuRelayConfigured } = await import("./routes/tpu");
   app.route("/cache", cacheRouter);
   app.route("/search", searchRouter);
+  app.route("/dedup", dedupRouter);
   if (isAdminEnabled()) {
     app.route("/admin", adminRouter);
     console.log("[admin] /admin routes enabled (ADMIN_TOKEN set)");
@@ -219,13 +228,20 @@ if (MODE === "evm") {
 
   app.get("/health", async (c) => {
     const { getStats } = await import("./cache/store");
-    const disk = await getStats().catch(() => null);
+    const [disk, dedup] = await Promise.all([
+      getStats().catch(() => null),
+      getDedupStats().catch(() => ({ entries: 0, totalBytes: 0 })),
+    ]);
     return c.json({
       status: "ok",
       mode: "multi",
       chains: networks,
       sse: sseHub.stats(),
       rpcPool: getSolanaRpcPool().getMetrics(),
+      stagedIngest: getStagedIngestStats(),
+      tpuRelay: { configured: isTpuRelayConfigured() },
+      media: { maxMediaMib: getMaxMediaMib(), prewarm: getPrewarmStats() },
+      dedup,
       cache: disk ? { entries: disk.entryCount, totalSize: disk.totalSize } : null,
     });
   });
@@ -239,7 +255,7 @@ if (MODE === "evm") {
   }
 
   // Chain-specific route prefixes route by PATH, not id shape.
-  const SOLANA_ONLY = ["/sns", "/site", "/token-meta", "/skill", "/collection"];
+  const SOLANA_ONLY = ["/sns", "/site", "/token-meta", "/skill", "/collection", "/tpu"];
   const EVM_ONLY = ["/ens"];
   const startsWithAny = (p: string, prefixes: string[]) =>
     prefixes.some((x) => p === x || p.startsWith(x + "/"));
@@ -373,6 +389,8 @@ async function bootSolana(target: Hono<any>): Promise<void> {
   target.route("/skill", r.skillRouter);
   target.route("/collection", r.collectionRouter);
   target.route("/dbroots", r.dbrootsRouter);
+  target.route("/tpu", r.tpuRouter);
+  target.route("/dedup", r.dedupRouter);
 
   if (MODE === "solana") {
     const { openapiSpec } = await import("./openapi");

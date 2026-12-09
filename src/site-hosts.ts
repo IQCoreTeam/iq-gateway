@@ -29,6 +29,8 @@ export const RESERVED_GATEWAY_PATHS = [
   "/sns",
   "/ens",
   "/cache",
+  "/tpu",
+  "/dedup",
 ] as const;
 
 /** Normalize a request path (percent-decode safely, fold backslashes and

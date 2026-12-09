@@ -8,6 +8,7 @@ export {
   readRowsBySignatures,
   fetchRecentSignatures,
   readSingleRow,
+  readStagedMedia,
   readMultipleRows,
   readOuterNotifyTx,
   collectAccountKeys,
@@ -22,4 +23,15 @@ export { isHeliusEnabled, HELIUS_RPC, heliusGetTransactionsForAddress } from "./
 export { getSolanaRpcPool, withSolanaRpc, resetSolanaRpcPool, SolanaRpcPool } from "./rpc-pool";
 export { getSignerSigs } from "./signer-index";
 export { readTableMeta, getTableMetaCached } from "./meta";
+export {
+  getStagedChunkDir,
+  getStagedIngestStats,
+  resetStagedIngestStats,
+  parseAndVerifyStagedChunkTx,
+  extractFinalizedSessionPointer,
+  tryReadVerifiedStagedMedia,
+  StagedVerifyError,
+  type StagedMediaResult,
+  type StagedIngestRpc,
+} from "./staged-ingest";
 export { enqueueRpc, getQueueStats, getQueueConfig, setQueueConfig, type Priority } from "../rpc-queue";
