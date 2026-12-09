@@ -12,6 +12,8 @@ export const COMPUTE_BUDGET_PROGRAM_ID = "ComputeBudget1111111111111111111111111
 export const POST_CHUNK_DISCRIMINATOR = Uint8Array.from([209, 8, 101, 123, 165, 205, 108, 54]);
 export const MAX_TX_V1_SIZE = 4096;
 export const MAX_LEGACY_TX_SIZE = 1232;
+export const SIGS_FOR_ADDRESS_PAGE_SIZE = 1000;
+export const SIGS_FOR_ADDRESS_EXTRA_PAGES = 2;
 export const STATUS_BATCH_SIZE = 200;
 
 const V1_VERSION_BYTE = 0x81;
@@ -59,11 +61,22 @@ export interface SignatureStatusLike {
   confirmationStatus?: string | null;
 }
 
+export interface ConfirmedSignatureInfoLike {
+  signature: string;
+  err: unknown;
+  confirmationStatus?: string | null;
+}
+
 export interface StagedIngestRpc {
   getTransaction(
     sig: string,
     priority?: Priority,
   ): Promise<VersionedTransactionResponse | null>;
+  getSignaturesForAddress?(
+    address: string,
+    options?: { limit?: number; before?: string },
+    priority?: Priority,
+  ): Promise<ConfirmedSignatureInfoLike[]>;
   getSignatureStatuses(
     sigs: string[],
     priority?: Priority,
@@ -77,6 +90,7 @@ export interface StagedMediaResult {
   sessionPda: string;
   writerPubkey: string;
   totalChunks: number;
+  sigAddressPages: number;
   statusBatches: number;
   cleanup: () => Promise<void>;
 }
@@ -101,6 +115,7 @@ const stagedStats = {
   rejectedMismatch: 0,
   rejectedUnlanded: 0,
   totalChunksVerified: 0,
+  totalSigAddressPages: 0,
   totalStatusBatches: 0,
   getTransactionChunkReads: 0,
 };
@@ -126,6 +141,7 @@ export function resetStagedIngestStats(): void {
   stagedStats.rejectedMismatch = 0;
   stagedStats.rejectedUnlanded = 0;
   stagedStats.totalChunksVerified = 0;
+  stagedStats.totalSigAddressPages = 0;
   stagedStats.totalStatusBatches = 0;
   stagedStats.getTransactionChunkReads = 0;
 }
@@ -605,6 +621,17 @@ function normalizeAssembledMediaBody(assembled: string): unknown {
   return assembled;
 }
 
+function isConfirmedStatus(
+  st: { err: unknown; confirmationStatus?: string | null } | null | undefined,
+): boolean {
+  return (
+    st !== null &&
+    st !== undefined &&
+    st.err === null &&
+    (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized")
+  );
+}
+
 /**
  * Cryptographically Verified Staged Ingest (Zero getTransaction chunk reads).
  *
@@ -613,7 +640,7 @@ function normalizeAssembledMediaBody(assembled: string): unknown {
  * - srcSig is missing, errored, or not a finalized session pointer
  * - any staged chunk file 0.tx..(totalChunks-1).tx is missing
  * - any staged chunk fails Ed25519 signature verification, program/writer/session/index binding
- * - any chunk txSig is unlanded, errored, or below confirmed in getSignatureStatuses
+ * - any chunk txSig is unlanded, errored, or below confirmed in getSignaturesForAddress / getSignatureStatuses
  */
 export async function tryReadVerifiedStagedMedia(
   srcSig: string,
@@ -718,35 +745,89 @@ export async function tryReadVerifiedStagedMedia(
     chunks[i] = verified.chunk;
   }
 
-  // Step (d): Confirm ALL totalChunks txSigs landed on Solana via batched getSignatureStatuses
-  // (ceil(N/200) tiny status calls, ZERO getTransaction chunk reads).
+  // Step (d): Confirm ALL totalChunks txSigs landed on sessionPda on Solana.
+  // Fast-path: page getSignaturesForAddress(sessionPda, { limit: 1000 }) up to
+  // ceil(totalChunks / 1000) + 2 pages (ZERO getTransaction chunk reads).
+  // Any txSig not confirmed in that bounded window falls back automatically to
+  // batched getSignatureStatuses (200/batch) before concluding unlanded.
+  const remaining = new Set<string>(txSigs);
+  let sigAddressPages = 0;
   let statusBatches = 0;
-  for (let offset = 0; offset < txSigs.length; offset += STATUS_BATCH_SIZE) {
-    const batch = txSigs.slice(offset, offset + STATUS_BATCH_SIZE);
-    const statuses = await rpc.getSignatureStatuses(batch, priority);
-    statusBatches++;
 
-    if (!Array.isArray(statuses) || statuses.length !== batch.length) {
-      stagedStats.rejectedUnlanded++;
-      stagedStats.fallbacks++;
-      console.warn(`[media:staged] REJECTED src=${srcSig.slice(0, 12)}... malformed status response`);
-      return null;
+  if (typeof rpc.getSignaturesForAddress === "function") {
+    const maxPages =
+      Math.ceil(pointer.totalChunks / SIGS_FOR_ADDRESS_PAGE_SIZE) + SIGS_FOR_ADDRESS_EXTRA_PAGES;
+    let before: string | undefined;
+
+    for (let page = 0; page < maxPages && remaining.size > 0; page++) {
+      let entries: ConfirmedSignatureInfoLike[];
+      try {
+        entries = await rpc.getSignaturesForAddress(
+          pointer.sessionPda,
+          before
+            ? { limit: SIGS_FOR_ADDRESS_PAGE_SIZE, before }
+            : { limit: SIGS_FOR_ADDRESS_PAGE_SIZE },
+          priority,
+        );
+      } catch (err) {
+        console.warn(
+          `[media:staged] getSignaturesForAddress failed on page ${page} for src=${srcSig.slice(0, 12)}..., falling back to getSignatureStatuses:`,
+          err instanceof Error ? err.message : err,
+        );
+        break;
+      }
+      sigAddressPages++;
+
+      if (!Array.isArray(entries) || entries.length === 0) break;
+
+      for (const entry of entries) {
+        if (!entry || typeof entry.signature !== "string") continue;
+        if (!remaining.has(entry.signature)) continue;
+        if (entry.err !== null && entry.err !== undefined) {
+          stagedStats.rejectedUnlanded++;
+          stagedStats.fallbacks++;
+          console.warn(
+            `[media:staged] REJECTED errored chunk sig=${entry.signature.slice(0, 12)}... src=${srcSig.slice(0, 12)}...`,
+          );
+          return null;
+        }
+        if (isConfirmedStatus(entry)) {
+          remaining.delete(entry.signature);
+        }
+      }
+
+      if (remaining.size === 0) break;
+      if (entries.length < SIGS_FOR_ADDRESS_PAGE_SIZE) break;
+
+      const lastSig = entries[entries.length - 1]?.signature;
+      if (typeof lastSig !== "string" || lastSig.length === 0 || lastSig === before) break;
+      before = lastSig;
     }
+  }
 
-    for (let j = 0; j < statuses.length; j++) {
-      const st = statuses[j];
-      const confirmed =
-        st !== null &&
-        st !== undefined &&
-        st.err === null &&
-        (st.confirmationStatus === "confirmed" || st.confirmationStatus === "finalized");
-      if (!confirmed) {
+  if (remaining.size > 0) {
+    const missingSigs = txSigs.filter((sig) => remaining.has(sig));
+    for (let offset = 0; offset < missingSigs.length; offset += STATUS_BATCH_SIZE) {
+      const batch = missingSigs.slice(offset, offset + STATUS_BATCH_SIZE);
+      const statuses = await rpc.getSignatureStatuses(batch, priority);
+      statusBatches++;
+
+      if (!Array.isArray(statuses) || statuses.length !== batch.length) {
         stagedStats.rejectedUnlanded++;
         stagedStats.fallbacks++;
-        console.warn(
-          `[media:staged] REJECTED unlanded/errored chunk=${offset + j} sig=${batch[j].slice(0, 12)}... src=${srcSig.slice(0, 12)}...`,
-        );
+        console.warn(`[media:staged] REJECTED src=${srcSig.slice(0, 12)}... malformed status response`);
         return null;
+      }
+
+      for (let j = 0; j < statuses.length; j++) {
+        if (!isConfirmedStatus(statuses[j])) {
+          stagedStats.rejectedUnlanded++;
+          stagedStats.fallbacks++;
+          console.warn(
+            `[media:staged] REJECTED unlanded/errored chunk sig=${batch[j].slice(0, 12)}... src=${srcSig.slice(0, 12)}...`,
+          );
+          return null;
+        }
       }
     }
   }
@@ -757,10 +838,11 @@ export async function tryReadVerifiedStagedMedia(
 
   stagedStats.verified++;
   stagedStats.totalChunksVerified += pointer.totalChunks;
+  stagedStats.totalSigAddressPages += sigAddressPages;
   stagedStats.totalStatusBatches += statusBatches;
 
   console.log(
-    `[media:staged] src=${srcSig.slice(0, 12)}... session=${pointer.sessionPda.slice(0, 12)}... chunks=${pointer.totalChunks} staged_verified=true getTransaction_chunk_reads=0 status_batches=${statusBatches}`,
+    `[media:staged] src=${srcSig.slice(0, 12)}... session=${pointer.sessionPda.slice(0, 12)}... chunks=${pointer.totalChunks} staged_verified=true getTransaction_chunk_reads=0 sig_address_pages=${sigAddressPages} status_batches=${statusBatches}`,
   );
 
   return {
@@ -770,6 +852,7 @@ export async function tryReadVerifiedStagedMedia(
     sessionPda: pointer.sessionPda,
     writerPubkey: pointer.writerPubkey,
     totalChunks: pointer.totalChunks,
+    sigAddressPages,
     statusBatches,
     cleanup: async () => {
       await rm(sessionDir, { recursive: true, force: true }).catch(() => {});

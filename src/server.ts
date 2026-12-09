@@ -220,7 +220,7 @@ if (MODE === "evm") {
 
   // Chain-specific route prefixes route by PATH, not id shape — their path
   // segment is a name/domain, not a chain id (e.g. /sns/nubs, /ens/vitalik.eth).
-  const SOLANA_ONLY = ["/sns", "/site"];
+  const SOLANA_ONLY = ["/sns", "/site", "/tpu"];
   const EVM_ONLY = ["/ens"];
   const startsWithAny = (p: string, prefixes: string[]) =>
     prefixes.some((x) => p === x || p.startsWith(x + "/"));
@@ -327,6 +327,7 @@ async function bootSolana(target: Hono<any>): Promise<void> {
   target.route("/skill", r.skillRouter);
   target.route("/collection", r.collectionRouter);
   target.route("/dbroots", r.dbrootsRouter);
+  target.route("/tpu", r.tpuRouter);
 
   if (MODE === "solana") {
     const { openapiSpec } = await import("./openapi");
