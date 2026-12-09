@@ -18,7 +18,7 @@ import bs58 from "bs58";
 import { Hono } from "hono";
 
 import "./helpers/cache-fixture";
-import { getDiskCache } from "../src/cache";
+import { getDiskCache, getMediaDiskMeta } from "../src/cache";
 import {
   IQLABS_PROGRAM_ID,
   POST_CHUNK_DISCRIMINATOR,
@@ -322,8 +322,11 @@ describe("Cryptographically Verified Staged Ingest (Zero getTransaction chunk re
     expect(statusBatches).toEqual([STATUS_BATCH_SIZE, totalChunks - STATUS_BATCH_SIZE]);
     // 3. Zero readSingleRow fallbacks!
     expect(fallbackChainReads).toBe(0);
-    // 4. Immutable disk cache populated and staging session folder cleaned up!
-    expect((await getDiskCache("media", srcSig, "solana"))?.toString("utf8")).toBe(dataUrl);
+    // 4. Immutable raw binary disk cache (.bin + .meta.json) populated and staging session folder cleaned up!
+    expect((await getDiskCache("media", srcSig, "solana"))?.equals(rawMp4)).toBe(true);
+    const diskMeta = await getMediaDiskMeta(srcSig, "solana");
+    expect(diskMeta?.mime).toBe("video/mp4");
+    expect(diskMeta?.byteLength).toBe(rawMp4.length);
     expect(existsSync(sessionDir)).toBe(false);
 
     const stats = getStagedIngestStats();
@@ -577,7 +580,7 @@ describe("Cryptographically Verified Staged Ingest (Zero getTransaction chunk re
     expect(res.ok).toBe(true);
     if (res.ok) {
       expect(res.media.mime).toBe("video/mp4");
-      expect([...res.media.bytes]).toEqual([1, 2, 3, 4]);
+      expect([...res.media.bytes!]).toEqual([1, 2, 3, 4]);
       if (res.diskWrite) await res.diskWrite;
     }
     expect(statusCalls).toBe(0);

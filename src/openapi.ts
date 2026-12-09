@@ -608,6 +608,35 @@ export const openapiSpec = {
         },
       },
     },
+    "/dedup/{sha256}": {
+      get: {
+        tags: ["assets"],
+        summary: "Content-addressed SHA-256 deduplication lookup",
+        description:
+          "Read-only lookup in the verified media content_dedup index. Uploaders can check a 64-char hex SHA-256 hash before inscribing to skip duplicate uploads.",
+        parameters: [
+          {
+            name: "sha256",
+            in: "path",
+            required: true,
+            schema: { type: "string", pattern: "^[0-9a-fA-F]{64}$" },
+            description: "64-character hexadecimal SHA-256 digest of the raw media bytes",
+          },
+          {
+            name: "network",
+            in: "query",
+            required: false,
+            schema: { type: "string" },
+            description: "Optional network filter (e.g. solana, sepolia, monad)",
+          },
+        ],
+        responses: {
+          200: { description: "`{ found: true, txSig, mime, byteLength, sha256, network, indexedAt }`" },
+          400: { description: "Invalid sha256 hex" },
+          404: { description: "`{ found: false }`" },
+        },
+      },
+    },
     "/health": {
       get: { tags: ["system"], summary: "Health + cache + RPC metrics", responses: { 200: { description: "ok" } } },
     },

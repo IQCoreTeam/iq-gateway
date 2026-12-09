@@ -1,20 +1,26 @@
 import { Hono } from "hono";
-import { open } from "node:fs/promises";
-import { MemoryCache, TTL, deduped, diskCachePath, setDiskCache } from "../cache";
+import {
+  INLINE_MEDIA_MAX_BYTES,
+  MEDIA_TYPES,
+  MemoryCache,
+  TTL,
+  deduped,
+  formatContentDigest,
+  formatIqDigest,
+  getMaxMediaBytes,
+  getMaxMediaMib,
+  hasMediaOnDisk,
+  readMediaDiskEntry,
+  streamMediaToDisk,
+  type MediaDiskRecord,
+} from "../cache";
 import type { Priority } from "../chain/rpc-queue";
 import type { StagedMediaResult } from "../chain/solana/staged-ingest";
 import type { ChainWrapper } from "../chain/wrappers";
 import { isSolanaId, isTxHash } from "../utils";
 import { parseRange } from "./site";
 
-// Only passive media is served inline. Never fetch URLs embedded in a row.
-const MEDIA_TYPES = new Set([
-  "image/png", "image/jpeg", "image/gif", "image/webp", "image/avif",
-  "audio/mpeg", "audio/mp3", "audio/wav", "audio/x-wav", "audio/ogg",
-  "audio/mp4", "audio/aac", "audio/flac", "video/mp4", "video/webm", "video/ogg",
-]);
-// Code In filename parameters are ignored, never reflected in headers.
-const HEAD = /^data:([^;,]+)(?:;name=(?:[A-Za-z0-9_.!~*'()-]|%[0-9A-Fa-f]{2})*)?;base64,/;
+export { INLINE_MEDIA_MAX_BYTES, MEDIA_TYPES, getMaxMediaBytes, getMaxMediaMib };
 
 export const MAX_PREWARM_CONCURRENCY = 2;
 export const MAX_PREWARM_PENDING = 8;
@@ -27,16 +33,23 @@ export type MediaChain = {
   readStagedMedia?: (id: string, priority?: Priority) => Promise<StagedMediaResult | null>;
 };
 
-export type Stored = { path: string; mime: string; offset: number; size: number };
-export const mediaCache = new MemoryCache<Stored>(2000);
+export type MediaEntry = MediaDiskRecord;
+
+type MediaLoadError = { ok: false; status: 400 | 404 | 413 | 415 | 422 | 502; error: string };
+type MediaLoadResult = { ok: true; media: MediaEntry; diskWrite?: Promise<void> } | MediaLoadError;
+
+// Only holds small media (<= 8 MiB) in RAM. Larger files stream directly from disk.
+export const mediaCache = new MemoryCache<MediaEntry>(16);
+// Remember permanent 415 refusals so bad inscriptions are not rebuilt per request.
 const refused = new MemoryCache<string>(2000);
-type MediaLoadResult =
-  | { ok: true; media: Stored }
-  | { ok: false; status: 400 | 404 | 413 | 415 | 422 | 502; error: string };
 const inflight = new Map<string, Promise<MediaLoadResult>>();
+// Large files being rebuilt right now. The first request starts the rebuild
+// and returns 202; subsequent askers get 202 immediately without duplicating work.
 const preparing = new Set<string>();
 const PREPARING = { status: "preparing", retryAfterSeconds: 5 };
 
+// Large rebuilds wait their turn one at a time so they never pile up; small
+// rebuilds skip the queue and are always served first.
 export const LARGE_ENCODED_BYTES = 8 * 1024 * 1024;
 let largeTail: Promise<unknown> = Promise.resolve();
 export function oneLargeAtATime<T>(work: () => Promise<T>): Promise<T> {
@@ -71,49 +84,17 @@ function mediaKey(network: string, id: string): string {
   return `${network}:media:${id}`;
 }
 
-async function describe(path: string): Promise<Stored | null> {
-  const file = await open(path, "r");
-  try {
-    const { size: length } = await file.stat();
-    const head = Buffer.alloc(Math.min(length, 1024));
-    await file.read(head, 0, head.length, 0);
-    const match = HEAD.exec(head.toString("latin1"));
-    if (!match || !MEDIA_TYPES.has(match[1].toLowerCase())) return null;
-    const chars = length - match[0].length;
-    const tail = Buffer.alloc(Math.min(chars, 2));
-    await file.read(tail, 0, tail.length, length - tail.length);
-    const padding = tail.toString("latin1").split("=").length - 1;
-    if (chars <= 0 || chars % 4) return null;
-    return { path, mime: match[1].toLowerCase(), offset: match[0].length, size: chars / 4 * 3 - padding };
-  } finally { await file.close(); }
-}
-
-function bytesOf(stored: Stored, start: number, end: number): ReadableStream<Uint8Array> {
-  const PIECE = 3 * 1024 * 1024;
-  let at = start - (start % 3);
-  let file: Awaited<ReturnType<typeof open>> | null = null;
-  return new ReadableStream({
-    async pull(controller) {
-      file ??= await open(stored.path, "r");
-      const until = Math.min(at + PIECE, end + 1);
-      const chars = Buffer.alloc(Math.ceil((until - at) / 3) * 4);
-      await file.read(chars, 0, chars.length, stored.offset + at / 3 * 4);
-      const piece = Buffer.from(chars.toString("latin1"), "base64");
-      controller.enqueue(new Uint8Array(piece.subarray(Math.max(start - at, 0), until - at)));
-      at = until;
-      if (at > end) { await file.close(); file = null; controller.close(); }
-    },
-    async cancel() { await file?.close(); },
-  });
-}
-
-function settle(key: string, found: MediaLoadResult): MediaLoadResult {
-  if (!found.ok) {
-    if (found.status === 415) refused.set(key, found.error, TTL.META_IMMUTABLE);
-    return found;
+function maybeCacheSmallMedia(key: string, media: MediaEntry): void {
+  if (media.byteLength <= INLINE_MEDIA_MAX_BYTES && media.bytes) {
+    mediaCache.set(key, media, TTL.META_IMMUTABLE);
   }
-  mediaCache.set(key, found.media, TTL.META_IMMUTABLE);
-  return found;
+}
+
+function recordRefusal(key: string, result: MediaLoadResult): MediaLoadResult {
+  if (!result.ok && result.status === 415) {
+    refused.set(key, result.error, TTL.META_IMMUTABLE);
+  }
+  return result;
 }
 
 function fetchMediaFromChain(
@@ -128,10 +109,11 @@ function fetchMediaFromChain(
       try {
         const staged = await chain.readStagedMedia(id, priority);
         if (staged) {
-          const stored = await storeMediaBody(id, chain.network, key, staged.body);
-          if (!stored.ok) return stored;
+          const streamed = await streamMediaToDisk(id, chain.network, staged.body);
+          if (!streamed.ok) return recordRefusal(key, streamed);
+          maybeCacheSmallMedia(key, streamed.media);
           await staged.cleanup().catch(() => {});
-          return stored;
+          return { ok: true, media: streamed.media };
         }
       } catch (e) {
         console.warn(
@@ -152,29 +134,11 @@ function fetchMediaFromChain(
       return { ok: false, status: 502, error: "could not read inscription" };
     }
     if (!row) return { ok: false, status: 404, error: "inscription not found" };
-    return storeMediaBody(id, chain.network, key, row.body ?? row.data);
+    const streamed = await streamMediaToDisk(id, chain.network, row.body ?? row.data);
+    if (!streamed.ok) return recordRefusal(key, streamed);
+    maybeCacheSmallMedia(key, streamed.media);
+    return { ok: true, media: streamed.media };
   });
-}
-
-async function storeMediaBody(
-  id: string,
-  network: string,
-  key: string,
-  body: unknown,
-): Promise<MediaLoadResult> {
-  if (typeof body !== "string") return { ok: false, status: 415, error: "unsupported media payload" };
-  const head = HEAD.exec(body.slice(0, 1024));
-  if (!head || !MEDIA_TYPES.has(head[1].toLowerCase())) return { ok: false, status: 415, error: "unsupported media type" };
-  const chars = body.length - head[0].length;
-  const base64 = /[A-Za-z0-9+/]*={0,2}/y;
-  base64.lastIndex = head[0].length;
-  if (!chars || chars % 4 || !base64.test(body) || base64.lastIndex !== body.length) return { ok: false, status: 415, error: "unsupported media type" };
-  await setDiskCache("media", id, body, network);
-  const path = await diskCachePath("media", id, network);
-  const stored = path ? await describe(path) : null;
-  if (!stored) return { ok: false, status: 502, error: "could not store media" };
-  mediaCache.set(key, stored, TTL.META_IMMUTABLE);
-  return { ok: true, media: stored };
 }
 
 export async function loadMedia(
@@ -190,19 +154,35 @@ export async function loadMedia(
   if (no) return { ok: false, status: 415, error: no };
 
   const cached = mediaCache.get(key);
-  if (cached) return { ok: true, media: cached };
+  if (cached) {
+    if (cached.byteLength > getMaxMediaBytes()) {
+      return { ok: false, status: 413, error: `media exceeds the ${getMaxMediaMib()} MiB limit` };
+    }
+    return { ok: true, media: cached };
+  }
 
   const active = inflight.get(key);
   if (active) return active;
 
-  const kept = await diskCachePath("media", id, chain.network);
-  const stored = kept ? await describe(kept) : null;
-  if (stored) {
-    mediaCache.set(key, stored, TTL.META_IMMUTABLE);
-    return { ok: true, media: stored };
+  // Media is stored as raw decoded binary (.bin + .meta.json) on disk once
+  // validated. Small media (<= 8 MiB) may warm mediaCache; larger media is
+  // served zero-copy straight from disk via Bun.file().slice().
+  const stored = await readMediaDiskEntry(id, chain.network, { loadInlineBytes: true });
+  if (stored !== null) {
+    if (!stored.ok) return recordRefusal(key, stored);
+    maybeCacheSmallMedia(key, stored.media);
+    return { ok: true, media: stored.media };
   }
 
-  return settle(key, await fetchMediaFromChain(id, chain, key, priority));
+  const hit = mediaCache.get(key);
+  if (hit) {
+    if (hit.byteLength > getMaxMediaBytes()) {
+      return { ok: false, status: 413, error: `media exceeds the ${getMaxMediaMib()} MiB limit` };
+    }
+    return { ok: true, media: hit };
+  }
+
+  return fetchMediaFromChain(id, chain, key, priority);
 }
 
 function startPrewarm(job: PrewarmJob): void {
@@ -215,7 +195,7 @@ function drainPrewarmQueue(): void {
   while (activePrewarms < MAX_PREWARM_CONCURRENCY && prewarmQueue.length > 0) {
     const next = prewarmQueue.shift()!;
     queuedPrewarmKeys.delete(next.key);
-    if (mediaCache.get(next.key) || inflight.has(next.key) || activePrewarmKeys.has(next.key)) {
+    if (mediaCache.get(next.key) || refused.get(next.key) || preparing.has(next.key) || inflight.has(next.key) || activePrewarmKeys.has(next.key)) {
       prewarmCounters.skipped++;
       continue;
     }
@@ -225,26 +205,27 @@ function drainPrewarmQueue(): void {
 
 async function runPrewarm(job: PrewarmJob): Promise<void> {
   try {
-    if (mediaCache.get(job.key) || inflight.has(job.key)) {
+    if (mediaCache.get(job.key) || refused.get(job.key) || preparing.has(job.key) || inflight.has(job.key)) {
       prewarmCounters.skipped++;
       return;
     }
-    const kept = await diskCachePath("media", job.id, job.chain.network);
-    if (kept !== null) {
+    const onDisk = await hasMediaOnDisk(job.id, job.chain.network);
+    if (onDisk) {
       prewarmCounters.skipped++;
       return;
     }
-    if (mediaCache.get(job.key) || inflight.has(job.key)) {
+    if (mediaCache.get(job.key) || refused.get(job.key) || preparing.has(job.key) || inflight.has(job.key)) {
       prewarmCounters.skipped++;
       return;
     }
     const large = ((await job.chain.declaredEncodedSize?.(job.id)) ?? 0) > LARGE_ENCODED_BYTES;
-    const result = settle(job.key, await fetchMediaFromChain(job.id, job.chain, job.key, "background", large));
+    const result = await fetchMediaFromChain(job.id, job.chain, job.key, "background", large);
     if (!result.ok) {
       prewarmCounters.failed++;
       console.warn(`[media:prewarm] skipped ${job.id.slice(0, 12)}... (${result.status}: ${result.error})`);
       return;
     }
+    if (result.diskWrite) await result.diskWrite;
     prewarmCounters.completed++;
   } catch (e) {
     prewarmCounters.failed++;
@@ -256,6 +237,9 @@ async function runPrewarm(job: PrewarmJob): Promise<void> {
   }
 }
 
+// Non-blocking background prewarm for newly-notified media rows. Shares the
+// exact cache, inflight dedup map, size limit, allowlist, and base64 checks
+// with GET /media/:id while staying bounded against unauthenticated /notify spam.
 export function prewarmMedia(id: string, chain: MediaChain): boolean {
   if (!isValidMediaId(id, chain.kind)) {
     prewarmCounters.skipped++;
@@ -313,43 +297,94 @@ mediaRouter.get("/:id", async (c) => {
   const no = refused.get(key);
   if (no) return c.json({ error: no }, 415);
 
-  const comeBack = () => c.json(PREPARING, 202, { "Retry-After": String(PREPARING.retryAfterSeconds), "Cache-Control": "no-store", "Access-Control-Allow-Origin": "*" });
+  const comeBack = () =>
+    c.json(PREPARING, 202, {
+      "Retry-After": String(PREPARING.retryAfterSeconds),
+      "Cache-Control": "no-store",
+      "Access-Control-Allow-Origin": "*",
+    });
   if (preparing.has(key)) return comeBack();
 
-  let media: Stored | null = mediaCache.get(key);
-  if (!media) {
-    const kept = await diskCachePath("media", id, chain.network);
-    media = kept ? await describe(kept) : null;
-    if (media) mediaCache.set(key, media, TTL.META_IMMUTABLE);
+  let result: MediaLoadResult | null = null;
+  const cached = mediaCache.get(key);
+  if (cached) {
+    if (cached.byteLength > getMaxMediaBytes()) {
+      result = { ok: false, status: 413, error: `media exceeds the ${getMaxMediaMib()} MiB limit` };
+    } else {
+      result = { ok: true, media: cached };
+    }
   }
-  if (!media) {
+  if (!result) {
+    const active = inflight.get(key);
+    if (active) {
+      result = await active;
+    }
+  }
+  if (!result) {
+    const stored = await readMediaDiskEntry(id, chain.network, { loadInlineBytes: true });
+    if (stored !== null) {
+      if (!stored.ok) {
+        result = recordRefusal(key, stored);
+      } else {
+        maybeCacheSmallMedia(key, stored.media);
+        result = { ok: true, media: stored.media };
+      }
+    }
+  }
+  if (!result) {
     if (((await chain.declaredEncodedSize?.(id)) ?? 0) > LARGE_ENCODED_BYTES) {
       if (!preparing.has(key)) {
         preparing.add(key);
         fetchMediaFromChain(id, chain, key, "interactive", true)
-          .then((found) => settle(key, found), () => {})
+          .catch(() => {})
           .finally(() => preparing.delete(key));
       }
       return comeBack();
     }
-    const result = settle(key, await fetchMediaFromChain(id, chain, key, "interactive", false));
-    if (!result.ok) return c.json({ error: result.error }, result.status);
-    media = result.media;
+    result = await fetchMediaFromChain(id, chain, key, "interactive", false);
   }
 
+  if (!result.ok) return c.json({ error: result.error }, result.status);
+  const { media } = result;
   const headers: Record<string, string> = {
-    "Content-Type": media.mime, "X-Content-Type-Options": "nosniff",
+    "Content-Type": media.mime,
+    "X-Content-Type-Options": "nosniff",
     "Content-Security-Policy": "default-src 'none'; sandbox",
     "Cache-Control": "public, max-age=31536000, immutable",
-    "Accept-Ranges": "bytes", "Access-Control-Allow-Origin": "*",
+    "Accept-Ranges": "bytes",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Expose-Headers": "Content-Digest, X-IQ-Digest, Content-Range, Content-Length, Accept-Ranges",
+    "Content-Digest": formatContentDigest(media.sha256),
+    "X-IQ-Digest": formatIqDigest(media.sha256),
   };
   const requested = c.req.header("Range");
-  const range = parseRange(requested, media.size);
+  const range = parseRange(requested, media.byteLength);
   if (requested && !range) {
-    return new Response(null, { status: 416, headers: { ...headers, "Content-Range": `bytes */${media.size}` } });
+    return new Response(null, {
+      status: 416,
+      headers: { ...headers, "Content-Range": `bytes */${media.byteLength}` },
+    });
   }
-  const start = range ? range.start : 0, end = range ? range.end : media.size - 1;
-  if (range) headers["Content-Range"] = `bytes ${start}-${end}/${media.size}`;
-  headers["Content-Length"] = String(end - start + 1);
-  return new Response(bytesOf(media, start, end), { status: range ? 206 : 200, headers });
+  if (range) {
+    headers["Content-Range"] = `bytes ${range.start}-${range.end}/${media.byteLength}`;
+    headers["Content-Length"] = String(range.end - range.start + 1);
+  } else {
+    headers["Content-Length"] = String(media.byteLength);
+  }
+
+  // Fast in-memory path for small media (<= 8 MiB); zero-copy disk slice for large media.
+  if (media.bytes) {
+    const slice = range ? media.bytes.subarray(range.start, range.end + 1) : media.bytes;
+    const view = slice.buffer instanceof ArrayBuffer
+      ? new Uint8Array(slice.buffer, slice.byteOffset, slice.byteLength)
+      : new Uint8Array(slice);
+    return new Response(view, {
+      status: range ? 206 : 200,
+      headers,
+    });
+  }
+
+  const file = Bun.file(media.binPath);
+  const body = range ? file.slice(range.start, range.end + 1) : file;
+  return new Response(body, { status: range ? 206 : 200, headers });
 });

@@ -132,11 +132,18 @@ export async function touchEntry(key: string): Promise<void> {
   db.run("UPDATE cache_entries SET last_accessed = ? WHERE key = ?", [Date.now(), key]);
 }
 
+async function unlinkWithMeta(filePath: string): Promise<void> {
+  await unlink(filePath).catch(() => {});
+  if (filePath.endsWith(".bin")) {
+    await unlink(filePath.slice(0, -4) + ".meta.json").catch(() => {});
+  }
+}
+
 export async function removeEntry(key: string): Promise<void> {
   const db = await getDb();
   const entry = db.query<{ path: string }, [string]>("SELECT path FROM cache_entries WHERE key = ?").get(key);
   if (entry) {
-    await unlink(entry.path).catch(() => {});
+    await unlinkWithMeta(entry.path);
     db.run("DELETE FROM cache_entries WHERE key = ?", [key]);
     removeCacheSearchKey(db, key);
   }
@@ -169,7 +176,7 @@ async function pruneIfNeeded(): Promise<void> {
 
   for (const entry of entries) {
     if (total <= MAX_CACHE_SIZE * 0.9) break; // Prune to 90% to avoid constant pruning
-    await unlink(entry.path).catch(() => {});
+    await unlinkWithMeta(entry.path);
     db.run("DELETE FROM cache_entries WHERE key = ?", [entry.key]);
     removeCacheSearchKey(db, entry.key);
     total -= entry.size;

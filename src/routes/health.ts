@@ -3,6 +3,8 @@ import pkg from "../../package.json" with { type: "json" };
 import { metaCache, imageCache, userStateCache } from "../cache/memory";
 import { snsCache, snsInflight } from "../chain/solana/sns";
 import { getStats } from "../cache/store";
+import { getDedupStats } from "../cache/dedup-index";
+import { getMaxMediaMib } from "../cache/media-disk";
 import { getRpcMetrics, getStagedIngestStats } from "../chain/solana";
 import { isTpuRelayConfigured } from "./tpu";
 import { rowsCache, indexCache, sliceCache, inflight } from "./table";
@@ -23,7 +25,10 @@ function formatBytes(bytes: number): string {
 }
 
 healthRouter.get("/health", async (c) => {
-  const diskStats = await getStats();
+  const [diskStats, dedupStats] = await Promise.all([
+    getStats(),
+    getDedupStats().catch(() => ({ entries: 0, totalBytes: 0 })),
+  ]);
 
   return c.json({
     status: "ok",
@@ -31,6 +36,8 @@ healthRouter.get("/health", async (c) => {
     rpc: getRpcMetrics(),
     stagedIngest: getStagedIngestStats(),
     tpuRelay: { configured: isTpuRelayConfigured() },
+    media: { maxMediaMib: getMaxMediaMib() },
+    dedup: dedupStats,
     cache: {
       memory: {
         meta: metaCache.size(),
