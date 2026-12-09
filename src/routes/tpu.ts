@@ -142,54 +142,41 @@ export function createTpuRouter(options?: TpuRouterOptions): Hono {
 
   const router = new Hono();
 
-  router.options("/blast", () => new Response(null, { status: 204, headers: CORS_HEADERS }));
-  router.options("/health", () => new Response(null, { status: 204, headers: CORS_HEADERS }));
-
-  router.get("/health", async () => {
-    const relayBase = resolveRelayUrl();
-    if (!relayBase) {
-      return jsonResponse({ ok: false, configured: false }, 200);
-    }
-
+  async function forwardUpstreamJson(
+    url: string,
+    init: Omit<RequestInit, "redirect" | "signal">,
+    ms: number,
+    timeoutMessage: string,
+    errorPrefix?: Record<string, unknown>,
+  ): Promise<Response> {
+    const errBody = (error: string) => ({ ...errorPrefix, error });
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), healthTimeoutMs);
+    const timer = setTimeout(() => controller.abort(), ms);
 
     try {
-      const upstream = await fetchFn(`${relayBase}/health`, {
-        method: "GET",
+      const upstream = await fetchFn(url, {
+        ...init,
         redirect: "manual",
         signal: controller.signal,
       });
 
       if (upstream.status >= 300 && upstream.status < 400) {
-        return jsonResponse(
-          { ok: false, configured: true, error: "TPU relay returned unexpected redirect" },
-          502,
-        );
+        return jsonResponse(errBody("TPU relay returned unexpected redirect"), 502);
       }
       if (upstream.status < 200 || upstream.status === 204 || upstream.status === 205 || upstream.status >= 600) {
-        return jsonResponse(
-          { ok: false, configured: true, error: "TPU relay returned unexpected status" },
-          502,
-        );
+        return jsonResponse(errBody("TPU relay returned unexpected status"), 502);
       }
 
-      const bodyBytes = await readStreamWithLimit(upstream.body, MAX_TPU_RESPONSE_BYTES);
-      if (bodyBytes === null) {
-        return jsonResponse(
-          { ok: false, configured: true, error: "TPU relay response too large" },
-          502,
-        );
+      const respBytes = await readStreamWithLimit(upstream.body, MAX_TPU_RESPONSE_BYTES);
+      if (respBytes === null) {
+        return jsonResponse(errBody("TPU relay response too large"), 502);
       }
 
-      const rawText = new TextDecoder("utf-8", { fatal: false }).decode(bodyBytes);
+      const rawText = new TextDecoder("utf-8", { fatal: false }).decode(respBytes);
       try {
         JSON.parse(rawText);
       } catch {
-        return jsonResponse(
-          { ok: false, configured: true, error: "TPU relay returned invalid JSON" },
-          502,
-        );
+        return jsonResponse(errBody("TPU relay returned invalid JSON"), 502);
       }
 
       return new Response(rawText, {
@@ -198,18 +185,29 @@ export function createTpuRouter(options?: TpuRouterOptions): Hono {
       });
     } catch (err) {
       if (isAbortError(err)) {
-        return jsonResponse(
-          { ok: false, configured: true, error: "TPU relay health check timed out" },
-          504,
-        );
+        return jsonResponse(errBody(timeoutMessage), 504);
       }
-      return jsonResponse(
-        { ok: false, configured: true, error: "TPU relay unreachable" },
-        502,
-      );
+      return jsonResponse(errBody("TPU relay unreachable"), 502);
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  router.options("/blast", () => new Response(null, { status: 204, headers: CORS_HEADERS }));
+  router.options("/health", () => new Response(null, { status: 204, headers: CORS_HEADERS }));
+
+  router.get("/health", async () => {
+    const relayBase = resolveRelayUrl();
+    if (!relayBase) {
+      return jsonResponse({ ok: false, configured: false }, 200);
+    }
+    return forwardUpstreamJson(
+      `${relayBase}/health`,
+      { method: "GET" },
+      healthTimeoutMs,
+      "TPU relay health check timed out",
+      { ok: false, configured: true },
+    );
   });
 
   router.post("/blast", async (c) => {
@@ -242,49 +240,16 @@ export function createTpuRouter(options?: TpuRouterOptions): Hono {
       return jsonResponse({ error: "Request body exceeds 4 MiB limit" }, 413);
     }
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-
-    try {
-      const upstream = await fetchFn(`${relayBase}/tpu/blast`, {
+    return forwardUpstreamJson(
+      `${relayBase}/tpu/blast`,
+      {
         method: "POST",
         headers: { "content-type": contentType },
         body: Buffer.from(bodyBytes),
-        redirect: "manual",
-        signal: controller.signal,
-      });
-
-      if (upstream.status >= 300 && upstream.status < 400) {
-        return jsonResponse({ error: "TPU relay returned unexpected redirect" }, 502);
-      }
-      if (upstream.status < 200 || upstream.status === 204 || upstream.status === 205 || upstream.status >= 600) {
-        return jsonResponse({ error: "TPU relay returned unexpected status" }, 502);
-      }
-
-      const respBytes = await readStreamWithLimit(upstream.body, MAX_TPU_RESPONSE_BYTES);
-      if (respBytes === null) {
-        return jsonResponse({ error: "TPU relay response too large" }, 502);
-      }
-
-      const rawText = new TextDecoder("utf-8", { fatal: false }).decode(respBytes);
-      try {
-        JSON.parse(rawText);
-      } catch {
-        return jsonResponse({ error: "TPU relay returned invalid JSON" }, 502);
-      }
-
-      return new Response(rawText, {
-        status: upstream.status,
-        headers: JSON_RESPONSE_HEADERS,
-      });
-    } catch (err) {
-      if (isAbortError(err)) {
-        return jsonResponse({ error: "TPU relay request timed out" }, 504);
-      }
-      return jsonResponse({ error: "TPU relay unreachable" }, 502);
-    } finally {
-      clearTimeout(timer);
-    }
+      },
+      timeoutMs,
+      "TPU relay request timed out",
+    );
   });
 
   return router;

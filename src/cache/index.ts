@@ -20,7 +20,6 @@ export {
   getMediaDiskMeta,
   type MediaDiskMeta,
   type MediaDiskRecord,
-  type MediaStreamError,
   type MediaStreamResult,
 } from "./media-disk";
 export {
@@ -30,5 +29,4 @@ export {
   lookupDedupEntry,
   getDedupStats,
   type ContentDedupEntry,
-  type RecordDedupInput,
 } from "./dedup-index";

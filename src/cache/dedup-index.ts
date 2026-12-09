@@ -12,15 +12,6 @@ export interface ContentDedupEntry {
   indexedAt: number;
 }
 
-export interface RecordDedupInput {
-  sha256: string;
-  network: string;
-  txSig: string;
-  mime: string;
-  byteLength: number;
-  indexedAt?: number;
-}
-
 interface ContentDedupRow {
   sha256: string;
   network: string;
@@ -59,7 +50,9 @@ export function normalizeSha256Hex(raw: string | undefined | null): string | nul
  * Uses INSERT OR IGNORE so the first verified canonical tx_sig for a given
  * SHA-256 remains stable across duplicate inscriptions.
  */
-export async function recordDedupEntry(input: RecordDedupInput): Promise<boolean> {
+export async function recordDedupEntry(
+  input: Omit<ContentDedupEntry, "indexedAt"> & { indexedAt?: number },
+): Promise<boolean> {
   const sha256 = normalizeSha256Hex(input.sha256);
   if (!sha256) return false;
   if (!input.txSig || !input.network || !input.mime) return false;
@@ -87,21 +80,10 @@ export async function lookupDedupEntry(
   const db = await getDb();
   prepare(db);
 
+  const baseSelect = `SELECT sha256, network, tx_sig, mime, byte_length, indexed_at FROM content_dedup WHERE sha256 = ?`;
   const row = network
-    ? db
-        .query<ContentDedupRow, [string, string]>(
-          `SELECT sha256, network, tx_sig, mime, byte_length, indexed_at
-           FROM content_dedup
-           WHERE sha256 = ? AND network = ?`,
-        )
-        .get(normalized, network)
-    : db
-        .query<ContentDedupRow, [string]>(
-          `SELECT sha256, network, tx_sig, mime, byte_length, indexed_at
-           FROM content_dedup
-           WHERE sha256 = ?`,
-        )
-        .get(normalized);
+    ? db.query<ContentDedupRow, [string, string]>(`${baseSelect} AND network = ?`).get(normalized, network)
+    : db.query<ContentDedupRow, [string]>(baseSelect).get(normalized);
 
   if (!row) return null;
   return {
