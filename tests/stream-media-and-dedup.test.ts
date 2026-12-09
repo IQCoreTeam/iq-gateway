@@ -90,17 +90,20 @@ describe("Stream-to-Disk Media Engine, HLS, and SHA-256 Dedup Index", () => {
     const app = makeApp(chain);
 
     // 1. First request streams directly to disk and serves Range slice via Bun.file().slice().
+    // Per RFC 9530, 206 carries Repr-Digest only (omitting full-file Content-Digest / X-IQ-Digest).
     const r1 = await app.request(`/media/${id}`, { headers: { Range: "bytes=0-1023" } });
     expect(r1.status).toBe(206);
     expect(r1.headers.get("Content-Type")).toBe("video/mp4");
     expect(r1.headers.get("Content-Disposition")).toBeNull();
     expect(r1.headers.get("Content-Range")).toBe(`bytes 0-1023/${rawBytes.length}`);
     expect(r1.headers.get("Content-Length")).toBe("1024");
-    expect(r1.headers.get("Content-Digest")).toBe(expectedContentDigest);
-    expect(r1.headers.get("X-IQ-Digest")).toBe(expectedIqDigest);
+    expect(r1.headers.get("Repr-Digest")).toBe(expectedContentDigest);
+    expect(r1.headers.get("Content-Digest")).toBeNull();
+    expect(r1.headers.get("X-IQ-Digest")).toBeNull();
     expect(r1.headers.get("Content-Security-Policy")).toBe("default-src 'none'; sandbox");
     expect(r1.headers.get("X-Content-Type-Options")).toBe("nosniff");
     expect(r1.headers.get("Access-Control-Expose-Headers")).toContain("Content-Digest");
+    expect(r1.headers.get("Access-Control-Expose-Headers")).toContain("Repr-Digest");
     expect(r1.headers.get("Access-Control-Expose-Headers")).toContain("X-IQ-Digest");
     expect(Buffer.from(await r1.arrayBuffer()).equals(rawBytes.subarray(0, 1024))).toBe(true);
     expect(chainReads).toBe(1);
@@ -134,8 +137,9 @@ describe("Stream-to-Disk Media Engine, HLS, and SHA-256 Dedup Index", () => {
     expect(rMid.status).toBe(206);
     expect(rMid.headers.get("Content-Range")).toBe(`bytes ${midStart}-${midEnd}/${rawBytes.length}`);
     expect(rMid.headers.get("Content-Length")).toBe("4096");
-    expect(rMid.headers.get("Content-Digest")).toBe(expectedContentDigest);
-    expect(rMid.headers.get("X-IQ-Digest")).toBe(expectedIqDigest);
+    expect(rMid.headers.get("Repr-Digest")).toBe(expectedContentDigest);
+    expect(rMid.headers.get("Content-Digest")).toBeNull();
+    expect(rMid.headers.get("X-IQ-Digest")).toBeNull();
     expect(Buffer.from(await rMid.arrayBuffer()).equals(rawBytes.subarray(midStart, midEnd + 1))).toBe(true);
 
     const rSuffix = await app.request(`/media/${id}`, { headers: { Range: "bytes=-512" } });
@@ -150,12 +154,17 @@ describe("Stream-to-Disk Media Engine, HLS, and SHA-256 Dedup Index", () => {
     });
     expect(r416.status).toBe(416);
     expect(r416.headers.get("Content-Range")).toBe(`bytes */${rawBytes.length}`);
+    expect(r416.headers.get("Repr-Digest")).toBe(expectedContentDigest);
+    expect(r416.headers.get("Content-Digest")).toBeNull();
+    expect(r416.headers.get("X-IQ-Digest")).toBeNull();
 
     const rFull = await app.request(`/media/${id}`);
     expect(rFull.status).toBe(200);
     expect(rFull.headers.get("Content-Length")).toBe(String(rawBytes.length));
+    expect(rFull.headers.get("Repr-Digest")).toBe(expectedContentDigest);
     expect(rFull.headers.get("Content-Digest")).toBe(expectedContentDigest);
     expect(rFull.headers.get("X-IQ-Digest")).toBe(expectedIqDigest);
+    expect(rFull.headers.get("X-IQ-Digest")).toBe(`sha256=${expectedHex}`);
     const fullDownloaded = Buffer.from(await rFull.arrayBuffer());
     expect(fullDownloaded.length).toBe(rawBytes.length);
     expect(sha256Hex(fullDownloaded)).toBe(expectedHex);
@@ -190,10 +199,19 @@ describe("Stream-to-Disk Media Engine, HLS, and SHA-256 Dedup Index", () => {
       expect(res206.status).toBe(206);
       expect(res206.headers.get("content-type")).toBe("video/mp4");
       expect(res206.headers.get("content-range")).toBe(`bytes 4194304-4198399/${rawBytes.length}`);
-      expect(res206.headers.get("content-digest")).toBe(formatContentDigest(expectedHex));
-      expect(res206.headers.get("x-iq-digest")).toBe(formatIqDigest(expectedHex));
+      expect(res206.headers.get("repr-digest")).toBe(formatContentDigest(expectedHex));
+      expect(res206.headers.get("content-digest")).toBeNull();
+      expect(res206.headers.get("x-iq-digest")).toBeNull();
       const slice = Buffer.from(await res206.arrayBuffer());
       expect(slice.equals(rawBytes.subarray(4194304, 4198400))).toBe(true);
+      expect(reads).toBe(1);
+
+      const res200 = await fetch(`${base}/media/${id}`);
+      expect(res200.status).toBe(200);
+      expect(res200.headers.get("repr-digest")).toBe(formatContentDigest(expectedHex));
+      expect(res200.headers.get("content-digest")).toBe(formatContentDigest(expectedHex));
+      expect(res200.headers.get("x-iq-digest")).toBe(`sha256=${expectedHex}`);
+      await res200.arrayBuffer();
       expect(reads).toBe(1);
 
       const dedupRes = await fetch(`${base}/dedup/${expectedHex}`);
@@ -373,20 +391,28 @@ describe("Stream-to-Disk Media Engine, HLS, and SHA-256 Dedup Index", () => {
     expect(resM3u8.headers.get("Content-Security-Policy")).toBe("default-src 'none'; sandbox");
     expect(resM3u8.headers.get("X-Content-Type-Options")).toBe("nosniff");
     expect(resM3u8.headers.get("Content-Disposition")).toBeNull();
+    expect(resM3u8.headers.get("Repr-Digest")).toBe(formatContentDigest(playlistHex));
     expect(resM3u8.headers.get("Content-Digest")).toBe(formatContentDigest(playlistHex));
-    expect(resM3u8.headers.get("X-IQ-Digest")).toBe(formatIqDigest(playlistHex));
+    expect(resM3u8.headers.get("X-IQ-Digest")).toBe(`sha256=${playlistHex}`);
     expect(await resM3u8.text()).toBe(playlistText);
 
-    // Segment .ts (200 + 206 Range)
+    // Segment .ts (206 Range has Repr-Digest only; full 200 has Content-Digest + X-IQ-Digest + Repr-Digest)
     const resTs = await app.request(`/media/${tsId}`, { headers: { Range: "bytes=0-187" } });
     expect(resTs.status).toBe(206);
     expect(resTs.headers.get("Content-Type")).toBe("video/mp2t");
     expect(resTs.headers.get("Content-Security-Policy")).toBe("default-src 'none'; sandbox");
     expect(resTs.headers.get("X-Content-Type-Options")).toBe("nosniff");
     expect(resTs.headers.get("Content-Range")).toBe(`bytes 0-187/${tsSegment.length}`);
-    expect(resTs.headers.get("Content-Digest")).toBe(formatContentDigest(tsHex));
-    expect(resTs.headers.get("X-IQ-Digest")).toBe(formatIqDigest(tsHex));
+    expect(resTs.headers.get("Repr-Digest")).toBe(formatContentDigest(tsHex));
+    expect(resTs.headers.get("Content-Digest")).toBeNull();
+    expect(resTs.headers.get("X-IQ-Digest")).toBeNull();
     expect(Buffer.from(await resTs.arrayBuffer()).equals(tsSegment.subarray(0, 188))).toBe(true);
+
+    const resTsFull = await app.request(`/media/${tsId}`);
+    expect(resTsFull.status).toBe(200);
+    expect(resTsFull.headers.get("Repr-Digest")).toBe(formatContentDigest(tsHex));
+    expect(resTsFull.headers.get("Content-Digest")).toBe(formatContentDigest(tsHex));
+    expect(resTsFull.headers.get("X-IQ-Digest")).toBe(`sha256=${tsHex}`);
 
     // Both HLS assets are automatically indexed in /dedup/:sha256.
     const dedupM3u8 = await app.request(`/dedup/${playlistHex}`);
