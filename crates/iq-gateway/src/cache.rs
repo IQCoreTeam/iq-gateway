@@ -15,6 +15,7 @@ use thiserror::Error;
 
 use crate::auth::{AdminOperatorSender, public_reader};
 use crate::metrics::GatewayMetrics;
+use crate::site::is_sha256_hex;
 use crate::verified::{VerifiedControllers, VerifiedEntryKind};
 
 pub const MAX_SEARCH_QUERY_CHARS: usize = 256;
@@ -33,6 +34,7 @@ pub const TTL_PERMANENT_MISS_SECS: u64 = 30;
 pub enum CacheEntryType {
     Data,
     Img,
+    Media,
     View,
     Site,
     SiteFile,
@@ -49,6 +51,7 @@ impl CacheEntryType {
         match self {
             Self::Data => "data",
             Self::Img => "img",
+            Self::Media => "media",
             Self::View => "view",
             Self::Site => "site",
             Self::SiteFile => "site-file",
@@ -68,7 +71,13 @@ impl CacheEntryType {
             Self::Sns => Some(TTL_SNS_SECS),
             Self::Ens => Some(TTL_ENS_SECS),
             Self::User => Some(TTL_USER_SECS),
-            Self::Data | Self::Img | Self::View | Self::Site | Self::SiteFile | Self::Meta => None,
+            Self::Data
+            | Self::Img
+            | Self::Media
+            | Self::View
+            | Self::Site
+            | Self::SiteFile
+            | Self::Meta => None,
         }
     }
 
@@ -78,6 +87,7 @@ impl CacheEntryType {
             Self::Sns | Self::Ens => VerifiedEntryKind::KindSnsRecord,
             Self::Data
             | Self::Img
+            | Self::Media
             | Self::View
             | Self::Site
             | Self::SiteFile
@@ -133,6 +143,46 @@ pub struct CacheStats {
     pub max_bytes: u64,
     pub blocked_count: u64,
     pub durable_rows: u64,
+    pub dedup_entries: u64,
+    pub dedup_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContentDedupEntry {
+    pub sha256: String,
+    pub network: String,
+    pub tx_sig: String,
+    pub mime: String,
+    pub byte_length: u64,
+    pub indexed_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaDiskMeta {
+    pub mime: String,
+    pub byte_length: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct MediaDiskRecord {
+    pub bin_path: PathBuf,
+    pub mime: String,
+    pub byte_length: u64,
+    pub sha256: String,
+}
+
+pub struct MediaWriteTarget {
+    pub network: String,
+    pub id: String,
+    pub full_key: String,
+    pub rel_bin_path: String,
+    pub bin_tmp_path: PathBuf,
+    pub bin_final_path: PathBuf,
+    pub meta_tmp_path: PathBuf,
+    pub meta_final_path: PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,6 +245,7 @@ pub struct CacheStore {
     mem: Mutex<HashMap<String, MemEntry>>,
     tracked_bytes: AtomicU64,
     tracked_entries: AtomicU64,
+    media_write_seq: AtomicU64,
     metrics: Arc<GatewayMetrics>,
     verified: Arc<VerifiedControllers>,
 }
@@ -251,6 +302,17 @@ impl CacheStore {
             CREATE INDEX IF NOT EXISTS idx_durable_rows_table
                 ON durable_row_index(network, dbroot, table_name, block_time DESC);
 
+            CREATE TABLE IF NOT EXISTS content_dedup (
+                sha256 TEXT PRIMARY KEY,
+                network TEXT NOT NULL,
+                tx_sig TEXT NOT NULL,
+                mime TEXT NOT NULL,
+                byte_length INTEGER NOT NULL,
+                indexed_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_content_dedup_network
+                ON content_dedup(network);
+
             CREATE TABLE IF NOT EXISTS catalog_entries (
                 rowid INTEGER PRIMARY KEY AUTOINCREMENT,
                 id TEXT UNIQUE NOT NULL,
@@ -303,6 +365,7 @@ impl CacheStore {
             mem: Mutex::new(HashMap::new()),
             tracked_bytes: AtomicU64::new(u64::try_from(initial_bytes).unwrap_or(0)),
             tracked_entries: AtomicU64::new(u64::try_from(initial_entries).unwrap_or(0)),
+            media_write_seq: AtomicU64::new(1),
             metrics,
             verified,
         })
@@ -322,12 +385,19 @@ impl CacheStore {
             conn.query_row("SELECT COUNT(*) FROM blocked_content", [], |r| r.get(0))?;
         let durable_rows: i64 =
             conn.query_row("SELECT COUNT(*) FROM durable_row_index", [], |r| r.get(0))?;
+        let (dedup_entries, dedup_bytes): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(byte_length), 0) FROM content_dedup",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
         Ok(CacheStats {
             entries: self.tracked_entry_count(),
             total_bytes: self.tracked_disk_bytes(),
             max_bytes: self.max_bytes,
             blocked_count: u64::try_from(blocked_count).unwrap_or(0),
             durable_rows: u64::try_from(durable_rows).unwrap_or(0),
+            dedup_entries: u64::try_from(dedup_entries).unwrap_or(0),
+            dedup_bytes: u64::try_from(dedup_bytes).unwrap_or(0),
         })
     }
 
@@ -401,13 +471,16 @@ impl CacheStore {
                 "DELETE FROM catalog_entries WHERE tx_id = ?1 OR id = ?1",
                 params![target_id],
             )?;
+            conn.execute(
+                "DELETE FROM content_dedup WHERE tx_sig = ?1",
+                params![target_id],
+            )?;
         }
 
         let mut removed_bytes: u64 = 0;
         let removed_count = u64::try_from(removed_paths.len()).unwrap_or(0);
         for (rel_path, size) in removed_paths {
-            let full_path = self.cache_dir.join(&rel_path);
-            let _ = fs::remove_file(full_path);
+            remove_cache_file_and_meta(&self.cache_dir, &rel_path);
             removed_bytes = removed_bytes.saturating_add(u64::try_from(size).unwrap_or(0));
         }
         self.sub_tracked(removed_count, removed_bytes);
@@ -569,8 +642,11 @@ impl CacheStore {
             .ttl_secs()
             .map(|ttl| now.saturating_add(i64::try_from(ttl).unwrap_or(60)));
         let digest_hex = hex::encode(Sha256::digest(bytes));
-        let key_hash = &hex::encode(Sha256::digest(full_key.as_bytes()))[..24];
-        let ext = if matches!(entry_type, CacheEntryType::Img | CacheEntryType::SiteFile) {
+        let key_hash = cache_key_hash(&full_key);
+        let ext = if matches!(
+            entry_type,
+            CacheEntryType::Img | CacheEntryType::Media | CacheEntryType::SiteFile
+        ) {
             "bin"
         } else {
             "json"
@@ -694,6 +770,302 @@ impl CacheStore {
         if let Ok(mut mem) = self.mem.lock() {
             mem.retain(|k, _| !k.starts_with(&full_prefix));
         }
+        let like_pattern = format!("{full_prefix}%");
+        let removed_paths: Vec<(String, i64)> = if let Ok(conn) = self.conn.lock() {
+            let mut found = Vec::new();
+            if let Ok(mut stmt) =
+                conn.prepare("SELECT path, size FROM cache_entries WHERE key LIKE ?1")
+                && let Ok(rows) = stmt.query_map(params![like_pattern], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })
+            {
+                for row in rows.flatten() {
+                    found.push(row);
+                }
+            }
+            let _ = conn.execute(
+                "DELETE FROM cache_entries WHERE key LIKE ?1",
+                params![like_pattern],
+            );
+            found
+        } else {
+            Vec::new()
+        };
+        let mut removed_bytes = 0_u64;
+        let removed_count = u64::try_from(removed_paths.len()).unwrap_or(0);
+        for (rel_path, size) in removed_paths {
+            remove_cache_file_and_meta(&self.cache_dir, &rel_path);
+            removed_bytes = removed_bytes.saturating_add(u64::try_from(size).unwrap_or(0));
+        }
+        self.sub_tracked(removed_count, removed_bytes);
+    }
+
+    /// Allocates unique atomic temporary and final paths (`media/<hash>.bin` + `.meta.json`)
+    /// for streaming decoded media directly to disk without holding the full blob in RAM.
+    pub fn prepare_media_write(
+        &self,
+        network: &str,
+        id: &str,
+    ) -> Result<MediaWriteTarget, CacheError> {
+        let full_key = format!("media:{network}:{id}");
+        let key_hash = cache_key_hash(&full_key);
+        let rel_dir = PathBuf::from(CacheEntryType::Media.as_str());
+        let abs_dir = self.cache_dir.join(&rel_dir);
+        fs::create_dir_all(&abs_dir)?;
+        let seq = self.media_write_seq.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let rel_bin = rel_dir.join(format!("{key_hash}.bin"));
+        let bin_final_path = self.cache_dir.join(&rel_bin);
+        let meta_final_path = abs_dir.join(format!("{key_hash}.meta.json"));
+        let bin_tmp_path = abs_dir.join(format!(".{key_hash}.{pid}.{seq}.bin.tmp"));
+        let meta_tmp_path = abs_dir.join(format!(".{key_hash}.{pid}.{seq}.meta.tmp"));
+        Ok(MediaWriteTarget {
+            network: network.to_string(),
+            id: id.to_string(),
+            full_key,
+            rel_bin_path: rel_bin.to_string_lossy().to_string(),
+            bin_tmp_path,
+            bin_final_path,
+            meta_tmp_path,
+            meta_final_path,
+        })
+    }
+
+    /// Atomically commits a streamed `.bin.tmp` file + `.meta.json` pair under the SQLite
+    /// lock, honoring HTTP 451 denial (`write_unless_denied`), bounded LRU pruning, and
+    /// durable `content_dedup` indexing.
+    pub fn commit_streamed_media(
+        &self,
+        target: &MediaWriteTarget,
+        meta: &MediaDiskMeta,
+    ) -> Result<MediaDiskRecord, CacheError> {
+        let now = now_unix_secs();
+        let new_size = meta.byte_length;
+        let new_size_i64 = i64::try_from(new_size).unwrap_or(i64::MAX);
+        let reader = public_reader();
+
+        {
+            let conn = self.conn.lock().map_err(|_| CacheError::LockPoisoned)?;
+            let is_denied: Option<String> = conn
+                .query_row(
+                    "SELECT target_id FROM blocked_content WHERE target_id = ?1",
+                    params![target.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if is_denied.is_some() {
+                let _ = fs::remove_file(&target.bin_tmp_path);
+                let _ = fs::remove_file(&target.meta_tmp_path);
+                let _ = self.verified.verify_key_single_flight_write(
+                    &reader,
+                    0,
+                    CacheEntryType::Media.verified_kind(),
+                    true,
+                    None,
+                    1,
+                );
+                self.metrics
+                    .moderation_blocked_451_total
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(CacheError::Blocked451(target.id.clone()));
+            }
+
+            let existing_size: Option<i64> = conn
+                .query_row(
+                    "SELECT size FROM cache_entries WHERE key = ?1",
+                    params![target.full_key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+
+            let meta_bytes = serde_json::to_vec(meta)
+                .map_err(|e| CacheError::Io(std::io::Error::other(e.to_string())))?;
+            fs::write(&target.meta_tmp_path, &meta_bytes)?;
+            fs::rename(&target.bin_tmp_path, &target.bin_final_path)?;
+            if let Err(err) = fs::rename(&target.meta_tmp_path, &target.meta_final_path) {
+                let _ = fs::remove_file(&target.meta_tmp_path);
+                return Err(CacheError::Io(err));
+            }
+
+            conn.execute(
+                "INSERT INTO cache_entries(key, type, target_id, path, size, sha256, expires_at, created_at, last_accessed)
+                 VALUES (?1, 'media', ?2, ?3, ?4, ?5, NULL, ?6, ?6)
+                 ON CONFLICT(key) DO UPDATE SET
+                   path = excluded.path,
+                   size = excluded.size,
+                   sha256 = excluded.sha256,
+                   expires_at = NULL,
+                   last_accessed = excluded.last_accessed",
+                params![
+                    target.full_key,
+                    target.id,
+                    target.rel_bin_path,
+                    new_size_i64,
+                    meta.sha256,
+                    now
+                ],
+            )?;
+
+            record_dedup_locked(
+                &conn,
+                &meta.sha256,
+                &target.network,
+                &target.id,
+                &meta.mime,
+                new_size_i64,
+                now,
+            );
+
+            match existing_size {
+                Some(old) => {
+                    let old_u64 = u64::try_from(old).unwrap_or(0);
+                    if new_size >= old_u64 {
+                        self.tracked_bytes
+                            .fetch_add(new_size - old_u64, Ordering::Relaxed);
+                    } else {
+                        self.sub_tracked(0, old_u64 - new_size);
+                    }
+                }
+                None => {
+                    self.tracked_entries.fetch_add(1, Ordering::Relaxed);
+                    self.tracked_bytes.fetch_add(new_size, Ordering::Relaxed);
+                }
+            }
+
+            self.prune_if_needed_locked(&conn, &target.full_key)?;
+        }
+
+        let units = i64::try_from((new_size / 1024).clamp(1, 90)).unwrap_or(1);
+        let _ = self.verified.verify_key_single_flight_write(
+            &reader,
+            0,
+            CacheEntryType::Media.verified_kind(),
+            false,
+            None,
+            units,
+        );
+        self.metrics
+            .media_streamed_total
+            .fetch_add(1, Ordering::Relaxed);
+
+        Ok(MediaDiskRecord {
+            bin_path: target.bin_final_path.clone(),
+            mime: meta.mime.clone(),
+            byte_length: meta.byte_length,
+            sha256: meta.sha256.clone(),
+        })
+    }
+
+    /// Reads persistent `.bin` + `.meta.json` media metadata without loading binary bytes into RAM.
+    pub fn get_media_disk_entry(
+        &self,
+        network: &str,
+        id: &str,
+    ) -> Result<Option<MediaDiskRecord>, CacheError> {
+        if self.is_blocked(id)?.is_some() {
+            self.metrics
+                .moderation_blocked_451_total
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(CacheError::Blocked451(id.to_string()));
+        }
+
+        let full_key = format!("media:{network}:{id}");
+        let rel_path: Option<String> = {
+            let conn = self.conn.lock().map_err(|_| CacheError::LockPoisoned)?;
+            conn.query_row(
+                "SELECT path FROM cache_entries WHERE key = ?1",
+                params![full_key],
+                |r| r.get(0),
+            )
+            .optional()?
+        };
+        let Some(rel_bin) = rel_path else {
+            return Ok(None);
+        };
+        let bin_path = self.cache_dir.join(&rel_bin);
+        let meta_path = meta_path_for_bin(&bin_path);
+        let Ok(meta_bytes) = fs::read(&meta_path) else {
+            return Ok(None);
+        };
+        let Ok(meta) = serde_json::from_slice::<MediaDiskMeta>(&meta_bytes) else {
+            return Ok(None);
+        };
+        if !is_sha256_hex(&meta.sha256) || meta.byte_length == 0 {
+            return Ok(None);
+        }
+        let Ok(bin_stat) = fs::metadata(&bin_path) else {
+            return Ok(None);
+        };
+        if !bin_stat.is_file() || bin_stat.len() != meta.byte_length {
+            return Ok(None);
+        }
+
+        let now = now_unix_secs();
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute(
+                "UPDATE cache_entries SET last_accessed = ?1 WHERE key = ?2",
+                params![now, full_key],
+            );
+            record_dedup_locked(
+                &conn,
+                &meta.sha256.to_ascii_lowercase(),
+                network,
+                id,
+                &meta.mime,
+                i64::try_from(meta.byte_length).unwrap_or(i64::MAX),
+                now,
+            );
+        }
+        self.metrics.cache_hits_total.fetch_add(1, Ordering::Relaxed);
+
+        Ok(Some(MediaDiskRecord {
+            bin_path,
+            mime: meta.mime,
+            byte_length: meta.byte_length,
+            sha256: meta.sha256.to_ascii_lowercase(),
+        }))
+    }
+
+    pub fn has_media_on_disk(&self, network: &str, id: &str) -> bool {
+        matches!(self.get_media_disk_entry(network, id), Ok(Some(_)))
+    }
+
+    pub fn lookup_dedup_entry(
+        &self,
+        sha256: &str,
+        network: Option<&str>,
+    ) -> Result<Option<ContentDedupEntry>, CacheError> {
+        if !is_sha256_hex(sha256) {
+            return Ok(None);
+        }
+        let normalized = sha256.to_ascii_lowercase();
+        let conn = self.conn.lock().map_err(|_| CacheError::LockPoisoned)?;
+        let found = conn
+            .query_row(
+                "SELECT d.sha256, d.network, d.tx_sig, d.mime, d.byte_length, d.indexed_at
+                 FROM content_dedup d
+                 WHERE d.sha256 = ?1
+                   AND (?2 IS NULL OR d.network = ?2)
+                   AND NOT EXISTS (SELECT 1 FROM blocked_content b WHERE b.target_id = d.tx_sig)",
+                params![normalized, network],
+                |r| {
+                    Ok(ContentDedupEntry {
+                        sha256: r.get(0)?,
+                        network: r.get(1)?,
+                        tx_sig: r.get(2)?,
+                        mime: r.get(3)?,
+                        byte_length: u64::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
+                        indexed_at: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+        if found.is_some() {
+            self.metrics
+                .media_dedup_hits_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(found)
     }
 
     /// Writes a verified chain row into `durable_row_index` (which is NEVER pruned
@@ -963,7 +1335,7 @@ impl CacheStore {
             let conn = self.conn.lock().map_err(|_| CacheError::LockPoisoned)?;
             conn.execute("DELETE FROM cache_entries WHERE key = ?1", params![full_key])?;
         }
-        let _ = fs::remove_file(self.cache_dir.join(rel_path));
+        remove_cache_file_and_meta(&self.cache_dir, rel_path);
         self.sub_tracked(1, u64::try_from(size).unwrap_or(0));
         Ok(())
     }
@@ -1001,7 +1373,7 @@ impl CacheStore {
         let evicted_count = u64::try_from(to_evict.len()).unwrap_or(0);
         for (k, rel_path, sz) in to_evict {
             conn.execute("DELETE FROM cache_entries WHERE key = ?1", params![k])?;
-            let _ = fs::remove_file(self.cache_dir.join(&rel_path));
+            remove_cache_file_and_meta(&self.cache_dir, &rel_path);
             evicted_bytes = evicted_bytes.saturating_add(u64::try_from(sz).unwrap_or(0));
             if let Ok(mut mem) = self.mem.lock() {
                 mem.remove(&k);
@@ -1071,4 +1443,43 @@ pub fn now_unix_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
         .unwrap_or(0)
+}
+
+fn record_dedup_locked(
+    conn: &Connection,
+    sha256: &str,
+    network: &str,
+    tx_sig: &str,
+    mime: &str,
+    byte_length: i64,
+    indexed_at: i64,
+) {
+    let _ = conn.execute(
+        "INSERT OR IGNORE INTO content_dedup(sha256, network, tx_sig, mime, byte_length, indexed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![sha256, network, tx_sig, mime, byte_length, indexed_at],
+    );
+}
+
+fn cache_key_hash(full_key: &str) -> String {
+    let hex_digest = hex::encode(Sha256::digest(full_key.as_bytes()));
+    hex_digest[..24].to_string()
+}
+
+fn meta_path_for_bin(bin_path: &Path) -> PathBuf {
+    let mut s = bin_path.to_string_lossy().to_string();
+    if let Some(stem) = s.strip_suffix(".bin") {
+        s = format!("{stem}.meta.json");
+    } else {
+        s.push_str(".meta.json");
+    }
+    PathBuf::from(s)
+}
+
+fn remove_cache_file_and_meta(cache_dir: &Path, rel_path: &str) {
+    let full_path = cache_dir.join(rel_path);
+    let _ = fs::remove_file(&full_path);
+    if rel_path.ends_with(".bin") {
+        let _ = fs::remove_file(meta_path_for_bin(&full_path));
+    }
 }

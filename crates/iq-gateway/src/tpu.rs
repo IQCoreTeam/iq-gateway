@@ -1,0 +1,1467 @@
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use arc_swap::ArcSwap;
+use axum::http::StatusCode;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use bytes::Bytes;
+use ed25519_dalek::SigningKey;
+use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+use quinn::{
+    ClientConfig, Connection, Endpoint, EndpointConfig, IdleTimeout, ServerConfig, TokioRuntime,
+    TransportConfig, VarInt,
+};
+use rand::rngs::OsRng;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::{
+    DigitallySignedStruct, DistinguishedName, Error as RustlsError, NamedGroup, SignatureScheme,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+use tokio::sync::{Mutex, Notify, Semaphore, watch};
+
+use crate::config::{TpuConfig, TpuMode};
+use crate::metrics::GatewayMetrics;
+use crate::tx_filter::{
+    ChunkStageStore, FilterRejectReason, MAX_TX_V1_SIZE, PostChunkPayload, RecentSigDedup,
+    TxAllowlistFilter, ValidatedTx,
+};
+
+const SOLANA_TPU_ALPN: &[u8] = b"solana-tpu";
+const MOCK_DELIVERY_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const BUFFER_SIZE_LADDER: [usize; 4] = [
+    8 * 1024 * 1024,
+    7 * 1024 * 1024,
+    4 * 1024 * 1024,
+    2 * 1024 * 1024,
+];
+
+const PKCS8_PREFIX: [u8; 16] = [
+    0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+];
+
+const CERT_DER_PREFIX: [u8; 100] = [
+    0x30, 0x81, 0xf6, 0x30, 0x81, 0xa9, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x08, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x30, 0x16, 0x31, 0x14,
+    0x30, 0x12, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x0b, 0x53, 0x6f, 0x6c, 0x61, 0x6e, 0x61, 0x20,
+    0x6e, 0x6f, 0x64, 0x65, 0x30, 0x20, 0x17, 0x0d, 0x37, 0x30, 0x30, 0x31, 0x30, 0x31, 0x30, 0x30,
+    0x30, 0x30, 0x30, 0x30, 0x5a, 0x18, 0x0f, 0x34, 0x30, 0x39, 0x36, 0x30, 0x31, 0x30, 0x31, 0x30,
+    0x30, 0x30, 0x30, 0x30, 0x30, 0x5a, 0x30, 0x00, 0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65,
+    0x70, 0x03, 0x21, 0x00,
+];
+
+const CERT_DER_EXTENSION: [u8; 117] = [
+    0xa3, 0x29, 0x30, 0x27, 0x30, 0x17, 0x06, 0x03, 0x55, 0x1d, 0x11, 0x01, 0x01, 0xff, 0x04, 0x0d,
+    0x30, 0x0b, 0x82, 0x09, 0x6c, 0x6f, 0x63, 0x61, 0x6c, 0x68, 0x6f, 0x73, 0x74, 0x30, 0x0c, 0x06,
+    0x03, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x02, 0x30, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b,
+    0x65, 0x70, 0x03, 0x41, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff,
+];
+
+fn solana_crypto_provider() -> Arc<CryptoProvider> {
+    // Solana TPU validators use X25519-only TLS 1.3 (no post-quantum ML-KEM), matching Agave.
+    #[allow(deprecated)]
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider
+        .kx_groups
+        .retain(|kx| kx.name() == NamedGroup::X25519);
+    Arc::new(provider)
+}
+
+#[derive(Clone)]
+struct QuicIdentity {
+    cert_der: Vec<u8>,
+    pkcs8_der: Vec<u8>,
+}
+
+impl QuicIdentity {
+    fn generate_random() -> Self {
+        let signing_key = SigningKey::generate(&mut OsRng);
+        let secret = signing_key.to_bytes();
+        let pubkey = signing_key.verifying_key().to_bytes();
+
+        let mut pkcs8_der = Vec::with_capacity(PKCS8_PREFIX.len() + secret.len());
+        pkcs8_der.extend_from_slice(&PKCS8_PREFIX);
+        pkcs8_der.extend_from_slice(&secret);
+
+        let mut cert_der =
+            Vec::with_capacity(CERT_DER_PREFIX.len() + pubkey.len() + CERT_DER_EXTENSION.len());
+        cert_der.extend_from_slice(&CERT_DER_PREFIX);
+        cert_der.extend_from_slice(&pubkey);
+        cert_der.extend_from_slice(&CERT_DER_EXTENSION);
+
+        Self {
+            cert_der,
+            pkcs8_der,
+        }
+    }
+
+    fn build_client_crypto(&self) -> Result<QuicClientConfig, String> {
+        let provider = solana_crypto_provider();
+        let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| format!("configure TLS 1.3 client: {e}"))?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(SkipServerVerification(provider)))
+            .with_client_auth_cert(
+                vec![CertificateDer::from(self.cert_der.clone())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.pkcs8_der.clone())),
+            )
+            .map_err(|e| format!("configure Ed25519 client cert: {e}"))?;
+        tls.enable_early_data = false;
+        tls.alpn_protocols = vec![SOLANA_TPU_ALPN.to_vec()];
+        QuicClientConfig::try_from(tls).map_err(|e| format!("build quinn client config: {e}"))
+    }
+
+    fn build_server_crypto(&self) -> Result<QuicServerConfig, String> {
+        let provider = solana_crypto_provider();
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| format!("configure TLS 1.3 server: {e}"))?
+            .with_client_cert_verifier(Arc::new(SkipClientVerification(provider)))
+            .with_single_cert(
+                vec![CertificateDer::from(self.cert_der.clone())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.pkcs8_der.clone())),
+            )
+            .map_err(|e| format!("configure Ed25519 server cert: {e}"))?;
+        tls.alpn_protocols = vec![SOLANA_TPU_ALPN.to_vec()];
+        QuicServerConfig::try_from(tls).map_err(|e| format!("build quinn server config: {e}"))
+    }
+}
+
+#[derive(Debug)]
+struct SkipServerVerification(Arc<CryptoProvider>);
+
+impl ServerCertVerifier for SkipServerVerification {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, RustlsError> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+#[derive(Debug)]
+struct SkipClientVerification(Arc<CryptoProvider>);
+
+impl ClientCertVerifier for SkipClientVerification {
+    fn offer_client_auth(&self) -> bool {
+        true
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        false
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _now: UnixTime,
+    ) -> Result<ClientCertVerified, RustlsError> {
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// Binds a non-blocking UDP socket with large send/recv buffers (up to 8 MiB).
+/// Passed to `quinn::Endpoint::new`, which uses `quinn-udp`'s `fast-apple-datapath`
+/// (`sendmsg_x`/`recvmsg_x`) on macOS and UDP GSO/GRO on Linux with zero `unsafe` here.
+fn bind_tuned_udp_socket(bind_addr: SocketAddr) -> Result<UdpSocket, String> {
+    let domain = Domain::for_address(bind_addr);
+    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))
+        .map_err(|e| format!("create UDP socket: {e}"))?;
+    socket
+        .set_nonblocking(true)
+        .map_err(|e| format!("set UDP nonblocking: {e}"))?;
+    for size in BUFFER_SIZE_LADDER {
+        if socket.set_send_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    for size in BUFFER_SIZE_LADDER {
+        if socket.set_recv_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    socket
+        .bind(&SockAddr::from(bind_addr))
+        .map_err(|e| format!("bind UDP {bind_addr}: {e}"))?;
+    Ok(UdpSocket::from(socket))
+}
+
+struct QuicEndpointSlot {
+    endpoint: Endpoint,
+    conns: ArcSwap<HashMap<SocketAddr, Connection>>,
+    control_lock: Mutex<()>,
+}
+
+struct TpuQuicPool {
+    endpoints: Vec<QuicEndpointSlot>,
+    rr_cursor: AtomicUsize,
+    handshake_timeout: Duration,
+    streams_sent: AtomicU64,
+    streams_failed: AtomicU64,
+}
+
+impl TpuQuicPool {
+    fn new(num_endpoints: usize, bind_ip: IpAddr, local_mode: bool) -> Result<Arc<Self>, String> {
+        let count = num_endpoints.max(1);
+        let mut transport = TransportConfig::default();
+        transport.datagram_receive_buffer_size(None);
+        transport.max_concurrent_bidi_streams(0u32.into());
+        transport.max_concurrent_uni_streams(0u32.into());
+        let idle = IdleTimeout::try_from(Duration::from_secs(10))
+            .map_err(|e| format!("invalid idle timeout: {e}"))?;
+        transport.max_idle_timeout(Some(idle));
+        transport.keep_alive_interval(Some(Duration::from_secs(1)));
+        transport.send_fairness(false);
+        transport.enable_segmentation_offload(true);
+        transport.initial_mtu(1200);
+        transport.initial_rtt(Duration::from_millis(if local_mode { 5 } else { 50 }));
+        transport.send_window(if local_mode {
+            32 * 1024 * 1024
+        } else {
+            16 * 1024 * 1024
+        });
+        let transport = Arc::new(transport);
+
+        let mut endpoints = Vec::with_capacity(count);
+        for _ in 0..count {
+            let identity = QuicIdentity::generate_random();
+            let crypto = identity.build_client_crypto()?;
+            let mut client_cfg = ClientConfig::new(Arc::new(crypto));
+            client_cfg.transport_config(Arc::clone(&transport));
+
+            let udp = bind_tuned_udp_socket(SocketAddr::new(bind_ip, 0))?;
+            let mut endpoint =
+                Endpoint::new(EndpointConfig::default(), None, udp, Arc::new(TokioRuntime))
+                    .map_err(|e| format!("create quinn endpoint: {e}"))?;
+            endpoint.set_default_client_config(client_cfg);
+            endpoints.push(QuicEndpointSlot {
+                endpoint,
+                conns: ArcSwap::from_pointee(HashMap::new()),
+                control_lock: Mutex::new(()),
+            });
+        }
+
+        Ok(Arc::new(Self {
+            endpoints,
+            rr_cursor: AtomicUsize::new(0),
+            handshake_timeout: Duration::from_secs(3),
+            streams_sent: AtomicU64::new(0),
+            streams_failed: AtomicU64::new(0),
+        }))
+    }
+
+    async fn prewarm_peer(&self, peer: SocketAddr) -> usize {
+        let sni = format!("{}.{}.sol", peer.ip(), peer.port());
+        let timeout_dur = self.handshake_timeout;
+        let mut handles = Vec::with_capacity(self.endpoints.len());
+
+        for (idx, ep) in self.endpoints.iter().enumerate() {
+            if let Some(conn) = ep.conns.load().get(&peer)
+                && conn.close_reason().is_none()
+            {
+                handles.push(tokio::spawn(async move { Ok::<(usize, Option<Connection>), ()>((idx, None)) }));
+                continue;
+            }
+            let endpoint = ep.endpoint.clone();
+            let sni_clone = sni.clone();
+            handles.push(tokio::spawn(async move {
+                let connecting = endpoint.connect(peer, &sni_clone).map_err(|_| ())?;
+                let conn = tokio::time::timeout(timeout_dur, connecting)
+                    .await
+                    .map_err(|_| ())?
+                    .map_err(|_| ())?;
+                Ok((idx, Some(conn)))
+            }));
+        }
+
+        let mut connected = 0usize;
+        for handle in handles {
+            if let Ok(Ok((idx, maybe_conn))) = handle.await {
+                connected += 1;
+                if let Some(conn) = maybe_conn {
+                    let ep = &self.endpoints[idx];
+                    let _guard = ep.control_lock.lock().await;
+                    let mut next = (**ep.conns.load()).clone();
+                    next.insert(peer, conn);
+                    ep.conns.store(Arc::new(next));
+                }
+            }
+        }
+        connected
+    }
+
+    async fn prewarm_peers(self: &Arc<Self>, peers: &[SocketAddr]) -> usize {
+        let mut tasks = Vec::with_capacity(peers.len());
+        for &peer in peers {
+            let pool = Arc::clone(self);
+            tasks.push(tokio::spawn(async move { pool.prewarm_peer(peer).await }));
+        }
+        let mut warmed = 0usize;
+        for t in tasks {
+            if let Ok(n) = t.await
+                && n > 0
+            {
+                warmed += 1;
+            }
+        }
+        warmed
+    }
+
+    async fn prune_closed(&self) {
+        for ep in &self.endpoints {
+            let current = ep.conns.load();
+            if current.values().any(|c| c.close_reason().is_some()) {
+                let _guard = ep.control_lock.lock().await;
+                let mut next = (**ep.conns.load()).clone();
+                next.retain(|_, c| c.close_reason().is_none());
+                ep.conns.store(Arc::new(next));
+            }
+        }
+    }
+
+    fn count_warm_peers(&self, peers: &[SocketAddr]) -> usize {
+        peers
+            .iter()
+            .filter(|peer| {
+                self.endpoints.iter().any(|ep| {
+                    ep.conns
+                        .load()
+                        .get(peer)
+                        .is_some_and(|c| c.close_reason().is_none())
+                })
+            })
+            .count()
+    }
+
+    fn get_warm_connection(&self, peer: SocketAddr) -> Option<Connection> {
+        let len = self.endpoints.len();
+        let start = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % len;
+        for offset in 0..len {
+            let ep = &self.endpoints[(start + offset) % len];
+            if let Some(conn) = ep.conns.load().get(&peer)
+                && conn.close_reason().is_none()
+            {
+                return Some(conn.clone());
+            }
+        }
+        None
+    }
+
+    async fn send_tx_to_peer(&self, peer: SocketAddr, tx: Bytes) -> bool {
+        let Some(conn) = self.get_warm_connection(peer) else {
+            self.streams_failed.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+        let sent = async {
+            let mut stream = conn.open_uni().await.ok()?;
+            stream.write_chunk(tx).await.ok()?;
+            stream.finish().ok()?;
+            Some(())
+        }
+        .await
+        .is_some();
+        if sent {
+            self.streams_sent.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.streams_failed.fetch_add(1, Ordering::Relaxed);
+        }
+        sent
+    }
+
+    fn close_all(&self) {
+        for ep in &self.endpoints {
+            ep.endpoint.close(0u32.into(), b"shutdown");
+        }
+    }
+}
+
+struct MockTpuValidator {
+    addr: SocketAddr,
+    endpoint: Endpoint,
+    streams_received: Arc<AtomicU64>,
+    valid_txs: Arc<AtomicU64>,
+    invalid_txs: Arc<AtomicU64>,
+    streams_notify: Arc<Notify>,
+    target_streams: Arc<AtomicU64>,
+}
+
+impl MockTpuValidator {
+    fn start(filter: TxAllowlistFilter) -> Result<Self, String> {
+        let identity = QuicIdentity::generate_random();
+        let crypto = identity.build_server_crypto()?;
+        let mut transport = TransportConfig::default();
+        transport.max_concurrent_bidi_streams(0u32.into());
+        transport.max_concurrent_uni_streams(VarInt::from_u32(4096));
+        transport.receive_window(VarInt::from_u32(64 * 1024 * 1024));
+        transport.stream_receive_window(VarInt::from_u32(1024 * 1024));
+        let idle = IdleTimeout::try_from(Duration::from_secs(30))
+            .map_err(|e| format!("invalid mock idle timeout: {e}"))?;
+        transport.max_idle_timeout(Some(idle));
+        transport.initial_mtu(1200);
+        transport.initial_rtt(Duration::from_millis(5));
+        transport.enable_segmentation_offload(true);
+
+        let mut server_cfg = ServerConfig::with_crypto(Arc::new(crypto));
+        server_cfg.transport_config(Arc::new(transport));
+
+        let udp = bind_tuned_udp_socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))?;
+        let addr = udp
+            .local_addr()
+            .map_err(|e| format!("mock validator local_addr: {e}"))?;
+        let endpoint = Endpoint::new(
+            EndpointConfig::default(),
+            Some(server_cfg),
+            udp,
+            Arc::new(TokioRuntime),
+        )
+        .map_err(|e| format!("start mock validator endpoint: {e}"))?;
+
+        let streams_received = Arc::new(AtomicU64::new(0));
+        let valid_txs = Arc::new(AtomicU64::new(0));
+        let invalid_txs = Arc::new(AtomicU64::new(0));
+        let streams_notify = Arc::new(Notify::new());
+        let target_streams = Arc::new(AtomicU64::new(u64::MAX));
+
+        let ep_accept = endpoint.clone();
+        let sr_accept = Arc::clone(&streams_received);
+        let vt_accept = Arc::clone(&valid_txs);
+        let it_accept = Arc::clone(&invalid_txs);
+        let sn_accept = Arc::clone(&streams_notify);
+        let ts_accept = Arc::clone(&target_streams);
+        let filter_arc = Arc::new(filter);
+
+        tokio::spawn(async move {
+            while let Some(incoming) = ep_accept.accept().await {
+                let sr_conn = Arc::clone(&sr_accept);
+                let vt_conn = Arc::clone(&vt_accept);
+                let it_conn = Arc::clone(&it_accept);
+                let sn_conn = Arc::clone(&sn_accept);
+                let ts_conn = Arc::clone(&ts_accept);
+                let f_conn = Arc::clone(&filter_arc);
+                tokio::spawn(async move {
+                    let Ok(conn) = incoming.await else {
+                        return;
+                    };
+                    loop {
+                        let Ok(mut recv) = conn.accept_uni().await else {
+                            break;
+                        };
+                        let sr_s = Arc::clone(&sr_conn);
+                        let vt_s = Arc::clone(&vt_conn);
+                        let it_s = Arc::clone(&it_conn);
+                        let sn_s = Arc::clone(&sn_conn);
+                        let ts_s = Arc::clone(&ts_conn);
+                        let f_s = Arc::clone(&f_conn);
+                        tokio::spawn(async move {
+                            match recv.read_to_end(MAX_TX_V1_SIZE + 1).await {
+                                Ok(buf) if f_s.validate_tx(&buf).is_ok() => {
+                                    vt_s.fetch_add(1, Ordering::Relaxed);
+                                }
+                                _ => {
+                                    it_s.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            let prev = sr_s.fetch_add(1, Ordering::Relaxed);
+                            if prev + 1 >= ts_s.load(Ordering::Relaxed) {
+                                sn_s.notify_waiters();
+                            }
+                        });
+                    }
+                });
+            }
+        });
+
+        Ok(Self {
+            addr,
+            endpoint,
+            streams_received,
+            valid_txs,
+            invalid_txs,
+            streams_notify,
+            target_streams,
+        })
+    }
+
+    async fn wait_until_streams_received(&self, target: u64, timeout: Duration) {
+        self.target_streams.store(target, Ordering::Relaxed);
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if self.streams_received.load(Ordering::Relaxed) >= target {
+                return;
+            }
+            let notified = self.streams_notify.notified();
+            if self.streams_received.load(Ordering::Relaxed) >= target {
+                return;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    fn shutdown(&self) {
+        self.endpoint.close(0u32.into(), b"done");
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ValidatorContact {
+    tpu_quic: Option<SocketAddr>,
+    tpu_forwards_quic: Option<SocketAddr>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct TopologySnapshot {
+    leaders: Vec<(Option<SocketAddr>, Option<SocketAddr>)>,
+}
+
+impl TopologySnapshot {
+    fn target_addrs(&self, fanout: usize, prefer_forwards: bool) -> Vec<SocketAddr> {
+        let mut out = Vec::with_capacity(fanout);
+        let mut seen = HashSet::with_capacity(fanout * 2);
+        for &(tpu, fwd) in &self.leaders {
+            let addr = if prefer_forwards { fwd.or(tpu) } else { tpu.or(fwd) };
+            if let Some(a) = addr
+                && seen.insert(a)
+            {
+                out.push(a);
+                if out.len() >= fanout {
+                    break;
+                }
+            }
+        }
+        out
+    }
+}
+
+async fn fetch_rpc_result<T: for<'de> Deserialize<'de>>(
+    http: &reqwest::Client,
+    rpc_url: &str,
+    method: &str,
+    params: Value,
+) -> Result<T, String> {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params,
+    });
+    let resp = http
+        .post(rpc_url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("RPC {method} transport error: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("RPC {method} HTTP {}", resp.status()));
+    }
+    let val: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("RPC {method} JSON decode error: {e}"))?;
+    if let Some(err) = val.get("error") {
+        return Err(format!("RPC {method} error: {err}"));
+    }
+    let result = val
+        .get("result")
+        .cloned()
+        .ok_or_else(|| format!("RPC {method} missing result"))?;
+    serde_json::from_value(result).map_err(|e| format!("RPC {method} parse result: {e}"))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawClusterNode {
+    pubkey: String,
+    tpu_quic: Option<String>,
+    tpu_forwards_quic: Option<String>,
+}
+
+async fn fetch_cluster_nodes(
+    http: &reqwest::Client,
+    rpc_url: &str,
+) -> Result<HashMap<String, ValidatorContact>, String> {
+    let raw: Vec<RawClusterNode> = fetch_rpc_result(http, rpc_url, "getClusterNodes", json!([])).await?;
+    let mut map = HashMap::with_capacity(raw.len());
+    for node in raw {
+        let tpu_quic = node.tpu_quic.as_deref().and_then(|s| s.parse().ok());
+        let tpu_forwards_quic = node.tpu_forwards_quic.as_deref().and_then(|s| s.parse().ok());
+        map.insert(
+            node.pubkey,
+            ValidatorContact {
+                tpu_quic,
+                tpu_forwards_quic,
+            },
+        );
+    }
+    Ok(map)
+}
+
+async fn refresh_topology(
+    http: &reqwest::Client,
+    rpc_url: &str,
+    nodes: &HashMap<String, ValidatorContact>,
+    lookahead_slots: u64,
+) -> Result<TopologySnapshot, String> {
+    let slot: u64 =
+        fetch_rpc_result(http, rpc_url, "getSlot", json!([{"commitment": "processed"}])).await?;
+    let slot_leaders: Vec<String> =
+        fetch_rpc_result(http, rpc_url, "getSlotLeaders", json!([slot, lookahead_slots.max(4)]))
+            .await?;
+    let mut leaders = Vec::new();
+    let mut prev: Option<&str> = None;
+    for pubkey in &slot_leaders {
+        if prev == Some(pubkey.as_str()) {
+            continue;
+        }
+        prev = Some(pubkey.as_str());
+        let contact = nodes.get(pubkey);
+        leaders.push((
+            contact.and_then(|c| c.tpu_quic),
+            contact.and_then(|c| c.tpu_forwards_quic),
+        ));
+    }
+    Ok(TopologySnapshot { leaders })
+}
+
+enum RelayBackend {
+    LocalMock {
+        validators: Vec<MockTpuValidator>,
+        addrs: Vec<SocketAddr>,
+    },
+    Mainnet {
+        topology: Arc<ArcSwap<TopologySnapshot>>,
+        prefer_forwards: bool,
+        confirm_mainnet_send: bool,
+    },
+}
+
+impl RelayBackend {
+    const fn mode_name(&self) -> &'static str {
+        match self {
+            Self::LocalMock { .. } => "local-mock",
+            Self::Mainnet {
+                confirm_mainnet_send: true,
+                ..
+            } => "mainnet",
+            Self::Mainnet {
+                confirm_mainnet_send: false,
+                ..
+            } => "mainnet-dry-run",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct BlastJsonRequest {
+    txs: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct BlastErrorPayload {
+    ok: bool,
+    error: String,
+    rejected_index: Option<usize>,
+    reason: String,
+    program_id: Option<String>,
+}
+
+#[derive(Serialize)]
+struct BlastResponse {
+    ok: bool,
+    mode: &'static str,
+    txs_blasted: usize,
+    txs_deduped: usize,
+    txs_staged: usize,
+    streams_ok: u64,
+    streams_err: u64,
+    elapsed_ms: f64,
+    dispatch_tps: f64,
+    mock_leaders_received: u64,
+}
+
+fn blast_ok(resp: BlastResponse) -> (StatusCode, Value) {
+    (
+        StatusCode::OK,
+        serde_json::to_value(resp).unwrap_or_else(|_| json!({ "ok": true })),
+    )
+}
+
+fn blast_empty(mode: &'static str, txs_deduped: usize) -> (StatusCode, Value) {
+    blast_ok(BlastResponse {
+        ok: true,
+        mode,
+        txs_blasted: 0,
+        txs_deduped,
+        txs_staged: 0,
+        streams_ok: 0,
+        streams_err: 0,
+        elapsed_ms: 0.0,
+        dispatch_tps: 0.0,
+        mock_leaders_received: 0,
+    })
+}
+
+fn blast_error(
+    status: StatusCode,
+    error: impl Into<String>,
+    rejected_index: Option<usize>,
+    reason: impl Into<String>,
+    program_id: Option<String>,
+) -> (StatusCode, Value) {
+    let payload = BlastErrorPayload {
+        ok: false,
+        error: error.into(),
+        rejected_index,
+        reason: reason.into(),
+        program_id,
+    };
+    (status, serde_json::to_value(payload).unwrap_or_else(|_| json!({ "ok": false })))
+}
+
+/// In-process native TPU QUIC relay mounted directly on Axum (`/tpu/blast`, `/tpu/health`)
+/// with zero sidecar hop, strict IQLabs Ed25519 filtering, bounded dedup/concurrency,
+/// and optional atomic chunk staging shared with Verified Staged Ingest.
+pub struct TpuRelay {
+    backend: RelayBackend,
+    pool: Arc<TpuQuicPool>,
+    filter: TxAllowlistFilter,
+    dedup: RecentSigDedup,
+    stage_store: Option<Arc<ChunkStageStore>>,
+    metrics: Arc<GatewayMetrics>,
+    fanout: usize,
+    max_batch: usize,
+    max_body_bytes: usize,
+    inflight_sem: Arc<Semaphore>,
+    stream_sem: Arc<Semaphore>,
+    total_stage_quota_drops: AtomicU64,
+    last_dispatch_tps_bits: AtomicU64,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl TpuRelay {
+    pub async fn start(
+        cfg: &TpuConfig,
+        stage_dir: Option<PathBuf>,
+        metrics: Arc<GatewayMetrics>,
+    ) -> Result<Option<Arc<Self>>, String> {
+        if matches!(cfg.mode, TpuMode::Disabled) {
+            return Ok(None);
+        }
+
+        let filter = TxAllowlistFilter::default_iqlabs();
+        let stage_store = match stage_dir {
+            Some(dir) => Some(Arc::new(
+                ChunkStageStore::open(dir, cfg.stage_max_files, cfg.stage_max_bytes)
+                    .map_err(|e| format!("open stage dir: {e}"))?,
+            )),
+            None => None,
+        };
+
+        let endpoints = cfg.endpoints.max(1);
+        let fanout = cfg.fanout.max(1);
+        let concurrency = cfg.concurrency.max(1);
+        let max_inflight = cfg.max_inflight_requests.max(1);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let (pool, backend) = match &cfg.mode {
+            TpuMode::Disabled => return Ok(None),
+            TpuMode::LocalMock { validators: count } => {
+                let n = (*count).max(1);
+                let mut validators = Vec::with_capacity(n);
+                for _ in 0..n {
+                    validators.push(MockTpuValidator::start(filter.clone())?);
+                }
+                let addrs: Vec<SocketAddr> = validators.iter().map(|v| v.addr).collect();
+                let pool = TpuQuicPool::new(endpoints, IpAddr::V4(Ipv4Addr::LOCALHOST), true)?;
+                let warmed = pool.prewarm_peers(&addrs).await;
+                if warmed == 0 {
+                    return Err("failed to pre-warm local mock QUIC leaders".to_string());
+                }
+                (pool, RelayBackend::LocalMock { validators, addrs })
+            }
+            TpuMode::Mainnet {
+                rpc_url,
+                confirm_mainnet_send,
+                lookahead_slots,
+                prefer_forwards,
+            } => {
+                let pool = TpuQuicPool::new(endpoints, IpAddr::V4(Ipv4Addr::UNSPECIFIED), false)?;
+                let topology = Arc::new(ArcSwap::from_pointee(TopologySnapshot::default()));
+
+                let http = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(15))
+                    .build()
+                    .map_err(|e| format!("build TPU control HTTP client: {e}"))?;
+
+                let initial_nodes = fetch_cluster_nodes(&http, rpc_url).await.unwrap_or_default();
+                if !initial_nodes.is_empty()
+                    && let Ok(snap) = refresh_topology(&http, rpc_url, &initial_nodes, *lookahead_slots).await
+                {
+                    let targets = snap.target_addrs(fanout + 2, *prefer_forwards);
+                    topology.store(Arc::new(snap));
+                    let _ = pool.prewarm_peers(&targets).await;
+                }
+
+                let bg_url = rpc_url.clone();
+                let bg_pool = Arc::clone(&pool);
+                let bg_topo = Arc::clone(&topology);
+                let bg_lookahead = *lookahead_slots;
+                let bg_fanout = fanout + 2;
+                let bg_prefer_fwd = *prefer_forwards;
+                let mut bg_shutdown = shutdown_rx;
+
+                tokio::spawn(async move {
+                    let mut cached_nodes = initial_nodes;
+                    let mut last_nodes_refresh = Instant::now();
+                    let mut interval = tokio::time::interval(Duration::from_millis(1600));
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    loop {
+                        tokio::select! {
+                            _ = bg_shutdown.changed() => {
+                                if *bg_shutdown.borrow() {
+                                    break;
+                                }
+                            }
+                            _ = interval.tick() => {
+                                if (cached_nodes.is_empty() || last_nodes_refresh.elapsed() >= Duration::from_secs(60))
+                                    && let Ok(fresh) = fetch_cluster_nodes(&http, &bg_url).await
+                                {
+                                    cached_nodes = fresh;
+                                    last_nodes_refresh = Instant::now();
+                                }
+                                if !cached_nodes.is_empty()
+                                    && let Ok(snap) = refresh_topology(&http, &bg_url, &cached_nodes, bg_lookahead).await
+                                {
+                                    let targets = snap.target_addrs(bg_fanout, bg_prefer_fwd);
+                                    bg_topo.store(Arc::new(snap));
+                                    bg_pool.prune_closed().await;
+                                    let _ = bg_pool.prewarm_peers(&targets).await;
+                                }
+                            }
+                        }
+                    }
+                });
+
+                (
+                    pool,
+                    RelayBackend::Mainnet {
+                        topology,
+                        prefer_forwards: *prefer_forwards,
+                        confirm_mainnet_send: *confirm_mainnet_send,
+                    },
+                )
+            }
+        };
+
+        Ok(Some(Arc::new(Self {
+            backend,
+            pool,
+            filter,
+            dedup: RecentSigDedup::new(
+                cfg.dedup_max_entries,
+                Duration::from_secs(cfg.dedup_ttl_secs),
+            ),
+            stage_store,
+            metrics,
+            fanout,
+            max_batch: cfg.max_batch.max(1),
+            max_body_bytes: cfg.max_body_bytes.max(1024),
+            inflight_sem: Arc::new(Semaphore::new(max_inflight)),
+            stream_sem: Arc::new(Semaphore::new(concurrency)),
+            total_stage_quota_drops: AtomicU64::new(0),
+            last_dispatch_tps_bits: AtomicU64::new(0.0_f64.to_bits()),
+            shutdown_tx,
+        })))
+    }
+
+    pub fn max_body_bytes(&self) -> usize {
+        self.max_body_bytes
+    }
+
+    pub fn leaders_warmed(&self) -> usize {
+        match &self.backend {
+            RelayBackend::LocalMock { addrs, .. } => self.pool.count_warm_peers(addrs),
+            RelayBackend::Mainnet {
+                topology,
+                prefer_forwards,
+                ..
+            } => {
+                let targets = topology
+                    .load()
+                    .target_addrs(self.fanout.max(1) + 4, *prefer_forwards);
+                self.pool.count_warm_peers(&targets)
+            }
+        }
+    }
+
+    fn total_mock_received(&self) -> (u64, u64) {
+        match &self.backend {
+            RelayBackend::LocalMock { validators, .. } => (
+                validators
+                    .iter()
+                    .map(|v| v.valid_txs.load(Ordering::Relaxed))
+                    .sum(),
+                validators
+                    .iter()
+                    .map(|v| v.invalid_txs.load(Ordering::Relaxed))
+                    .sum(),
+            ),
+            RelayBackend::Mainnet { .. } => (0, 0),
+        }
+    }
+
+    pub fn health(&self) -> Value {
+        let (staged_files, staged_bytes) = self
+            .stage_store
+            .as_ref()
+            .map_or((0, 0), |s| s.tracked_counts());
+        let (mock_valid, mock_invalid) = self.total_mock_received();
+        let transport = if cfg!(target_os = "macos") {
+            "quinn-udp-fast-apple-datapath-sendmsg_x"
+        } else {
+            "quinn-udp-gso"
+        };
+        json!({
+            "ok": true,
+            "enabled": true,
+            "inProcess": true,
+            "mode": self.backend.mode_name(),
+            "transport": transport,
+            "allowlist": self.filter.allowlist_strings(),
+            "leaders_warmed": self.leaders_warmed(),
+            "total_batches": self.metrics.tpu_batches_total.load(Ordering::Relaxed),
+            "total_txs_blasted": self.metrics.tpu_txs_blasted_total.load(Ordering::Relaxed),
+            "total_txs_rejected": self.metrics.tpu_txs_rejected_total.load(Ordering::Relaxed),
+            "total_txs_deduped": self.metrics.tpu_txs_deduped_total.load(Ordering::Relaxed),
+            "total_txs_staged": self.metrics.tpu_txs_staged_total.load(Ordering::Relaxed),
+            "total_stage_quota_drops": self.total_stage_quota_drops.load(Ordering::Relaxed),
+            "stage_enabled": self.stage_store.is_some(),
+            "staged_files": staged_files,
+            "staged_bytes": staged_bytes,
+            "total_mock_received": mock_valid,
+            "total_mock_invalid": mock_invalid,
+            "last_dispatch_tps": f64::from_bits(self.last_dispatch_tps_bits.load(Ordering::Relaxed)),
+        })
+    }
+
+    pub async fn blast(&self, content_type: Option<&str>, body: &[u8]) -> (StatusCode, Value) {
+        let Ok(_inflight_permit) = Arc::clone(&self.inflight_sem).try_acquire_owned() else {
+            return blast_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "relay saturated: too many concurrent blast requests",
+                None,
+                "RateLimited",
+                None,
+            );
+        };
+
+        if body.len() > self.max_body_bytes {
+            return blast_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "request body size {} exceeds max_body_bytes {}",
+                    body.len(),
+                    self.max_body_bytes
+                ),
+                None,
+                "PayloadTooLarge",
+                None,
+            );
+        }
+
+        let txs = match decode_blast_payload(content_type, body, self.max_batch) {
+            Ok(txs) => txs,
+            Err(err) => {
+                self.metrics
+                    .tpu_txs_rejected_total
+                    .fetch_add(1, Ordering::Relaxed);
+                return err;
+            }
+        };
+
+        // Atomically validate EVERY tx (structure + IQLabs allowlist + Ed25519) before any send or stage.
+        let validated = match self.filter.validate_batch(&txs) {
+            Ok(v) => v,
+            Err((rejected_index, rejection)) => {
+                self.metrics
+                    .tpu_txs_rejected_total
+                    .fetch_add(u64::try_from(txs.len()).unwrap_or(0), Ordering::Relaxed);
+                let status = StatusCode::from_u16(rejection.reason.http_status_code())
+                    .unwrap_or(StatusCode::FORBIDDEN);
+                return blast_error(
+                    status,
+                    format!("transaction {rejected_index} rejected: {}", rejection.message),
+                    Some(rejected_index),
+                    format!("{:?}", rejection.reason),
+                    rejection.program_id,
+                );
+            }
+        };
+
+        // Strict safety gate: mainnet-dry-run validates everything and sends ZERO datagrams / stages ZERO files.
+        if matches!(
+            self.backend,
+            RelayBackend::Mainnet {
+                confirm_mainnet_send: false,
+                ..
+            }
+        ) {
+            self.metrics.tpu_batches_total.fetch_add(1, Ordering::Relaxed);
+            return blast_empty(self.backend.mode_name(), 0);
+        }
+
+        let mut to_dispatch: Vec<(Bytes, ValidatedTx)> = Vec::with_capacity(txs.len());
+        let mut txs_deduped = 0usize;
+        for (tx, meta) in txs.into_iter().zip(validated) {
+            if self.dedup.check_and_insert(meta.tx_sig) {
+                txs_deduped += 1;
+            } else {
+                to_dispatch.push((tx, meta));
+            }
+        }
+        if txs_deduped > 0 {
+            self.metrics
+                .tpu_txs_deduped_total
+                .fetch_add(u64::try_from(txs_deduped).unwrap_or(0), Ordering::Relaxed);
+        }
+
+        if to_dispatch.is_empty() {
+            self.metrics.tpu_batches_total.fetch_add(1, Ordering::Relaxed);
+            return blast_empty(self.backend.mode_name(), txs_deduped);
+        }
+
+        let txs_staged = self.stage_post_chunks(&to_dispatch).await;
+        let txs: Vec<Bytes> = to_dispatch.into_iter().map(|(raw, _)| raw).collect();
+        let txs_count = txs.len();
+
+        match &self.backend {
+            RelayBackend::LocalMock { validators, addrs } => {
+                if self.pool.count_warm_peers(addrs) < addrs.len() {
+                    let _ = self.pool.prewarm_peers(addrs).await;
+                }
+                let effective_fanout = self.fanout.clamp(1, addrs.len());
+                let before_streams: Vec<u64> = validators
+                    .iter()
+                    .map(|v| v.streams_received.load(Ordering::Relaxed))
+                    .collect();
+                let before_valid: Vec<u64> = validators
+                    .iter()
+                    .map(|v| v.valid_txs.load(Ordering::Relaxed))
+                    .collect();
+
+                let t0 = Instant::now();
+                let mut handles = Vec::with_capacity(txs_count * effective_fanout);
+                for (tx_idx, tx) in txs.into_iter().enumerate() {
+                    for f in 0..effective_fanout {
+                        let v_idx = (tx_idx + f) % addrs.len();
+                        let peer = addrs[v_idx];
+                        let Ok(permit) = Arc::clone(&self.stream_sem).acquire_owned().await else {
+                            continue;
+                        };
+                        let pool = Arc::clone(&self.pool);
+                        let payload = tx.clone();
+                        handles.push(tokio::spawn(async move {
+                            let ok = pool.send_tx_to_peer(peer, payload).await;
+                            drop(permit);
+                            (v_idx, ok)
+                        }));
+                    }
+                }
+
+                let mut streams_ok = 0u64;
+                let mut streams_err = 0u64;
+                let mut per_validator_ok = vec![0u64; validators.len()];
+                for handle in handles {
+                    if let Ok((v_idx, true)) = handle.await {
+                        streams_ok += 1;
+                        per_validator_ok[v_idx] += 1;
+                    } else {
+                        streams_err += 1;
+                    }
+                }
+
+                for (idx, v) in validators.iter().enumerate() {
+                    if per_validator_ok[idx] > 0 {
+                        v.wait_until_streams_received(
+                            before_streams[idx] + per_validator_ok[idx],
+                            MOCK_DELIVERY_WAIT_TIMEOUT,
+                        )
+                        .await;
+                    }
+                }
+
+                let elapsed = t0.elapsed();
+                let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
+                let dispatch_tps = (txs_count as f64) / elapsed.as_secs_f64().max(1e-9);
+                let mock_leaders_received: u64 = validators
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| v.valid_txs.load(Ordering::Relaxed).saturating_sub(before_valid[i]))
+                    .sum();
+
+                self.record_blast_stats(txs_count, dispatch_tps);
+                blast_ok(BlastResponse {
+                    ok: true,
+                    mode: self.backend.mode_name(),
+                    txs_blasted: txs_count,
+                    txs_deduped,
+                    txs_staged,
+                    streams_ok,
+                    streams_err,
+                    elapsed_ms,
+                    dispatch_tps,
+                    mock_leaders_received,
+                })
+            }
+            RelayBackend::Mainnet {
+                topology,
+                prefer_forwards,
+                confirm_mainnet_send: true,
+            } => {
+                let targets = topology
+                    .load()
+                    .target_addrs(self.fanout.max(1), *prefer_forwards);
+                if targets.is_empty() {
+                    return blast_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "no upcoming mainnet leaders resolved with QUIC TPU addresses",
+                        None,
+                        "NoWarmLeaders",
+                        None,
+                    );
+                }
+
+                let t0 = Instant::now();
+                let mut handles = Vec::with_capacity(txs_count * targets.len());
+                for tx in txs {
+                    for &peer in &targets {
+                        let Ok(permit) = Arc::clone(&self.stream_sem).acquire_owned().await else {
+                            continue;
+                        };
+                        let pool = Arc::clone(&self.pool);
+                        let payload = tx.clone();
+                        handles.push(tokio::spawn(async move {
+                            let ok = pool.send_tx_to_peer(peer, payload).await;
+                            drop(permit);
+                            ok
+                        }));
+                    }
+                }
+
+                let mut streams_ok = 0u64;
+                let mut streams_err = 0u64;
+                for handle in handles {
+                    if matches!(handle.await, Ok(true)) {
+                        streams_ok += 1;
+                    } else {
+                        streams_err += 1;
+                    }
+                }
+
+                let elapsed = t0.elapsed();
+                let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
+                let dispatch_tps = (txs_count as f64) / elapsed.as_secs_f64().max(1e-9);
+                self.record_blast_stats(txs_count, dispatch_tps);
+                blast_ok(BlastResponse {
+                    ok: true,
+                    mode: self.backend.mode_name(),
+                    txs_blasted: txs_count,
+                    txs_deduped,
+                    txs_staged,
+                    streams_ok,
+                    streams_err,
+                    elapsed_ms,
+                    dispatch_tps,
+                    mock_leaders_received: 0,
+                })
+            }
+            RelayBackend::Mainnet {
+                confirm_mainnet_send: false,
+                ..
+            } => blast_empty("mainnet-dry-run", 0),
+        }
+    }
+
+    async fn stage_post_chunks(&self, to_dispatch: &[(Bytes, ValidatedTx)]) -> usize {
+        let Some(store) = self.stage_store.as_ref().map(Arc::clone) else {
+            return 0;
+        };
+        let stage_items: Vec<(PostChunkPayload, Bytes)> = to_dispatch
+            .iter()
+            .filter_map(|(raw, meta)| {
+                meta.post_chunk
+                    .as_ref()
+                    .map(|pc| (pc.clone(), raw.clone()))
+            })
+            .collect();
+        if stage_items.is_empty() {
+            return 0;
+        }
+
+        let (staged, quota_drops) = tokio::task::spawn_blocking(move || {
+            let mut staged = 0usize;
+            let mut quota_drops = 0u64;
+            for (pc, raw) in &stage_items {
+                match store.stage_tx(pc, raw) {
+                    Ok(true) => staged += 1,
+                    Ok(false) => quota_drops += 1,
+                    Err(e) => {
+                        tracing::warn!(
+                            "failed staging chunk {}/{}: {e}",
+                            pc.session_pda_bs58,
+                            pc.index
+                        );
+                    }
+                }
+            }
+            (staged, quota_drops)
+        })
+        .await
+        .unwrap_or((0, 0));
+
+        if staged > 0 {
+            self.metrics
+                .tpu_txs_staged_total
+                .fetch_add(u64::try_from(staged).unwrap_or(0), Ordering::Relaxed);
+        }
+        if quota_drops > 0 {
+            self.total_stage_quota_drops
+                .fetch_add(quota_drops, Ordering::Relaxed);
+        }
+        staged
+    }
+
+    fn record_blast_stats(&self, txs_count: usize, dispatch_tps: f64) {
+        self.metrics.tpu_batches_total.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .tpu_txs_blasted_total
+            .fetch_add(u64::try_from(txs_count).unwrap_or(0), Ordering::Relaxed);
+        self.last_dispatch_tps_bits
+            .store(dispatch_tps.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        self.pool.close_all();
+        if let RelayBackend::LocalMock { validators, .. } = &self.backend {
+            for v in validators {
+                v.shutdown();
+            }
+        }
+    }
+}
+
+fn decode_blast_payload(
+    content_type: Option<&str>,
+    body: &[u8],
+    max_batch: usize,
+) -> Result<Vec<Bytes>, (StatusCode, Value)> {
+    let media_type = content_type
+        .and_then(|ct| ct.split(';').next())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    match media_type.as_str() {
+        "application/octet-stream" => decode_binary_bundle(body, max_batch),
+        "application/json" => decode_json_batch(body, max_batch),
+        _ => Err(blast_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported Content-Type: expected application/octet-stream or application/json",
+            None,
+            "UnsupportedMediaType",
+            None,
+        )),
+    }
+}
+
+fn decode_binary_bundle(body: &[u8], max_batch: usize) -> Result<Vec<Bytes>, (StatusCode, Value)> {
+    if body.is_empty() {
+        return Err(blast_error(
+            StatusCode::BAD_REQUEST,
+            "empty binary transaction bundle",
+            None,
+            "EmptyBatch",
+            None,
+        ));
+    }
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < body.len() {
+        let tx_index = out.len();
+        if tx_index >= max_batch {
+            return Err(blast_error(
+                StatusCode::BAD_REQUEST,
+                format!("batch exceeds max_batch limit of {max_batch} transactions"),
+                Some(tx_index),
+                "BatchTooLarge",
+                None,
+            ));
+        }
+        if pos + 2 > body.len() {
+            return Err(blast_error(
+                StatusCode::BAD_REQUEST,
+                "truncated u16 length prefix in binary bundle",
+                Some(tx_index),
+                "MalformedTransaction",
+                None,
+            ));
+        }
+        let frame_len = usize::from(u16::from_le_bytes([body[pos], body[pos + 1]]));
+        pos += 2;
+        if frame_len == 0 {
+            return Err(blast_error(
+                StatusCode::BAD_REQUEST,
+                "zero-length transaction frame in binary bundle",
+                Some(tx_index),
+                "MalformedTransaction",
+                None,
+            ));
+        }
+        if frame_len > MAX_TX_V1_SIZE {
+            return Err(blast_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("transaction frame size {frame_len} exceeds max {MAX_TX_V1_SIZE} bytes"),
+                Some(tx_index),
+                format!("{:?}", FilterRejectReason::OversizedTransaction),
+                None,
+            ));
+        }
+        if pos + frame_len > body.len() {
+            return Err(blast_error(
+                StatusCode::BAD_REQUEST,
+                "truncated transaction frame in binary bundle",
+                Some(tx_index),
+                "MalformedTransaction",
+                None,
+            ));
+        }
+        out.push(Bytes::copy_from_slice(&body[pos..pos + frame_len]));
+        pos += frame_len;
+    }
+    Ok(out)
+}
+
+fn decode_json_batch(body: &[u8], max_batch: usize) -> Result<Vec<Bytes>, (StatusCode, Value)> {
+    let parsed: BlastJsonRequest = serde_json::from_slice(body).map_err(|e| {
+        blast_error(
+            StatusCode::BAD_REQUEST,
+            format!("invalid JSON body (expected {{\"txs\": [\"<base64>\", ...]}}): {e}"),
+            None,
+            "MalformedTransaction",
+            None,
+        )
+    })?;
+    if parsed.txs.is_empty() {
+        return Err(blast_error(
+            StatusCode::BAD_REQUEST,
+            "txs array must not be empty",
+            None,
+            "EmptyBatch",
+            None,
+        ));
+    }
+    if parsed.txs.len() > max_batch {
+        return Err(blast_error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "batch of {} transactions exceeds max_batch limit {max_batch}",
+                parsed.txs.len()
+            ),
+            Some(max_batch),
+            "BatchTooLarge",
+            None,
+        ));
+    }
+    let mut out = Vec::with_capacity(parsed.txs.len());
+    for (idx, b64) in parsed.txs.iter().enumerate() {
+        let raw = BASE64_STD.decode(b64.trim()).map_err(|e| {
+            blast_error(
+                StatusCode::BAD_REQUEST,
+                format!("invalid base64 transaction at index {idx}: {e}"),
+                Some(idx),
+                "MalformedTransaction",
+                None,
+            )
+        })?;
+        out.push(Bytes::from(raw));
+    }
+    Ok(out)
+}

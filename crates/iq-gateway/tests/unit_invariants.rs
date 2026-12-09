@@ -204,9 +204,10 @@ async fn test_sse_live_notify_push_and_site_path_traversal_400() -> TestResult {
         sse_max_per_table: 4,
         sse_max_global: 16,
         version: "2.0.0-test".to_string(),
+        ..GatewayConfig::default()
     };
 
-    let state = AppState::new(cfg)?;
+    let state = AppState::new(cfg).await?;
     let app = build_router(state);
     let gw_listener = TcpListener::bind("127.0.0.1:0").await?;
     let gw_addr = gw_listener.local_addr()?;

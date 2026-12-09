@@ -1,5 +1,8 @@
+use std::collections::HashSet;
+use std::fs;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use base64::Engine;
@@ -9,8 +12,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::cache::ReadOutcome;
-use crate::config::{GatewayConfig, NetworkMode};
+use crate::config::{GatewayConfig, NetworkMode, is_valid_solana_pubkey};
+use crate::media::decode_inline_data_url;
 use crate::metrics::GatewayMetrics;
+use crate::tx_filter::{
+    FilterRejectReason, IQLABS_PROGRAM_ID_STR, MAX_STAGED_CHUNK_INDEX, MAX_TX_V1_SIZE,
+    TxAllowlistFilter, decode_code_in_instruction,
+};
 use crate::verified::{
     VerifiedCacheWriteDisposition, VerifiedControllers, VerifiedEvmCallKind,
     VerifiedGateCheckResult, VerifiedTxExecOutcome,
@@ -19,6 +27,53 @@ use crate::verified::{
 const RPC_TIMEOUT_SECS: u64 = 15;
 const LAMPORTS_PER_SOL: f64 = 1_000_000_000.0;
 const MIN_SOL_FOR_POST_LAMPORTS: u64 = 5_000_000;
+const SIGS_FOR_ADDRESS_PAGE_SIZE: usize = 1000;
+const SIGS_FOR_ADDRESS_EXTRA_PAGES: usize = 2;
+const STATUS_BATCH_SIZE: usize = 200;
+
+#[derive(Debug, Default)]
+pub struct StagedIngestCounters {
+    pub attempts: AtomicU64,
+    pub verified: AtomicU64,
+    pub fallbacks: AtomicU64,
+    pub missing_chunk_fallbacks: AtomicU64,
+    pub rejected_tampered: AtomicU64,
+    pub rejected_mismatch: AtomicU64,
+    pub rejected_unlanded: AtomicU64,
+    pub total_chunks_verified: AtomicU64,
+    pub total_sig_address_pages: AtomicU64,
+    pub total_status_batches: AtomicU64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StagedIngestSnapshot {
+    pub enabled: bool,
+    pub attempts: u64,
+    pub verified: u64,
+    pub fallbacks: u64,
+    pub missing_chunk_fallbacks: u64,
+    pub rejected_tampered: u64,
+    pub rejected_mismatch: u64,
+    pub rejected_unlanded: u64,
+    pub total_chunks_verified: u64,
+    pub total_sig_address_pages: u64,
+    pub total_status_batches: u64,
+    pub get_transaction_chunk_reads: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct FinalizedSessionPointer {
+    pub session_pda: String,
+    pub total_chunks: usize,
+    pub writer_pubkey: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct StagedMediaPayload {
+    pub raw_assembled: String,
+    pub session_dir: PathBuf,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChainAsset {
@@ -99,6 +154,7 @@ pub struct ChainClient {
     solana_rr: AtomicUsize,
     metrics: Arc<GatewayMetrics>,
     verified: Arc<VerifiedControllers>,
+    staged_stats: StagedIngestCounters,
 }
 
 impl ChainClient {
@@ -116,7 +172,37 @@ impl ChainClient {
             solana_rr: AtomicUsize::new(0),
             metrics,
             verified,
+            staged_stats: StagedIngestCounters::default(),
         })
+    }
+
+    pub fn staged_ingest_snapshot(&self) -> StagedIngestSnapshot {
+        StagedIngestSnapshot {
+            enabled: self.config.staged_chunk_dir.is_some(),
+            attempts: self.staged_stats.attempts.load(Ordering::Relaxed),
+            verified: self.staged_stats.verified.load(Ordering::Relaxed),
+            fallbacks: self.staged_stats.fallbacks.load(Ordering::Relaxed),
+            missing_chunk_fallbacks: self
+                .staged_stats
+                .missing_chunk_fallbacks
+                .load(Ordering::Relaxed),
+            rejected_tampered: self.staged_stats.rejected_tampered.load(Ordering::Relaxed),
+            rejected_mismatch: self.staged_stats.rejected_mismatch.load(Ordering::Relaxed),
+            rejected_unlanded: self.staged_stats.rejected_unlanded.load(Ordering::Relaxed),
+            total_chunks_verified: self
+                .staged_stats
+                .total_chunks_verified
+                .load(Ordering::Relaxed),
+            total_sig_address_pages: self
+                .staged_stats
+                .total_sig_address_pages
+                .load(Ordering::Relaxed),
+            total_status_batches: self
+                .staged_stats
+                .total_status_batches
+                .load(Ordering::Relaxed),
+            get_transaction_chunk_reads: 0,
+        }
     }
 
     async fn solana_rpc(&self, method: &str, params: Value) -> Result<Value, String> {
@@ -718,6 +804,389 @@ impl ChainClient {
             gate_result: format!("{verified_gate:?}"),
         }))
     }
+
+    /// Scans recent confirmed Solana signatures for `table_pda` via `getSignaturesForAddress`
+    /// and verifies any unseen rows via `verify_solana_notify_tx` (used by head-page disk refresh).
+    pub async fn fetch_recent_solana_table_rows(
+        &self,
+        table_pda: &str,
+        limit: usize,
+        known_tx_ids: &HashSet<String>,
+    ) -> Result<Vec<(String, Value, Option<String>, Option<i64>)>, String> {
+        let res = self
+            .solana_rpc(
+                "getSignaturesForAddress",
+                json!([table_pda, { "limit": limit.clamp(1, 100) }]),
+            )
+            .await?;
+        let Some(entries) = res.as_array() else {
+            return Ok(Vec::new());
+        };
+        let mut discovered = Vec::new();
+        for entry in entries {
+            if entry.get("err").is_some_and(|e| !e.is_null()) {
+                continue;
+            }
+            let Some(sig) = entry.get("signature").and_then(Value::as_str) else {
+                continue;
+            };
+            if known_tx_ids.contains(sig) {
+                continue;
+            }
+            if let NotifyVerification::Verified {
+                row,
+                signer,
+                block_time,
+            } = self.verify_solana_notify_tx(table_pda, sig).await
+            {
+                discovered.push((sig.to_string(), row, signer, block_time));
+            }
+        }
+        Ok(discovered)
+    }
+
+    /// Cryptographically Verified Staged Ingest (0 `getTransaction` chunk reads):
+    /// 1. Fetches ONLY `src_sig` via `getTransaction` to extract `(session_pda, total_chunks, writer)`.
+    /// 2. Verifies every staged `0.tx..(total_chunks-1).tx` via `TxAllowlistFilter::validate_tx`
+    ///    (Ed25519 signature, IQLabs program ID, `feePayer == writer`, `session_pda`, `index == i`).
+    /// 3. Confirms all chunk signatures landed (`err == null`, `confirmed|finalized`) via bounded
+    ///    `getSignaturesForAddress(session_pda, limit: 1000)` with `getSignatureStatuses` fallback.
+    ///
+    /// Returns `None` (clean fallback to normal chain read, zero cache poisoning) on any failure.
+    pub async fn try_read_verified_staged_media(&self, src_sig: &str) -> Option<StagedMediaPayload> {
+        let stage_dir = self.config.staged_chunk_dir.as_deref()?;
+        self.staged_stats.attempts.fetch_add(1, Ordering::Relaxed);
+
+        let src_tx = self
+            .solana_rpc(
+                "getTransaction",
+                json!([src_sig, { "encoding": "jsonParsed", "maxSupportedTransactionVersion": 0 }]),
+            )
+            .await
+            .ok()?;
+        let Some(pointer) = extract_finalized_session_pointer(&src_tx) else {
+            self.record_staged_fallback();
+            return None;
+        };
+
+        if !is_valid_solana_pubkey(&pointer.session_pda) {
+            self.reject_staged(&self.staged_stats.rejected_mismatch);
+            return None;
+        }
+
+        let session_dir = stage_dir.join(&pointer.session_pda);
+        let Ok(dir_meta) = fs::symlink_metadata(&session_dir) else {
+            self.staged_stats
+                .missing_chunk_fallbacks
+                .fetch_add(1, Ordering::Relaxed);
+            self.record_staged_fallback();
+            return None;
+        };
+        if !dir_meta.file_type().is_dir() || dir_meta.file_type().is_symlink() {
+            self.reject_staged(&self.staged_stats.rejected_mismatch);
+            return None;
+        }
+        let mut chunk_paths = Vec::with_capacity(pointer.total_chunks);
+        for i in 0..pointer.total_chunks {
+            let path = session_dir.join(format!("{i}.tx"));
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                self.staged_stats
+                    .missing_chunk_fallbacks
+                    .fetch_add(1, Ordering::Relaxed);
+                self.record_staged_fallback();
+                return None;
+            };
+            let len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+            if !meta.file_type().is_file()
+                || meta.file_type().is_symlink()
+                || len == 0
+                || len > MAX_TX_V1_SIZE
+            {
+                self.staged_stats
+                    .missing_chunk_fallbacks
+                    .fetch_add(1, Ordering::Relaxed);
+                self.record_staged_fallback();
+                return None;
+            }
+            chunk_paths.push(path);
+        }
+
+        let filter = TxAllowlistFilter::default_iqlabs();
+        let mut tx_sigs = Vec::with_capacity(pointer.total_chunks);
+        let mut chunks = Vec::with_capacity(pointer.total_chunks);
+        for (i, path) in chunk_paths.iter().enumerate() {
+            let Ok(raw) = fs::read(path) else {
+                self.staged_stats
+                    .missing_chunk_fallbacks
+                    .fetch_add(1, Ordering::Relaxed);
+                self.record_staged_fallback();
+                return None;
+            };
+            let validated = match filter.validate_tx(&raw) {
+                Ok(v) => v,
+                Err(rej) => {
+                    let counter = if matches!(
+                        rej.reason,
+                        FilterRejectReason::NonAllowlistedProgram
+                            | FilterRejectReason::V0AltUnsupported
+                            | FilterRejectReason::NoIqlabsInstruction
+                    ) {
+                        &self.staged_stats.rejected_mismatch
+                    } else {
+                        &self.staged_stats.rejected_tampered
+                    };
+                    self.reject_staged(counter);
+                    return None;
+                }
+            };
+            let Some(post_chunk) = validated.post_chunk else {
+                self.reject_staged(&self.staged_stats.rejected_mismatch);
+                return None;
+            };
+            let expected_idx = u32::try_from(i).unwrap_or(u32::MAX);
+            if validated.fee_payer_bs58 != pointer.writer_pubkey
+                || post_chunk.user_bs58 != pointer.writer_pubkey
+                || post_chunk.session_pda_bs58 != pointer.session_pda
+                || post_chunk.index != expected_idx
+            {
+                self.reject_staged(&self.staged_stats.rejected_mismatch);
+                return None;
+            }
+            tx_sigs.push(validated.tx_sig_bs58);
+            chunks.push(post_chunk.chunk);
+        }
+
+        // Confirm all chunk signatures landed via bounded getSignaturesForAddress(session_pda),
+        // with automatic fallback to batched getSignatureStatuses (200/batch).
+        let mut remaining: HashSet<String> = tx_sigs.iter().cloned().collect();
+        let mut sig_address_pages = 0usize;
+        let mut status_batches = 0usize;
+
+        let max_pages =
+            pointer.total_chunks.div_ceil(SIGS_FOR_ADDRESS_PAGE_SIZE) + SIGS_FOR_ADDRESS_EXTRA_PAGES;
+        let mut before: Option<String> = None;
+        for _ in 0..max_pages {
+            if remaining.is_empty() {
+                break;
+            }
+            let opts = match &before {
+                Some(b) => json!({ "limit": SIGS_FOR_ADDRESS_PAGE_SIZE, "before": b }),
+                None => json!({ "limit": SIGS_FOR_ADDRESS_PAGE_SIZE }),
+            };
+            let Ok(res) = self
+                .solana_rpc("getSignaturesForAddress", json!([pointer.session_pda, opts]))
+                .await
+            else {
+                break;
+            };
+            sig_address_pages += 1;
+            let Some(entries) = res.as_array() else {
+                break;
+            };
+            if entries.is_empty() {
+                break;
+            }
+            for entry in entries {
+                let Some(sig) = entry.get("signature").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !remaining.contains(sig) {
+                    continue;
+                }
+                if entry.get("err").is_some_and(|e| !e.is_null()) {
+                    self.reject_staged(&self.staged_stats.rejected_unlanded);
+                    return None;
+                }
+                if is_confirmed_rpc_status(entry) {
+                    remaining.remove(sig);
+                }
+            }
+            if remaining.is_empty() || entries.len() < SIGS_FOR_ADDRESS_PAGE_SIZE {
+                break;
+            }
+            let last_sig = entries
+                .last()
+                .and_then(|e| e.get("signature"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            if last_sig.is_none() || last_sig == before {
+                break;
+            }
+            before = last_sig;
+        }
+
+        if !remaining.is_empty() {
+            let missing_sigs: Vec<String> = tx_sigs
+                .iter()
+                .filter(|s| remaining.contains(*s))
+                .cloned()
+                .collect();
+            for batch in missing_sigs.chunks(STATUS_BATCH_SIZE) {
+                let Ok(res) = self
+                    .solana_rpc(
+                        "getSignatureStatuses",
+                        json!([batch, { "searchTransactionHistory": true }]),
+                    )
+                    .await
+                else {
+                    self.reject_staged(&self.staged_stats.rejected_unlanded);
+                    return None;
+                };
+                status_batches += 1;
+                let statuses = res
+                    .get("value")
+                    .and_then(Value::as_array)
+                    .or_else(|| res.as_array());
+                let Some(statuses) = statuses else {
+                    self.reject_staged(&self.staged_stats.rejected_unlanded);
+                    return None;
+                };
+                if statuses.len() != batch.len()
+                    || !statuses.iter().all(is_confirmed_rpc_status)
+                {
+                    self.reject_staged(&self.staged_stats.rejected_unlanded);
+                    return None;
+                }
+            }
+        }
+
+        let raw_assembled = chunks.concat();
+        self.staged_stats.verified.fetch_add(1, Ordering::Relaxed);
+        self.staged_stats
+            .total_chunks_verified
+            .fetch_add(u64::try_from(pointer.total_chunks).unwrap_or(0), Ordering::Relaxed);
+        self.staged_stats
+            .total_sig_address_pages
+            .fetch_add(u64::try_from(sig_address_pages).unwrap_or(0), Ordering::Relaxed);
+        self.staged_stats
+            .total_status_batches
+            .fetch_add(u64::try_from(status_batches).unwrap_or(0), Ordering::Relaxed);
+        self.metrics
+            .staged_ingest_verified_total
+            .fetch_add(1, Ordering::Relaxed);
+
+        Some(StagedMediaPayload {
+            raw_assembled,
+            session_dir,
+        })
+    }
+
+    fn reject_staged(&self, counter: &AtomicU64) {
+        counter.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .staged_ingest_rejected_total
+            .fetch_add(1, Ordering::Relaxed);
+        self.record_staged_fallback();
+    }
+
+    fn record_staged_fallback(&self) {
+        self.staged_stats.fallbacks.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .staged_ingest_fallbacks_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn is_confirmed_rpc_status(entry: &Value) -> bool {
+    if entry.is_null() {
+        return false;
+    }
+    if entry.get("err").is_some_and(|e| !e.is_null()) {
+        return false;
+    }
+    matches!(
+        entry.get("confirmationStatus").and_then(Value::as_str),
+        Some("confirmed" | "finalized")
+    )
+}
+
+/// Extracts canonical `(session_pda, total_chunks, writer_pubkey, metadata)` from a confirmed
+/// on-chain `code_in` transaction (supporting Anchor Borsh instructions in Solana RPC JSON).
+pub fn extract_finalized_session_pointer(tx: &Value) -> Option<FinalizedSessionPointer> {
+    if tx.is_null() || tx.pointer("/meta/err").is_some_and(|e| !e.is_null()) {
+        return None;
+    }
+    let keys = collect_solana_account_keys(tx);
+    let writer_pubkey = keys.first()?.clone();
+    if !is_valid_solana_pubkey(&writer_pubkey) {
+        return None;
+    }
+
+    if let Some(ixs) = tx
+        .pointer("/transaction/message/instructions")
+        .and_then(Value::as_array)
+    {
+        for ix in ixs {
+            let program_id = ix
+                .get("programId")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    ix.get("programIdIndex")
+                        .and_then(Value::as_u64)
+                        .and_then(|idx| keys.get(usize::try_from(idx).ok()?).map(String::as_str))
+                });
+            if program_id != Some(IQLABS_PROGRAM_ID_STR) {
+                continue;
+            }
+            let raw_b58 = ix.get("data").and_then(Value::as_str)?;
+            let raw_bytes = bs58::decode(raw_b58).into_vec().ok()?;
+            let Some(decoded) = decode_code_in_instruction(&raw_bytes) else {
+                continue;
+            };
+            if !is_valid_solana_pubkey(&decoded.on_chain_path) {
+                return None;
+            }
+
+            let ix_accts = ix
+                .get("accounts")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| {
+                            v.as_str().map(ToOwned::to_owned).or_else(|| {
+                                v.as_u64()
+                                    .and_then(|idx| keys.get(usize::try_from(idx).ok()?).cloned())
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+
+            if ix_accts.first().map(String::as_str) != Some(writer_pubkey.as_str()) {
+                return None;
+            }
+            if let Some(session_acct) = ix_accts.get(4)
+                && session_acct != IQLABS_PROGRAM_ID_STR
+                && session_acct != &decoded.on_chain_path
+            {
+                return None;
+            }
+
+            let session_total = decoded.session_total_chunks.filter(|&n| n > 0);
+            let meta_total = serde_json::from_str::<Value>(&decoded.metadata)
+                .ok()
+                .and_then(|v| v.get("total_chunks").and_then(Value::as_u64))
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0);
+
+            if let (Some(a), Some(b)) = (session_total, meta_total)
+                && a != b
+            {
+                return None;
+            }
+            let total = session_total.or(meta_total)?;
+            if total > MAX_STAGED_CHUNK_INDEX {
+                return None;
+            }
+            return Some(FinalizedSessionPointer {
+                session_pda: decoded.on_chain_path,
+                total_chunks: usize::try_from(total).ok()?,
+                writer_pubkey,
+            });
+        }
+    }
+
+    None
 }
 
 pub fn parse_u128_decimal_or_hex(raw: &str) -> Option<u128> {
@@ -875,8 +1344,11 @@ fn extract_spl_token_balance_u128(token_res: &Value) -> u128 {
     total
 }
 
-/// Decodes asset data string into raw bytes, unwrapping data URLs or base64 if encoded.
+/// Decodes asset data string into raw bytes, unwrapping `base64`, `z85`, or `base128` data URLs.
 pub fn decode_asset_bytes(data: &str) -> Vec<u8> {
+    if let Some((_mime, decoded)) = decode_inline_data_url(data, 100 * 1024 * 1024) {
+        return decoded;
+    }
     if let Some(rest) = data.strip_prefix("data:")
         && let Some((header, payload)) = rest.split_once(',')
         && header.to_ascii_lowercase().contains(";base64")

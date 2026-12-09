@@ -1,5 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
+use std::io::SeekFrom;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -12,15 +13,15 @@ use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio_util::io::ReaderStream;
 use tower_http::cors::{Any, CorsLayer};
 
 use crate::auth::authenticate_admin_header;
 use crate::cache::{
-    CacheEntryType, CacheError, CacheStore, DurableRowRecord, ReadOutcome,
+    CacheEntryType, CacheError, CacheStore, DurableRowRecord, MediaDiskRecord, ReadOutcome,
 };
 use crate::chain::{ChainAsset, ChainClient, NotifyVerification, decode_asset_bytes};
 use crate::config::{
@@ -29,18 +30,27 @@ use crate::config::{
     parse_network, resolve_network_for_id,
 };
 use crate::inflight::InflightFetches;
+use crate::media::{
+    MediaError, MediaPrewarmQueue, PrewarmEnqueue, decode_inline_data_url, media_prewarm_src,
+    stream_media_to_disk,
+};
 use crate::metrics::{GatewayMetrics, server_timing_middleware};
 use crate::site::{
     ParsedRange, SiteManifest, classify_content_kind, escape_html, is_safe_site_path,
-    is_svg_payload, is_well_known_path, mime_type_for_path, normalize_host_header,
-    parse_http_range, parse_manifest, rfc9530_sha256_digest, sandbox_subdomain_label,
-    sha256_etag, sniff_image_mime, verify_sha256,
+    is_sha256_hex, is_svg_payload, is_well_known_path, mime_type_for_path, normalize_host_header,
+    parse_http_range, parse_manifest, rfc9530_sha256_digest, rfc9530_sha256_digest_from_hex,
+    sandbox_subdomain_label, sha256_etag, sniff_image_mime, verify_sha256,
 };
 use crate::sse::SseHub;
+use crate::tpu::TpuRelay;
 use crate::verified::{
     SiteRequestDecisionInput, VerifiedControllers, VerifiedHostClass, VerifiedIngestChain,
     VerifiedPathClass, VerifiedRangeOutcome, cache_control_value, csp_header_value,
 };
+
+const HEAD_REFRESH_THROTTLE: Duration = Duration::from_secs(30);
+const MEDIA_EXPOSE_HEADERS: &str =
+    "Content-Digest, Repr-Digest, X-IQ-Digest, Content-Range, Content-Length, Accept-Ranges";
 
 pub struct AppState {
     pub config: GatewayConfig,
@@ -50,11 +60,18 @@ pub struct AppState {
     pub cache: Arc<CacheStore>,
     pub chain: Arc<ChainClient>,
     pub inflight_assets: Arc<InflightFetches<ReadOutcome<ChainAsset>>>,
+    pub inflight_media: Arc<InflightFetches<Result<MediaDiskRecord, MediaError>>>,
+    pub inflight_head_refresh: Arc<InflightFetches<()>>,
+    pub head_refresh_at: std::sync::Mutex<HashMap<String, Instant>>,
+    pub prewarm: Arc<MediaPrewarmQueue>,
     pub sse: Arc<SseHub>,
+    pub tpu: Option<Arc<TpuRelay>>,
 }
 
 impl AppState {
-    pub fn new(config: GatewayConfig) -> Result<Arc<Self>, Box<dyn std::error::Error + Send + Sync>> {
+    pub async fn new(
+        config: GatewayConfig,
+    ) -> Result<Arc<Self>, Box<dyn std::error::Error + Send + Sync>> {
         let metrics = Arc::new(GatewayMetrics::new());
         let verified = Arc::new(VerifiedControllers::new(Arc::clone(&metrics)));
         let cache = Arc::new(CacheStore::open(
@@ -69,11 +86,21 @@ impl AppState {
             Arc::clone(&verified),
         )?);
         let inflight_assets = Arc::new(InflightFetches::new(Arc::clone(&metrics)));
+        let inflight_media = Arc::new(InflightFetches::new(Arc::clone(&metrics)));
+        let inflight_head_refresh = Arc::new(InflightFetches::new(Arc::clone(&metrics)));
+        let prewarm = Arc::new(MediaPrewarmQueue::new());
         let sse = Arc::new(SseHub::new(
             config.sse_max_per_table,
             config.sse_max_global,
             Arc::clone(&metrics),
         ));
+        let tpu = TpuRelay::start(
+            &config.tpu,
+            config.staged_chunk_dir.clone(),
+            Arc::clone(&metrics),
+        )
+        .await
+        .map_err(std::io::Error::other)?;
 
         Ok(Arc::new(Self {
             config,
@@ -83,7 +110,12 @@ impl AppState {
             cache,
             chain,
             inflight_assets,
+            inflight_media,
+            inflight_head_refresh,
+            head_refresh_at: std::sync::Mutex::new(HashMap::new()),
+            prewarm,
             sse,
+            tpu,
         }))
     }
 }
@@ -103,6 +135,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/.well-known", get(well_known_root_handler))
         .route("/.well-known/{*path}", get(well_known_path_handler))
         .route("/data/{id}", get(data_handler))
+        .route("/media/{id}", get(media_handler))
+        .route("/dedup/{sha256}", get(dedup_handler))
+        .route("/tpu/blast", post(tpu_blast_handler))
+        .route("/tpu/health", get(tpu_health_handler))
         .route("/img/{id}", get(img_handler))
         .route("/view/{id}", get(view_handler))
         .route("/site/{sig}", get(site_root_handler))
@@ -172,7 +208,12 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
     let stats = state.cache.stats().ok();
     let (sse_active, sse_tables) = state.sse.active_counts();
     let inflight = state.inflight_assets.active_count().await;
+    let inflight_media = state.inflight_media.active_count().await;
     let verified = state.verified.snapshot();
+    let tpu = state.tpu.as_ref().map_or_else(
+        || json!({ "enabled": false, "mode": "disabled" }),
+        |relay| relay.health(),
+    );
 
     Json(json!({
         "status": "ok",
@@ -181,6 +222,13 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
         "uptime": uptime,
         "chains": NetworkMode::all_names(),
         "inflight": inflight,
+        "inflightMedia": inflight_media,
+        "media": {
+            "maxMediaMib": state.config.effective_max_media_mib(),
+            "prewarm": state.prewarm.stats(),
+            "stagedIngest": state.chain.staged_ingest_snapshot(),
+        },
+        "tpu": tpu,
         "sse": {
             "active": sse_active,
             "tables": sse_tables,
@@ -342,28 +390,39 @@ struct DataQuery {
     fresh: Option<String>,
 }
 
+fn resolve_validated_tx_network(
+    state: &AppState,
+    id: &str,
+    network_param: Option<&str>,
+) -> Result<NetworkMode, Response> {
+    let net = resolve_network_for_id(id, network_param, state.config.default_evm_network)
+        .map_err(|err| json_error(StatusCode::BAD_REQUEST, err.to_string()))?;
+    if net.is_evm() {
+        if !is_valid_evm_tx_hash(id) {
+            return Err(json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid EVM transaction hash",
+            ));
+        }
+    } else if !is_valid_solana_signature(id) {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid Solana signature",
+        ));
+    }
+    Ok(net)
+}
+
 async fn data_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
     Query(query): Query<DataQuery>,
 ) -> Response {
-    let net = match resolve_network_for_id(
-        &id,
-        query.network.as_deref(),
-        state.config.default_evm_network,
-    ) {
+    let net = match resolve_validated_tx_network(&state, &id, query.network.as_deref()) {
         Ok(n) => n,
-        Err(err) => return json_error(StatusCode::BAD_REQUEST, err.to_string()),
+        Err(resp) => return resp,
     };
-
-    if net.is_evm() {
-        if !is_valid_evm_tx_hash(&id) {
-            return json_error(StatusCode::BAD_REQUEST, "invalid EVM transaction hash");
-        }
-    } else if !is_valid_solana_signature(&id) {
-        return json_error(StatusCode::BAD_REQUEST, "invalid Solana signature");
-    }
 
     let fresh = matches!(query.fresh.as_deref(), Some("1" | "true"));
     let outcome = match load_asset_read_through(&state, net, &id, fresh).await {
@@ -436,22 +495,41 @@ fn unwrap_image_envelope(raw_bytes: Vec<u8>) -> Vec<u8> {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_ascii_lowercase();
-    if kind != "image" && kind != "file" {
-        return raw_bytes;
-    }
-    let Some(body) = obj.get("body").and_then(Value::as_str) else {
+    let is_image_row = kind == "image" || kind == "file";
+    let is_soltube_row = obj.get("src").and_then(Value::as_str).is_some()
+        && obj.get("poster").and_then(Value::as_str).is_some();
+
+    let wrapped = if is_image_row {
+        obj.get("body").and_then(Value::as_str)
+    } else if is_soltube_row {
+        obj.get("poster").and_then(Value::as_str)
+    } else {
+        None
+    };
+    let Some(wrapped) = wrapped else {
         return raw_bytes;
     };
-    if let Some(rest) = body.strip_prefix("data:")
-        && let Some((meta, payload)) = rest.split_once(',')
-    {
-        if meta.to_ascii_lowercase().contains(";base64") {
-            if let Ok(decoded) = BASE64_STD.decode(payload.trim()) {
+
+    if let Some((mime, decoded)) = decode_inline_data_url(wrapped, 32 * 1024 * 1024) {
+        if is_soltube_row {
+            let allowed_poster = matches!(
+                mime.as_str(),
+                "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/avif"
+            );
+            if allowed_poster && sniff_image_mime(&decoded) == Some(mime.as_str()) {
                 return decoded;
             }
-        } else if meta.to_ascii_lowercase().starts_with("image/svg+xml") {
-            return payload.as_bytes().to_vec();
+            return raw_bytes;
         }
+        return decoded;
+    }
+
+    if is_image_row
+        && let Some(rest) = wrapped.strip_prefix("data:")
+        && let Some((meta, payload)) = rest.split_once(',')
+        && meta.to_ascii_lowercase().starts_with("image/svg+xml")
+    {
+        return payload.as_bytes().to_vec();
     }
     raw_bytes
 }
@@ -463,22 +541,10 @@ async fn img_handler(
     Query(query): Query<DataQuery>,
 ) -> Response {
     let id = strip_media_extension(&raw_id);
-    let net = match resolve_network_for_id(
-        id,
-        query.network.as_deref(),
-        state.config.default_evm_network,
-    ) {
+    let net = match resolve_validated_tx_network(&state, id, query.network.as_deref()) {
         Ok(n) => n,
-        Err(err) => return json_error(StatusCode::BAD_REQUEST, err.to_string()),
+        Err(resp) => return resp,
     };
-
-    if net.is_evm() {
-        if !is_valid_evm_tx_hash(id) {
-            return json_error(StatusCode::BAD_REQUEST, "invalid EVM transaction hash");
-        }
-    } else if !is_valid_solana_signature(id) {
-        return json_error(StatusCode::BAD_REQUEST, "invalid Solana signature");
-    }
 
     let fresh = matches!(query.fresh.as_deref(), Some("1" | "true"));
     let outcome = match load_asset_read_through(&state, net, id, fresh).await {
@@ -552,22 +618,10 @@ async fn view_handler(
     Query(query): Query<DataQuery>,
 ) -> Response {
     let id = strip_media_extension(&raw_id);
-    let net = match resolve_network_for_id(
-        id,
-        query.network.as_deref(),
-        state.config.default_evm_network,
-    ) {
+    let net = match resolve_validated_tx_network(&state, id, query.network.as_deref()) {
         Ok(n) => n,
-        Err(err) => return json_error(StatusCode::BAD_REQUEST, err.to_string()),
+        Err(resp) => return resp,
     };
-
-    if net.is_evm() {
-        if !is_valid_evm_tx_hash(id) {
-            return json_error(StatusCode::BAD_REQUEST, "invalid EVM transaction hash");
-        }
-    } else if !is_valid_solana_signature(id) {
-        return json_error(StatusCode::BAD_REQUEST, "invalid Solana signature");
-    }
 
     let fresh = matches!(query.fresh.as_deref(), Some("1" | "true"));
     let outcome = match load_asset_read_through(&state, net, id, fresh).await {
@@ -699,22 +753,14 @@ async fn serve_site_request(
     raw_path: &str,
     query: &HashMap<String, String>,
 ) -> Response {
-    let net = match resolve_network_for_id(
+    let net = match resolve_validated_tx_network(
+        state,
         sig,
         query.get("network").map(String::as_str),
-        state.config.default_evm_network,
     ) {
         Ok(n) => n,
-        Err(err) => return json_error(StatusCode::BAD_REQUEST, err.to_string()),
+        Err(resp) => return resp,
     };
-
-    if net.is_evm() {
-        if !is_valid_evm_tx_hash(sig) {
-            return json_error(StatusCode::BAD_REQUEST, "invalid manifest tx hash");
-        }
-    } else if !is_valid_solana_signature(sig) {
-        return json_error(StatusCode::BAD_REQUEST, "invalid manifest signature");
-    }
 
     let normalized_req_path = format!("/{}", raw_path.trim_start_matches('/'));
     if is_well_known_path(&normalized_req_path) {
@@ -1188,6 +1234,9 @@ async fn solana_notify_handler(
             }
             state.cache.invalidate_prefix(CacheEntryType::Rows, &format!("solana:{pda}"));
             state.sse.publish_row(&format!("solana:{pda}"), &row);
+            if let Some(media_src) = media_prewarm_src(&row, &tx_sig) {
+                schedule_media_prewarm(Arc::clone(&state), media_src);
+            }
             Json(json!({ "ok": true, "cached": true, "txSignature": tx_sig })).into_response()
         }
         NotifyVerification::Unindexed => {
@@ -1363,6 +1412,96 @@ struct RowsQuery {
     limit: Option<usize>,
 }
 
+fn should_refresh_head(state: &AppState, key: &str) -> bool {
+    let now = Instant::now();
+    let mut map = state
+        .head_refresh_at
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(last) = map.get(key)
+        && now.saturating_duration_since(*last) < HEAD_REFRESH_THROTTLE
+    {
+        return false;
+    }
+    map.insert(key.to_string(), now);
+    true
+}
+
+fn persist_discovered_solana_rows(
+    cache: &CacheStore,
+    pda: &str,
+    discovered: Vec<(String, Value, Option<String>, Option<i64>)>,
+) {
+    for (tx_sig, row, signer, block_time) in discovered {
+        let row_json = serde_json::to_string(&row).unwrap_or_else(|_| "{}".to_string());
+        let record = DurableRowRecord {
+            network: NetworkMode::Solana.as_str().to_string(),
+            dbroot: String::new(),
+            table_name: pda.to_string(),
+            tx_id: tx_sig,
+            signer,
+            block_time,
+            row_json: row_json.clone(),
+        };
+        let _ = cache.record_durable_row(&record, pda, &row_json);
+    }
+}
+
+fn spawn_solana_head_refresh(state: Arc<AppState>, pda: String, page_key: String, limit: usize) {
+    if !should_refresh_head(&state, &page_key) {
+        return;
+    }
+    tokio::spawn(async move {
+        let state_ref = Arc::clone(&state);
+        let pda_ref = pda.clone();
+        let page_key_ref = page_key.clone();
+        let _ = state
+            .inflight_head_refresh
+            .run(&page_key, move || async move {
+                let known: HashSet<String> = state_ref
+                    .cache
+                    .list_durable_rows("solana", "", &pda_ref, limit)
+                    .map(|recs| recs.into_iter().map(|r| r.tx_id).collect())
+                    .unwrap_or_default();
+                let Ok(discovered) = state_ref
+                    .chain
+                    .fetch_recent_solana_table_rows(&pda_ref, limit, &known)
+                    .await
+                else {
+                    return;
+                };
+                if discovered.is_empty() {
+                    return;
+                }
+                persist_discovered_solana_rows(&state_ref.cache, &pda_ref, discovered);
+                if let Ok(records) = state_ref
+                    .cache
+                    .list_durable_rows("solana", "", &pda_ref, limit)
+                {
+                    let rows: Vec<Value> = records
+                        .iter()
+                        .filter_map(|r| serde_json::from_str::<Value>(&r.row_json).ok())
+                        .collect();
+                    let payload = json!({
+                        "tablePda": pda_ref,
+                        "count": rows.len(),
+                        "limit": limit,
+                        "rows": rows,
+                    });
+                    if let Ok(bytes) = serde_json::to_vec(&payload) {
+                        let _ = state_ref.cache.write_unless_denied(
+                            CacheEntryType::Rows,
+                            &pda_ref,
+                            &page_key_ref,
+                            &bytes,
+                        );
+                    }
+                }
+            })
+            .await;
+    });
+}
+
 async fn solana_rows_handler(
     State(state): State<Arc<AppState>>,
     Path(pda): Path<String>,
@@ -1372,6 +1511,43 @@ async fn solana_rows_handler(
         return json_error(StatusCode::BAD_REQUEST, "invalid table PDA");
     }
     let limit = query.limit.unwrap_or(50).clamp(1, 100);
+    let page_key = format!("solana:{pda}:limit={limit}");
+
+    // L1 memory or L2 disk head-page hit: trigger throttled background refresh on BOTH tiers!
+    match state.cache.get_blob(CacheEntryType::Rows, &pda, &page_key) {
+        Ok(Some(ReadOutcome::Found(bytes))) => {
+            if let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) {
+                let row_count = parsed
+                    .get("rows")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                let _ = state.verified.record_table_page_scan(
+                    VerifiedIngestChain::IngestSolana,
+                    row_count,
+                    row_count,
+                    row_count == limit,
+                );
+                spawn_solana_head_refresh(Arc::clone(&state), pda, page_key, limit);
+                return Json(parsed).into_response();
+            }
+        }
+        Err(CacheError::Blocked451(reason)) => return blocked_451_response(&pda, &reason),
+        _ => {}
+    }
+
+    let existing = match state.cache.list_durable_rows("solana", "", &pda, limit) {
+        Ok(r) => r,
+        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+    let known: HashSet<String> = existing.iter().map(|r| r.tx_id.clone()).collect();
+    if let Ok(discovered) = state
+        .chain
+        .fetch_recent_solana_table_rows(&pda, limit, &known)
+        .await
+    {
+        persist_discovered_solana_rows(&state.cache, &pda, discovered);
+    }
+
     match state.cache.list_durable_rows("solana", "", &pda, limit) {
         Ok(records) => {
             let rows: Vec<Value> = records
@@ -1384,13 +1560,18 @@ async fn solana_rows_handler(
                 rows.len(),
                 records.len() == limit,
             );
-            Json(json!({
+            let payload = json!({
                 "tablePda": pda,
                 "count": rows.len(),
                 "limit": limit,
                 "rows": rows,
-            }))
-            .into_response()
+            });
+            if let Ok(bytes) = serde_json::to_vec(&payload) {
+                let _ = state
+                    .cache
+                    .write_unless_denied(CacheEntryType::Rows, &pda, &page_key, &bytes);
+            }
+            Json(payload).into_response()
         }
         Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
@@ -1685,4 +1866,403 @@ async fn admin_unblock_data_handler(
         Ok(removed) => Json(json!({ "ok": true, "id": id, "removed": removed })).into_response(),
         Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
+}
+
+// ---- Stream-to-Disk Media (`GET /media/{id}`), Pre-Warm, Dedup (`GET /dedup/{sha256}`), and In-Process TPU ----
+
+async fn load_media_read_through(
+    state: &Arc<AppState>,
+    net: NetworkMode,
+    id: &str,
+) -> Result<MediaDiskRecord, MediaError> {
+    let max_bytes = state.config.max_media_bytes();
+    let max_mib = state.config.effective_max_media_mib();
+
+    match state.cache.get_media_disk_entry(net.as_str(), id) {
+        Ok(Some(rec)) => {
+            if usize::try_from(rec.byte_length).unwrap_or(usize::MAX) > max_bytes {
+                return Err(MediaError::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!("media exceeds the {max_mib} MiB limit"),
+                ));
+            }
+            return Ok(rec);
+        }
+        Err(CacheError::Blocked451(reason)) => {
+            return Err(MediaError::new(
+                StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+                reason,
+            ));
+        }
+        Ok(None) | Err(_) => {}
+    }
+
+    let flight_key = format!("{}:media:{id}", net.as_str());
+    let state_ref = Arc::clone(state);
+    let id_owned = id.to_string();
+
+    let (result, _was_waiter) = state
+        .inflight_media
+        .run(&flight_key, move || async move {
+            // Re-check disk inside leader in case a concurrent write just completed.
+            if let Ok(Some(rec)) = state_ref.cache.get_media_disk_entry(net.as_str(), &id_owned) {
+                return Ok(rec);
+            }
+
+            // 1. Solana fast-path: Verified Staged Ingest (0 getTransaction chunk reads).
+            if net == NetworkMode::Solana
+                && let Some(staged) = state_ref
+                    .chain
+                    .try_read_verified_staged_media(&id_owned)
+                    .await
+            {
+                let cache = Arc::clone(&state_ref.cache);
+                let id_for_disk = id_owned.clone();
+                let raw = staged.raw_assembled;
+                let streamed = tokio::task::spawn_blocking(move || {
+                    stream_media_to_disk(&cache, net.as_str(), &id_for_disk, &raw, max_bytes)
+                })
+                .await
+                .map_err(|e| {
+                    MediaError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("stream join: {e}"))
+                })?;
+                if streamed.is_ok() {
+                    let _ = std::fs::remove_dir_all(&staged.session_dir);
+                }
+                return streamed;
+            }
+
+            // 2. Standard chain read -> stream directly to disk (.bin + .meta.json + content_dedup).
+            let asset = match state_ref.chain.read_asset(net, &id_owned).await {
+                ReadOutcome::Found(a) => a,
+                ReadOutcome::PermanentMiss => {
+                    return Err(MediaError::new(
+                        StatusCode::NOT_FOUND,
+                        "inscription not found",
+                    ));
+                }
+                ReadOutcome::TransientError(err) => {
+                    return Err(MediaError::new(
+                        StatusCode::BAD_GATEWAY,
+                        format!("could not read inscription: {err}"),
+                    ));
+                }
+            };
+
+            let cache = Arc::clone(&state_ref.cache);
+            let id_for_disk = id_owned.clone();
+            tokio::task::spawn_blocking(move || {
+                stream_media_to_disk(&cache, net.as_str(), &id_for_disk, &asset.data, max_bytes)
+            })
+            .await
+            .map_err(|e| {
+                MediaError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("stream join: {e}"))
+            })?
+        })
+        .await;
+
+    result
+}
+
+fn schedule_media_prewarm(state: Arc<AppState>, id: String) {
+    if !is_valid_solana_signature(&id) || state.cache.has_media_on_disk("solana", &id) {
+        return;
+    }
+    match state.prewarm.try_enqueue(&id) {
+        PrewarmEnqueue::StartNow => {
+            state
+                .metrics
+                .prewarm_scheduled_total
+                .fetch_add(1, Ordering::Relaxed);
+            spawn_prewarm_worker(state, id);
+        }
+        PrewarmEnqueue::Queued => {
+            state
+                .metrics
+                .prewarm_scheduled_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        PrewarmEnqueue::Dropped => {
+            state
+                .metrics
+                .prewarm_dropped_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        PrewarmEnqueue::Skipped => {}
+    }
+}
+
+fn spawn_prewarm_worker(state: Arc<AppState>, initial_id: String) {
+    tokio::spawn(async move {
+        let mut current = Some(initial_id);
+        while let Some(id) = current {
+            let flight_key = format!("solana:media:{id}");
+            let (succeeded, skipped) = if state.cache.has_media_on_disk("solana", &id)
+                || state.inflight_media.is_active(&flight_key).await
+            {
+                (false, true)
+            } else {
+                match load_media_read_through(&state, NetworkMode::Solana, &id).await {
+                    Ok(_) => {
+                        state
+                            .metrics
+                            .prewarm_completed_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        (true, false)
+                    }
+                    Err(_) => (false, false),
+                }
+            };
+            current = state.prewarm.finish_and_next(&id, succeeded, skipped);
+        }
+    });
+}
+
+async fn media_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<NetworkQuery>,
+) -> Response {
+    let net = match resolve_validated_tx_network(&state, &id, query.network.as_deref()) {
+        Ok(n) => n,
+        Err(resp) => return resp,
+    };
+
+    let media = match load_media_read_through(&state, net, &id).await {
+        Ok(rec) => rec,
+        Err(err) => {
+            if err.status == StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS {
+                return blocked_451_response(&id, &err.message);
+            }
+            return json_error(err.status, err.message);
+        }
+    };
+
+    let Some(repr_digest) = rfc9530_sha256_digest_from_hex(&media.sha256) else {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "corrupt media digest");
+    };
+    let total_len = usize::try_from(media.byte_length).unwrap_or(usize::MAX);
+    let range_header = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let parsed_range = parse_http_range(range_header, total_len);
+
+    // 416 Range Not Satisfiable: Repr-Digest only, NO Content-Digest / X-IQ-Digest.
+    if parsed_range == ParsedRange::Unsatisfiable {
+        let mut res = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+        apply_common_media_headers(res.headers_mut(), &media.mime, &repr_digest);
+        insert_header(
+            res.headers_mut(),
+            "content-range",
+            &format!("bytes */{}", media.byte_length),
+        );
+        insert_header(res.headers_mut(), "cache-control", "no-store");
+        return res;
+    }
+
+    let etag = format!("\"sha256-{}\"", media.sha256);
+    if parsed_range == ParsedRange::None
+        && headers
+            .get(header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|inm| inm.trim() == etag)
+    {
+        let mut res = StatusCode::NOT_MODIFIED.into_response();
+        insert_header(res.headers_mut(), "etag", &etag);
+        return res;
+    }
+
+    let mut file = match tokio::fs::File::open(&media.bin_path).await {
+        Ok(f) => f,
+        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("open media: {err}")),
+    };
+
+    match parsed_range {
+        ParsedRange::Valid { start, end } => {
+            let start_u64 = u64::try_from(start).unwrap_or(0);
+            let slice_len = u64::try_from(end.saturating_sub(start).saturating_add(1)).unwrap_or(0);
+            if let Err(err) = file.seek(SeekFrom::Start(start_u64)).await {
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("seek media: {err}"));
+            }
+            let stream = ReaderStream::with_capacity(file.take(slice_len), 64 * 1024);
+            let mut res = (StatusCode::PARTIAL_CONTENT, Body::from_stream(stream)).into_response();
+            apply_common_media_headers(res.headers_mut(), &media.mime, &repr_digest);
+            insert_header(
+                res.headers_mut(),
+                "content-range",
+                &format!("bytes {start}-{end}/{}", media.byte_length),
+            );
+            insert_header(res.headers_mut(), "content-length", &slice_len.to_string());
+            insert_header(
+                res.headers_mut(),
+                "cache-control",
+                "public, max-age=31536000, immutable",
+            );
+            res
+        }
+        ParsedRange::None => {
+            let stream = ReaderStream::with_capacity(file, 64 * 1024);
+            let mut res = (StatusCode::OK, Body::from_stream(stream)).into_response();
+            apply_common_media_headers(res.headers_mut(), &media.mime, &repr_digest);
+            // Per RFC 9530 Section 3, emit Content-Digest and X-IQ-Digest ONLY on full 200 OK.
+            insert_header(res.headers_mut(), "content-digest", &repr_digest);
+            insert_header(
+                res.headers_mut(),
+                "x-iq-digest",
+                &format!("sha256={}", media.sha256),
+            );
+            insert_header(res.headers_mut(), "etag", &etag);
+            insert_header(
+                res.headers_mut(),
+                "content-length",
+                &media.byte_length.to_string(),
+            );
+            insert_header(
+                res.headers_mut(),
+                "cache-control",
+                "public, max-age=31536000, immutable",
+            );
+            res
+        }
+        ParsedRange::Unsatisfiable => StatusCode::RANGE_NOT_SATISFIABLE.into_response(),
+    }
+}
+
+fn apply_common_media_headers(headers: &mut HeaderMap, mime: &str, repr_digest: &str) {
+    insert_header(headers, "content-type", mime);
+    insert_header(headers, "x-content-type-options", "nosniff");
+    insert_header(headers, "content-security-policy", "default-src 'none'; sandbox");
+    insert_header(headers, "accept-ranges", "bytes");
+    insert_header(headers, "access-control-expose-headers", MEDIA_EXPOSE_HEADERS);
+    insert_header(headers, "repr-digest", repr_digest);
+}
+
+async fn dedup_handler(
+    State(state): State<Arc<AppState>>,
+    Path(sha256): Path<String>,
+    Query(query): Query<NetworkQuery>,
+) -> Response {
+    if !is_sha256_hex(&sha256) {
+        let mut res = json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid sha256 hex (expected 64 hexadecimal characters)",
+        );
+        insert_header(res.headers_mut(), "cache-control", "no-store");
+        insert_header(res.headers_mut(), "x-content-type-options", "nosniff");
+        return res;
+    }
+
+    let net_filter = match query.network.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => match parse_network(raw) {
+            Ok(net) => Some(net.as_str()),
+            Err(err) => return json_error(StatusCode::BAD_REQUEST, err.to_string()),
+        },
+        None => None,
+    };
+
+    match state.cache.lookup_dedup_entry(&sha256, net_filter) {
+        Ok(Some(entry)) => {
+            let mut res = (
+                StatusCode::OK,
+                Json(json!({
+                    "found": true,
+                    "txSig": entry.tx_sig,
+                    "mime": entry.mime,
+                    "byteLength": entry.byte_length,
+                    "sha256": entry.sha256,
+                    "network": entry.network,
+                    "indexedAt": entry.indexed_at,
+                })),
+            )
+                .into_response();
+            insert_header(
+                res.headers_mut(),
+                "cache-control",
+                "public, max-age=31536000, immutable",
+            );
+            insert_header(res.headers_mut(), "x-content-type-options", "nosniff");
+            res
+        }
+        Ok(None) => {
+            let mut res = (StatusCode::NOT_FOUND, Json(json!({ "found": false }))).into_response();
+            insert_header(res.headers_mut(), "cache-control", "no-store");
+            insert_header(res.headers_mut(), "x-content-type-options", "nosniff");
+            res
+        }
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+async fn tpu_health_handler(State(state): State<Arc<AppState>>) -> Response {
+    let Some(ref relay) = state.tpu else {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({
+                "ok": false,
+                "enabled": false,
+                "mode": "disabled",
+                "error": "in-process TPU QUIC relay is not configured",
+            })),
+        )
+            .into_response();
+    };
+    (StatusCode::OK, Json(relay.health())).into_response()
+}
+
+async fn tpu_blast_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let Some(ref relay) = state.tpu else {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({
+                "ok": false,
+                "error": "in-process TPU QUIC relay is not configured",
+                "reason": "TpuDisabled",
+            })),
+        )
+            .into_response();
+    };
+
+    let max_bytes = relay.max_body_bytes();
+    if let Some(cl) = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        && cl > max_bytes
+    {
+        let mut res = (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({
+                "ok": false,
+                "error": format!("request body size {cl} exceeds max_body_bytes {max_bytes}"),
+                "reason": "PayloadTooLarge",
+            })),
+        )
+            .into_response();
+        insert_header(res.headers_mut(), "connection", "close");
+        return res;
+    }
+
+    let raw_body = match axum::body::to_bytes(body, max_bytes).await {
+        Ok(b) => b,
+        Err(_) => {
+            let mut res = (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(json!({
+                    "ok": false,
+                    "error": format!("request body exceeds max_body_bytes {max_bytes}"),
+                    "reason": "PayloadTooLarge",
+                })),
+            )
+                .into_response();
+            insert_header(res.headers_mut(), "connection", "close");
+            return res;
+        }
+    };
+
+    let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
+    let (status, payload) = relay.blast(content_type, &raw_body).await;
+    (status, Json(payload)).into_response()
 }

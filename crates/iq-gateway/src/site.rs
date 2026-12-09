@@ -27,6 +27,8 @@ pub const RESERVED_GATEWAY_PATHS: &[&str] = &[
     "/sns",
     "/ens",
     "/cache",
+    "/dedup",
+    "/tpu",
     "/search",
     "/admin",
 ];
@@ -189,10 +191,24 @@ pub fn verify_sha256(bytes: &[u8], expected_hex: &str) -> bool {
     actual.eq_ignore_ascii_case(expected_hex)
 }
 
+/// RFC 9530 structured field `sha-256=:<base64>:` digest string from raw 32-byte digest.
+pub fn rfc9530_sha256_from_digest_bytes(digest: &[u8]) -> String {
+    format!("sha-256=:{}:", BASE64_STD.encode(digest))
+}
+
+/// RFC 9530 structured field `sha-256=:<base64>:` digest string from a 64-char hex digest.
+pub fn rfc9530_sha256_digest_from_hex(sha256_hex: &str) -> Option<String> {
+    if !is_sha256_hex(sha256_hex) {
+        return None;
+    }
+    let raw = hex::decode(sha256_hex).ok()?;
+    Some(rfc9530_sha256_from_digest_bytes(&raw))
+}
+
 /// RFC 9530 structured field `sha-256=:<base64>:` digest string.
 pub fn rfc9530_sha256_digest(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
-    format!("sha-256=:{}:", BASE64_STD.encode(digest))
+    rfc9530_sha256_from_digest_bytes(&digest)
 }
 
 /// Strong SHA-256 ETag in `"sha256-<hex>"` format.
@@ -267,6 +283,8 @@ pub fn mime_type_for_path(path: &str) -> &'static str {
         "webmanifest" => "application/manifest+json",
         "mp4" => "video/mp4",
         "webm" => "video/webm",
+        "m3u8" => "application/vnd.apple.mpegurl",
+        "ts" => "video/mp2t",
         "mp3" => "audio/mpeg",
         "wav" => "audio/wav",
         "pdf" => "application/pdf",
