@@ -6,6 +6,7 @@ import { contract } from "@iqlabs-official/solana-sdk";
 import type { VersionedTransactionResponse } from "@solana/web3.js";
 import bs58 from "bs58";
 import type { Priority } from "../rpc-queue";
+import { isValidPublicKey } from "../../utils";
 
 export const IQLABS_PROGRAM_ID = "9KLLchQVJpGkw4jPuUmnvqESdR7mtNCYr3qS4iQLabs";
 export const COMPUTE_BUDGET_PROGRAM_ID = "ComputeBudget111111111111111111111111111111";
@@ -24,7 +25,6 @@ const MAX_INSTRUCTIONS = 64;
 const SIGNATURE_LEN = 64;
 const MAX_STAGED_CHUNKS = 100_000;
 const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
-const BASE58_PUBKEY_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const ALLOWED_PROGRAMS = new Set([IQLABS_PROGRAM_ID, COMPUTE_BUDGET_PROGRAM_ID]);
 const CODE_IN_INSTRUCTION_NAMES = new Set([
   "user_inventory_code_in",
@@ -543,7 +543,7 @@ export function extractFinalizedSessionPointer(
   const message = tx.transaction.message;
   const accountKeys = message.getAccountKeys();
   const writerPubkey = accountKeys.get(0)?.toBase58();
-  if (!writerPubkey || !BASE58_PUBKEY_RE.test(writerPubkey)) return null;
+  if (!writerPubkey || !isValidPublicKey(writerPubkey)) return null;
 
   for (const ix of message.compiledInstructions) {
     const programId = accountKeys.get(ix.programIdIndex)?.toBase58();
@@ -567,7 +567,7 @@ export function extractFinalizedSessionPointer(
     };
     const onChainPath = typeof data.on_chain_path === "string" ? data.on_chain_path : "";
     const metadata = typeof data.metadata === "string" ? data.metadata : "";
-    if (!BASE58_PUBKEY_RE.test(onChainPath)) return null;
+    if (!isValidPublicKey(onChainPath)) return null;
 
     // All 5 code_in instructions place the optional session PDA at account index 4.
     if (ix.accountKeyIndexes.length > 4) {
@@ -661,11 +661,23 @@ export async function tryReadVerifiedStagedMedia(
     return null;
   }
 
-  // Step (b): Verify all 0.tx .. (totalChunks-1).tx exist safely inside stageDir.
+  // Step (b): Verify sessionDir and all 0.tx .. (totalChunks-1).tx exist safely inside stageDir.
   const rootResolved = resolve(stageDir);
   const sessionDir = resolve(rootResolved, pointer.sessionPda);
   if (!sessionDir.startsWith(rootResolved + sep)) {
     stagedStats.rejectedMismatch++;
+    stagedStats.fallbacks++;
+    return null;
+  }
+  try {
+    const dirSt = await lstat(sessionDir);
+    if (!dirSt.isDirectory() || dirSt.isSymbolicLink()) {
+      stagedStats.missingChunkFallbacks++;
+      stagedStats.fallbacks++;
+      return null;
+    }
+  } catch {
+    stagedStats.missingChunkFallbacks++;
     stagedStats.fallbacks++;
     return null;
   }
