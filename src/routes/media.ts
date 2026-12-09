@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { MemoryCache, TTL, deduped } from "../cache";
+import { MemoryCache, TTL, deduped, getDiskCache, setDiskCache } from "../cache";
 import type { ChainWrapper } from "../chain/wrappers";
 import { isSolanaId, isTxHash } from "../utils";
 import { parseRange } from "./site";
@@ -12,7 +12,7 @@ const MEDIA_TYPES = new Set([
 ]);
 // 100 MiB of media. A row carries it as base64, four characters to three bytes.
 const MAX_ENCODED_BYTES = Math.ceil(100 * 1024 * 1024 / 3) * 4;
-const cache = new MemoryCache<{ mime: string; bytes: Buffer }>(16);
+export const mediaCache = new MemoryCache<{ mime: string; bytes: Buffer }>(16);
 const inflight = new Map<string, Promise<Record<string, unknown> | null>>();
 
 export const mediaRouter = new Hono<{ Variables: { chain: Pick<ChainWrapper, "kind" | "network" | "readSingleRow"> } }>();
@@ -24,13 +24,20 @@ mediaRouter.get("/:id", async (c) => {
     return c.json({ error: "invalid transaction ID" }, 400);
   }
   const key = `${chain.network}:media:${id}`;
-  let media = cache.get(key);
+  let media = mediaCache.get(key);
   if (!media) {
-    let row;
-    try { row = await deduped(inflight, key, () => chain.readSingleRow(id)); }
-    catch { return c.json({ error: "could not read inscription" }, 502); }
-    if (!row) return c.json({ error: "inscription not found" }, 404);
-    const body = row.body ?? row.data;
+    // The payload is kept on disk once it has passed the checks below. Memory
+    // holds a handful and empties on every deploy, and rebuilding one means
+    // reading each of its chunk transactions from the chain again.
+    const stored = (await getDiskCache("media", id, chain.network))?.toString("utf8");
+    let body: unknown = stored;
+    if (stored === undefined) {
+      let row;
+      try { row = await deduped(inflight, key, () => chain.readSingleRow(id)); }
+      catch { return c.json({ error: "could not read inscription" }, 502); }
+      if (!row) return c.json({ error: "inscription not found" }, 404);
+      body = row.body ?? row.data;
+    }
     if (typeof body !== "string") return c.json({ error: "unsupported media payload" }, 415);
     if (body.length > MAX_ENCODED_BYTES) return c.json({ error: "media exceeds the 100 MiB limit" }, 413);
     // Code In filename parameters are ignored, never reflected in headers.
@@ -39,7 +46,8 @@ mediaRouter.get("/:id", async (c) => {
     const bytes = Buffer.from(match[2], "base64");
     if (!bytes.length || bytes.toString("base64") !== match[2]) return c.json({ error: "invalid media encoding" }, 422);
     media = { mime: match[1].toLowerCase(), bytes };
-    cache.set(key, media, TTL.META_IMMUTABLE);
+    mediaCache.set(key, media, TTL.META_IMMUTABLE);
+    if (stored === undefined) setDiskCache("media", id, body, chain.network).catch(() => {});
   }
   const headers: Record<string, string> = {
     "Content-Type": media.mime, "X-Content-Type-Options": "nosniff",

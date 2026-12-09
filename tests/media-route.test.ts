@@ -1,7 +1,9 @@
 import { test, expect } from "bun:test";
+import "./helpers/cache-fixture";
 import { Hono } from "hono";
 import bs58 from "bs58";
-import { mediaRouter } from "../src/routes/media";
+import { mediaRouter, mediaCache } from "../src/routes/media";
+import { getDiskCache } from "../src/cache";
 
 let serial = 1;
 function fixture(kind: "solana" | "evm", body: unknown, network = kind) {
@@ -92,4 +94,23 @@ test("a video past the old 8 MiB limit is served", async () => {
   const res = await f.app.request(`/media/${f.id}`, { headers: { Range: "bytes=0-99" } });
   expect(res.status).toBe(206);
   expect(res.headers.get("Content-Range")).toBe(`bytes 0-99/${bytes.length}`);
+});
+
+test("a restart serves media from disk without reading the chain again", async () => {
+  const f = fixture("solana", { body: "data:video/mp4;base64,AQIDBA==" });
+  expect((await f.app.request(`/media/${f.id}`)).status).toBe(200);
+  for (let i = 0; i < 50 && !(await getDiskCache("media", f.id)); i++) await new Promise((resolve) => setTimeout(resolve, 5));
+  mediaCache.clear(); // what a deploy does to memory
+  const again = await f.app.request(`/media/${f.id}`, { headers: { Range: "bytes=1-2" } });
+  expect(again.status).toBe(206);
+  expect([...new Uint8Array(await again.arrayBuffer())]).toEqual([2, 3]);
+  expect(f.reads()).toBe(1);
+});
+
+test("media that fails the checks is not kept on disk", async () => {
+  const f = fixture("solana", { body: "data:text/html;base64,AQIDBA==" });
+  expect((await f.app.request(`/media/${f.id}`)).status).toBe(415);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect((await f.app.request(`/media/${f.id}`)).status).toBe(415);
+  expect(f.reads()).toBe(2);
 });
