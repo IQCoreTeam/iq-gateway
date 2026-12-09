@@ -7,7 +7,7 @@ import "./helpers/cache-fixture";
 // Preserve the real pure decoder: Bun module mocks apply process-wide across
 // test files, so spread all real exports and override only chain reads.
 import { decodeAssetData } from "../src/chain/solana/reader";
-import { getDiskCache, setDiskCache } from "../src/cache";
+import { getDiskCache, getMediaDiskMeta, setDiskCache } from "../src/cache";
 import { enqueueRpc, getQueueConfig, setQueueConfig, type Priority } from "../src/chain/rpc-queue";
 import type { MediaChain } from "../src/routes/media";
 
@@ -106,6 +106,7 @@ async function waitFor(check: () => boolean | Promise<boolean>, maxMs = 2000): P
   expect(await check()).toBe(true);
 }
 
+const VALID_VIDEO_BYTES = Buffer.from([1, 2, 3, 4]);
 const VALID_VIDEO_BODY = "data:video/mp4;base64,AQIDBA==";
 
 beforeEach(() => {
@@ -166,9 +167,12 @@ describe("POST /table/:tablePda/notify background media prewarm", () => {
     videoGate.resolve({ body: VALID_VIDEO_BODY });
     await waitFor(() => getPrewarmStats().active === 0 && getPrewarmStats().completed === 1);
 
-    // Disk cache must now hold the validated payload. Clearing memory simulates a restart.
+    // Disk cache must now hold the decoded binary payload + metadata. Clearing memory simulates a restart.
     const onDisk = await getDiskCache("media", videoSig, "solana");
-    expect(onDisk?.toString("utf8")).toBe(VALID_VIDEO_BODY);
+    expect(onDisk?.equals(VALID_VIDEO_BYTES)).toBe(true);
+    const meta = await getMediaDiskMeta(videoSig, "solana");
+    expect(meta?.mime).toBe("video/mp4");
+    expect(meta?.byteLength).toBe(VALID_VIDEO_BYTES.length);
 
     mediaCache.clear();
     const { app } = makeMediaApp();
@@ -226,7 +230,8 @@ describe("POST /table/:tablePda/notify background media prewarm", () => {
     await waitFor(() => getPrewarmStats().active === 0);
     // Exact deduplication: readSingleRow was called once across prewarm + 3 viewers.
     expect(singleRowCalls.filter((c) => c.sig === videoSig)).toHaveLength(1);
-    expect((await getDiskCache("media", videoSig, "solana"))?.toString("utf8")).toBe(VALID_VIDEO_BODY);
+    expect((await getDiskCache("media", videoSig, "solana"))?.equals(VALID_VIDEO_BYTES)).toBe(true);
+    expect((await getMediaDiskMeta(videoSig, "solana"))?.mime).toBe("video/mp4");
   });
 
   test("already-cached media in memory or on disk skips RPC completely", async () => {
@@ -356,7 +361,7 @@ describe("POST /table/:tablePda/notify background media prewarm", () => {
       body: JSON.stringify({ txSignature: noPosterListingSig }),
     })).status).toBe(200);
     await waitFor(() => getPrewarmStats().active === 0 && getPrewarmStats().completed === 1);
-    expect((await getDiskCache("media", noPosterVideoSig, "solana"))?.toString("utf8")).toBe(VALID_VIDEO_BODY);
+    expect((await getDiskCache("media", noPosterVideoSig, "solana"))?.equals(VALID_VIDEO_BYTES)).toBe(true);
 
     const numericResVideoSig = freshSolSig();
     const numericResListingSig = freshSolSig();
@@ -368,7 +373,7 @@ describe("POST /table/:tablePda/notify background media prewarm", () => {
       body: JSON.stringify({ txSignature: numericResListingSig }),
     })).status).toBe(200);
     await waitFor(() => getPrewarmStats().active === 0 && getPrewarmStats().completed === 2);
-    expect((await getDiskCache("media", numericResVideoSig, "solana"))?.toString("utf8")).toBe(VALID_VIDEO_BODY);
+    expect((await getDiskCache("media", numericResVideoSig, "solana"))?.equals(VALID_VIDEO_BYTES)).toBe(true);
   });
 
   test("rejects missing, non-media, malformed, and oversized payloads without caching or failing notify", async () => {
@@ -478,9 +483,9 @@ describe("POST /table/:tablePda/notify background media prewarm", () => {
     for (const droppedId of ids.slice(expectedAccepted)) {
       expect(chainReads.get(droppedId)).toBeUndefined();
     }
-    // Accepted items landed on disk.
+    // Accepted items landed on disk as raw decoded binary.
     for (const acceptedId of ids.slice(0, expectedAccepted)) {
-      expect((await getDiskCache("media", acceptedId, "solana"))?.toString("utf8")).toBe(VALID_VIDEO_BODY);
+      expect((await getDiskCache("media", acceptedId, "solana"))?.equals(VALID_VIDEO_BYTES)).toBe(true);
     }
   });
 
@@ -526,7 +531,7 @@ describe("POST /table/:tablePda/notify background media prewarm", () => {
       expect(prewarmMedia(healthySig, chain)).toBe(true);
       await waitFor(() => getPrewarmStats().active === 0 && getPrewarmStats().completed === 1);
 
-      expect((await getDiskCache("media", healthySig, "solana"))?.toString("utf8")).toBe(VALID_VIDEO_BODY);
+      expect((await getDiskCache("media", healthySig, "solana"))?.equals(VALID_VIDEO_BYTES)).toBe(true);
       expect(await getDiskCache("media", failingVideoSig, "solana")).toBeNull();
       expect(unhandled).toEqual([]);
     } finally {

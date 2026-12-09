@@ -1,20 +1,26 @@
 import { Hono } from "hono";
-import { MemoryCache, TTL, deduped, getDiskCache, setDiskCache } from "../cache";
+import {
+  INLINE_MEDIA_MAX_BYTES,
+  MEDIA_TYPES,
+  MemoryCache,
+  TTL,
+  deduped,
+  formatContentDigest,
+  formatIqDigest,
+  getMaxMediaBytes,
+  getMaxMediaMib,
+  hasMediaOnDisk,
+  readMediaDiskEntry,
+  streamMediaToDisk,
+  type MediaDiskRecord,
+} from "../cache";
 import type { Priority } from "../chain/rpc-queue";
 import type { StagedMediaResult } from "../chain/solana/staged-ingest";
 import type { ChainWrapper } from "../chain/wrappers";
 import { isSolanaId, isTxHash } from "../utils";
 import { parseRange } from "./site";
 
-// Only passive media is served inline. Never fetch URLs embedded in a row.
-const MEDIA_TYPES = new Set([
-  "image/png", "image/jpeg", "image/gif", "image/webp", "image/avif",
-  "audio/mpeg", "audio/mp3", "audio/wav", "audio/x-wav", "audio/ogg",
-  "audio/mp4", "audio/aac", "audio/flac", "video/mp4", "video/webm", "video/ogg",
-]);
-// 100 MiB of media. A row carries it as base64, four characters to three bytes.
-const MAX_ENCODED_BYTES = Math.ceil(100 * 1024 * 1024 / 3) * 4;
-const DATA_URL_RE = /^data:([^;,]+)(?:;name=(?:[A-Za-z0-9_.!~*'()-]|%[0-9A-Fa-f]{2})*)?;base64,([A-Za-z0-9+/]*={0,2})$/;
+export { INLINE_MEDIA_MAX_BYTES, MEDIA_TYPES, getMaxMediaBytes, getMaxMediaMib };
 
 export const MAX_PREWARM_CONCURRENCY = 2;
 export const MAX_PREWARM_PENDING = 8;
@@ -26,11 +32,12 @@ export type MediaChain = {
   readStagedMedia?: (id: string, priority?: Priority) => Promise<StagedMediaResult | null>;
 };
 
-export type MediaEntry = { mime: string; bytes: Buffer };
+export type MediaEntry = MediaDiskRecord;
 
 type MediaLoadError = { ok: false; status: 400 | 404 | 413 | 415 | 422 | 502; error: string };
 type MediaLoadResult = { ok: true; media: MediaEntry; diskWrite?: Promise<void> } | MediaLoadError;
 
+// Only holds small media (<= 8 MiB) in RAM. Larger files stream directly from disk.
 export const mediaCache = new MemoryCache<MediaEntry>(16);
 const inflight = new Map<string, Promise<MediaLoadResult>>();
 
@@ -60,15 +67,10 @@ function mediaKey(network: string, id: string): string {
   return `${network}:media:${id}`;
 }
 
-function parseMediaPayload(body: unknown): { ok: true; media: MediaEntry; encoded: string } | { ok: false; status: 413 | 415 | 422; error: string } {
-  if (typeof body !== "string") return { ok: false, status: 415, error: "unsupported media payload" };
-  if (body.length > MAX_ENCODED_BYTES) return { ok: false, status: 413, error: "media exceeds the 100 MiB limit" };
-  // Code In filename parameters are ignored, never reflected in headers.
-  const match = DATA_URL_RE.exec(body);
-  if (!match || !MEDIA_TYPES.has(match[1].toLowerCase())) return { ok: false, status: 415, error: "unsupported media type" };
-  const bytes = Buffer.from(match[2], "base64");
-  if (!bytes.length || bytes.toString("base64") !== match[2]) return { ok: false, status: 422, error: "invalid media encoding" };
-  return { ok: true, media: { mime: match[1].toLowerCase(), bytes }, encoded: body };
+function maybeCacheSmallMedia(key: string, media: MediaEntry): void {
+  if (media.byteLength <= INLINE_MEDIA_MAX_BYTES && media.bytes) {
+    mediaCache.set(key, media, TTL.META_IMMUTABLE);
+  }
 }
 
 function fetchMediaFromChain(
@@ -82,13 +84,11 @@ function fetchMediaFromChain(
       try {
         const staged = await chain.readStagedMedia(id, priority);
         if (staged) {
-          const parsed = parseMediaPayload(staged.body);
-          if (!parsed.ok) return parsed;
-          mediaCache.set(key, parsed.media, TTL.META_IMMUTABLE);
-          const diskWrite = setDiskCache("media", id, parsed.encoded, chain.network)
-            .then(() => staged.cleanup())
-            .catch(() => {});
-          return { ok: true, media: parsed.media, diskWrite };
+          const streamed = await streamMediaToDisk(id, chain.network, staged.body);
+          if (!streamed.ok) return streamed;
+          maybeCacheSmallMedia(key, streamed.media);
+          await staged.cleanup().catch(() => {});
+          return { ok: true, media: streamed.media };
         }
       } catch (e) {
         console.warn(
@@ -107,11 +107,10 @@ function fetchMediaFromChain(
       return { ok: false, status: 502, error: "could not read inscription" };
     }
     if (!row) return { ok: false, status: 404, error: "inscription not found" };
-    const parsed = parseMediaPayload(row.body ?? row.data);
-    if (!parsed.ok) return parsed;
-    mediaCache.set(key, parsed.media, TTL.META_IMMUTABLE);
-    const diskWrite = setDiskCache("media", id, parsed.encoded, chain.network).catch(() => {});
-    return { ok: true, media: parsed.media, diskWrite };
+    const streamed = await streamMediaToDisk(id, chain.network, row.body ?? row.data);
+    if (!streamed.ok) return streamed;
+    maybeCacheSmallMedia(key, streamed.media);
+    return { ok: true, media: streamed.media };
   });
 }
 
@@ -125,24 +124,33 @@ export async function loadMedia(
   }
   const key = mediaKey(chain.network, id);
   const cached = mediaCache.get(key);
-  if (cached) return { ok: true, media: cached };
+  if (cached) {
+    if (cached.byteLength > getMaxMediaBytes()) {
+      return { ok: false, status: 413, error: `media exceeds the ${getMaxMediaMib()} MiB limit` };
+    }
+    return { ok: true, media: cached };
+  }
 
   const active = inflight.get(key);
   if (active) return active;
 
-  // The payload is kept on disk once it has passed the checks below. Memory
-  // holds a handful and empties on every deploy, and rebuilding one means
-  // reading each of its chunk transactions from the chain again.
-  const stored = (await getDiskCache("media", id, chain.network))?.toString("utf8");
-  if (stored !== undefined) {
-    const parsed = parseMediaPayload(stored);
-    if (!parsed.ok) return parsed;
-    mediaCache.set(key, parsed.media, TTL.META_IMMUTABLE);
-    return { ok: true, media: parsed.media };
+  // Media is stored as raw decoded binary (.bin + .meta.json) on disk once
+  // validated. Small media (<= 8 MiB) may warm mediaCache; larger media is
+  // served zero-copy straight from disk via Bun.file().slice().
+  const stored = await readMediaDiskEntry(id, chain.network, { loadInlineBytes: true });
+  if (stored !== null) {
+    if (!stored.ok) return stored;
+    maybeCacheSmallMedia(key, stored.media);
+    return { ok: true, media: stored.media };
   }
 
   const hit = mediaCache.get(key);
-  if (hit) return { ok: true, media: hit };
+  if (hit) {
+    if (hit.byteLength > getMaxMediaBytes()) {
+      return { ok: false, status: 413, error: `media exceeds the ${getMaxMediaMib()} MiB limit` };
+    }
+    return { ok: true, media: hit };
+  }
 
   return fetchMediaFromChain(id, chain, key, priority);
 }
@@ -171,8 +179,8 @@ async function runPrewarm(job: PrewarmJob): Promise<void> {
       prewarmCounters.skipped++;
       return;
     }
-    const disk = await getDiskCache("media", job.id, job.chain.network);
-    if (disk !== null) {
+    const onDisk = await hasMediaOnDisk(job.id, job.chain.network);
+    if (onDisk) {
       prewarmCounters.skipped++;
       return;
     }
@@ -253,18 +261,44 @@ mediaRouter.get("/:id", async (c) => {
   if (!result.ok) return c.json({ error: result.error }, result.status);
   const { media } = result;
   const headers: Record<string, string> = {
-    "Content-Type": media.mime, "X-Content-Type-Options": "nosniff",
+    "Content-Type": media.mime,
+    "X-Content-Type-Options": "nosniff",
     "Content-Security-Policy": "default-src 'none'; sandbox",
     "Cache-Control": "public, max-age=31536000, immutable",
-    "Accept-Ranges": "bytes", "Access-Control-Allow-Origin": "*",
+    "Accept-Ranges": "bytes",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Expose-Headers": "Content-Digest, X-IQ-Digest, Content-Range, Content-Length, Accept-Ranges",
+    "Content-Digest": formatContentDigest(media.sha256),
+    "X-IQ-Digest": formatIqDigest(media.sha256),
   };
   const requested = c.req.header("Range");
-  const range = parseRange(requested, media.bytes.length);
+  const range = parseRange(requested, media.byteLength);
   if (requested && !range) {
-    return new Response(null, { status: 416, headers: { ...headers, "Content-Range": `bytes */${media.bytes.length}` } });
+    return new Response(null, {
+      status: 416,
+      headers: { ...headers, "Content-Range": `bytes */${media.byteLength}` },
+    });
   }
-  const body = range ? media.bytes.subarray(range.start, range.end + 1) : media.bytes;
-  if (range) headers["Content-Range"] = `bytes ${range.start}-${range.end}/${media.bytes.length}`;
-  headers["Content-Length"] = String(body.length);
-  return new Response(new Uint8Array(body), { status: range ? 206 : 200, headers });
+  if (range) {
+    headers["Content-Range"] = `bytes ${range.start}-${range.end}/${media.byteLength}`;
+    headers["Content-Length"] = String(range.end - range.start + 1);
+  } else {
+    headers["Content-Length"] = String(media.byteLength);
+  }
+
+  // Fast in-memory path for small media (<= 8 MiB); zero-copy disk slice for large media.
+  if (media.bytes) {
+    const slice = range ? media.bytes.subarray(range.start, range.end + 1) : media.bytes;
+    const view = slice.buffer instanceof ArrayBuffer
+      ? new Uint8Array(slice.buffer, slice.byteOffset, slice.byteLength)
+      : new Uint8Array(slice);
+    return new Response(view, {
+      status: range ? 206 : 200,
+      headers,
+    });
+  }
+
+  const file = Bun.file(media.binPath);
+  const body = range ? file.slice(range.start, range.end + 1) : file;
+  return new Response(body, { status: range ? 206 : 200, headers });
 });
