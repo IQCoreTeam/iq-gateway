@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createPrivateKey, sign } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BN, BorshInstructionCoder } from "@coral-xyz/anchor";
@@ -860,6 +860,37 @@ describe("Cryptographically Verified Staged Ingest (Zero getTransaction chunk re
       expect(res!.statusBatches).toBe(1);
       expect(statusCalls).toBe(1);
       await res!.cleanup();
+    }
+  });
+
+  test("rejects symlinked sessionDir pointing outside stageDir", async () => {
+    const writer = Keypair.generate();
+    const sessionPda = Keypair.generate().publicKey;
+    const blockhash = bs58.encode(Buffer.alloc(32, 0x77));
+    const built = buildSignedV1Tx(
+      writer,
+      [buildPostChunkIx(writer.publicKey, sessionPda, 0, "data:video/mp4;base64,AQIDBA==")],
+      blockhash,
+    );
+    const outsideDir = await mkdtemp(join(tmpdir(), "iq-stage-outside-"));
+    try {
+      await writeFile(join(outsideDir, "0.tx"), built.raw);
+      await symlink(outsideDir, join(tempStageDir, sessionPda.toBase58()));
+      const { srcSig, txResponse } = makeFinalizedSrcTxResponse(writer, sessionPda, 1);
+
+      const mockRpc: StagedIngestRpc = {
+        getTransaction: async (sig) => (sig === srcSig ? txResponse : null),
+        getSignaturesForAddress: async () => [
+          { signature: built.signature, err: null, confirmationStatus: "finalized" },
+        ],
+        getSignatureStatuses: async () => [{ err: null, confirmationStatus: "finalized" }],
+      };
+
+      const res = await tryReadVerifiedStagedMedia(srcSig, mockRpc);
+      expect(res).toBeNull();
+      expect(getStagedIngestStats().missingChunkFallbacks).toBe(1);
+    } finally {
+      await rm(outsideDir, { recursive: true, force: true });
     }
   });
 });

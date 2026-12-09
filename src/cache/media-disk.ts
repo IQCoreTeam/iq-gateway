@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { open, readFile, rename, stat, unlink, writeFile, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
-import { CACHE_DIR, DEFAULT_NETWORK, chainOnKey, ensureCacheDir, hashKey, storeKey } from "./disk";
+import { DEFAULT_NETWORK, cacheBaseDir, chainOnKey, ensureCacheDir, hashKey, storeKey } from "./disk";
 import { normalizeSha256Hex, recordDedupEntry } from "./dedup-index";
 import { getEntry, recordEntry, removeEntry } from "./store";
 
@@ -98,7 +98,7 @@ export function mediaPathsFor(
   network: string,
   id: string,
 ): { binPath: string; metaPath: string; legacyJsonPath: string } {
-  const base = network === DEFAULT_NETWORK ? CACHE_DIR : join(CACHE_DIR, network);
+  const base = cacheBaseDir(network);
   const hashed = hashKey(id);
   return {
     binPath: join(base, "media", `${hashed}.bin`),
