@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { MemoryCache, TTL, deduped, getDiskCache, setDiskCache } from "../cache";
 import type { ChainWrapper } from "../chain/wrappers";
+import { decodeMediaDataUrl } from "../media-encoding";
 import { isSolanaId, isTxHash } from "../utils";
 import { parseRange } from "./site";
 
@@ -10,8 +11,6 @@ const MEDIA_TYPES = new Set([
   "audio/mpeg", "audio/mp3", "audio/wav", "audio/x-wav", "audio/ogg",
   "audio/mp4", "audio/aac", "audio/flac", "video/mp4", "video/webm", "video/ogg",
 ]);
-// 100 MiB of media. A row carries it as base64, four characters to three bytes.
-const MAX_ENCODED_BYTES = Math.ceil(100 * 1024 * 1024 / 3) * 4;
 export const mediaCache = new MemoryCache<{ mime: string; bytes: Buffer }>(16);
 const inflight = new Map<string, Promise<Record<string, unknown> | null>>();
 
@@ -39,13 +38,9 @@ mediaRouter.get("/:id", async (c) => {
       body = row.body ?? row.data;
     }
     if (typeof body !== "string") return c.json({ error: "unsupported media payload" }, 415);
-    if (body.length > MAX_ENCODED_BYTES) return c.json({ error: "media exceeds the 100 MiB limit" }, 413);
-    // Code In filename parameters are ignored, never reflected in headers.
-    const match = /^data:([^;,]+)(?:;name=(?:[A-Za-z0-9_.!~*'()-]|%[0-9A-Fa-f]{2})*)?;base64,([A-Za-z0-9+/]*={0,2})$/.exec(body);
-    if (!match || !MEDIA_TYPES.has(match[1].toLowerCase())) return c.json({ error: "unsupported media type" }, 415);
-    const bytes = Buffer.from(match[2], "base64");
-    if (!bytes.length || bytes.toString("base64") !== match[2]) return c.json({ error: "invalid media encoding" }, 422);
-    media = { mime: match[1].toLowerCase(), bytes };
+    const decoded = decodeMediaDataUrl(body, MEDIA_TYPES);
+    if (!decoded.ok) return c.json({ error: decoded.error }, decoded.status);
+    media = { mime: decoded.mime, bytes: decoded.bytes };
     mediaCache.set(key, media, TTL.META_IMMUTABLE);
     if (stored === undefined) setDiskCache("media", id, body, chain.network).catch(() => {});
   }
