@@ -310,7 +310,7 @@ impl ChainClient {
         let tx = match self
             .solana_rpc(
                 "getTransaction",
-                json!([sig, { "encoding": "jsonParsed", "maxSupportedTransactionVersion": 0 }]),
+                json!([sig, { "encoding": "jsonParsed", "maxSupportedTransactionVersion": 1 }]),
             )
             .await
         {
@@ -495,7 +495,7 @@ impl ChainClient {
         let tx = match self
             .solana_rpc(
                 "getTransaction",
-                json!([tx_sig, { "encoding": "jsonParsed", "maxSupportedTransactionVersion": 0 }]),
+                json!([tx_sig, { "encoding": "jsonParsed", "maxSupportedTransactionVersion": 1 }]),
             )
             .await
         {
@@ -857,13 +857,19 @@ impl ChainClient {
         let stage_dir = self.config.staged_chunk_dir.as_deref()?;
         self.staged_stats.attempts.fetch_add(1, Ordering::Relaxed);
 
-        let src_tx = self
+        let src_tx = match self
             .solana_rpc(
                 "getTransaction",
-                json!([src_sig, { "encoding": "jsonParsed", "maxSupportedTransactionVersion": 0 }]),
+                json!([src_sig, { "encoding": "jsonParsed", "maxSupportedTransactionVersion": 1 }]),
             )
             .await
-            .ok()?;
+        {
+            Ok(val) => val,
+            Err(_) => {
+                self.record_staged_fallback();
+                return None;
+            }
+        };
         let Some(pointer) = extract_finalized_session_pointer(&src_tx) else {
             self.record_staged_fallback();
             return None;
@@ -875,86 +881,35 @@ impl ChainClient {
         }
 
         let session_dir = stage_dir.join(&pointer.session_pda);
-        let Ok(dir_meta) = fs::symlink_metadata(&session_dir) else {
-            self.staged_stats
-                .missing_chunk_fallbacks
-                .fetch_add(1, Ordering::Relaxed);
-            self.record_staged_fallback();
-            return None;
-        };
-        if !dir_meta.file_type().is_dir() || dir_meta.file_type().is_symlink() {
-            self.reject_staged(&self.staged_stats.rejected_mismatch);
-            return None;
-        }
-        let mut chunk_paths = Vec::with_capacity(pointer.total_chunks);
-        for i in 0..pointer.total_chunks {
-            let path = session_dir.join(format!("{i}.tx"));
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                self.staged_stats
-                    .missing_chunk_fallbacks
-                    .fetch_add(1, Ordering::Relaxed);
-                self.record_staged_fallback();
-                return None;
-            };
-            let len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
-            if !meta.file_type().is_file()
-                || meta.file_type().is_symlink()
-                || len == 0
-                || len > MAX_TX_V1_SIZE
-            {
-                self.staged_stats
-                    .missing_chunk_fallbacks
-                    .fetch_add(1, Ordering::Relaxed);
-                self.record_staged_fallback();
-                return None;
-            }
-            chunk_paths.push(path);
-        }
+        let session_dir_bg = session_dir.clone();
+        let pointer_bg = pointer.clone();
+        let verified_chunks = tokio::task::spawn_blocking(move || {
+            read_and_verify_staged_chunks(&session_dir_bg, &pointer_bg)
+        })
+        .await;
 
-        let filter = TxAllowlistFilter::default_iqlabs();
-        let mut tx_sigs = Vec::with_capacity(pointer.total_chunks);
-        let mut chunks = Vec::with_capacity(pointer.total_chunks);
-        for (i, path) in chunk_paths.iter().enumerate() {
-            let Ok(raw) = fs::read(path) else {
+        let (tx_sigs, chunks) = match verified_chunks {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(StagedDiskReject::Missing)) => {
                 self.staged_stats
                     .missing_chunk_fallbacks
                     .fetch_add(1, Ordering::Relaxed);
                 self.record_staged_fallback();
                 return None;
-            };
-            let validated = match filter.validate_tx(&raw) {
-                Ok(v) => v,
-                Err(rej) => {
-                    let counter = if matches!(
-                        rej.reason,
-                        FilterRejectReason::NonAllowlistedProgram
-                            | FilterRejectReason::V0AltUnsupported
-                            | FilterRejectReason::NoIqlabsInstruction
-                    ) {
-                        &self.staged_stats.rejected_mismatch
-                    } else {
-                        &self.staged_stats.rejected_tampered
-                    };
-                    self.reject_staged(counter);
-                    return None;
-                }
-            };
-            let Some(post_chunk) = validated.post_chunk else {
-                self.reject_staged(&self.staged_stats.rejected_mismatch);
-                return None;
-            };
-            let expected_idx = u32::try_from(i).unwrap_or(u32::MAX);
-            if validated.fee_payer_bs58 != pointer.writer_pubkey
-                || post_chunk.user_bs58 != pointer.writer_pubkey
-                || post_chunk.session_pda_bs58 != pointer.session_pda
-                || post_chunk.index != expected_idx
-            {
+            }
+            Ok(Err(StagedDiskReject::Mismatch)) => {
                 self.reject_staged(&self.staged_stats.rejected_mismatch);
                 return None;
             }
-            tx_sigs.push(validated.tx_sig_bs58);
-            chunks.push(post_chunk.chunk);
-        }
+            Ok(Err(StagedDiskReject::Tampered)) => {
+                self.reject_staged(&self.staged_stats.rejected_tampered);
+                return None;
+            }
+            Err(_) => {
+                self.record_staged_fallback();
+                return None;
+            }
+        };
 
         // Confirm all chunk signatures landed via bounded getSignaturesForAddress(session_pda),
         // with automatic fallback to batched getSignatureStatuses (200/batch).
@@ -1085,6 +1040,67 @@ impl ChainClient {
             .staged_ingest_fallbacks_total
             .fetch_add(1, Ordering::Relaxed);
     }
+}
+
+enum StagedDiskReject {
+    Missing,
+    Mismatch,
+    Tampered,
+}
+
+fn read_and_verify_staged_chunks(
+    session_dir: &std::path::Path,
+    pointer: &FinalizedSessionPointer,
+) -> Result<(Vec<String>, Vec<String>), StagedDiskReject> {
+    let dir_meta = fs::symlink_metadata(session_dir).map_err(|_| StagedDiskReject::Missing)?;
+    if !dir_meta.file_type().is_dir() || dir_meta.file_type().is_symlink() {
+        return Err(StagedDiskReject::Mismatch);
+    }
+
+    let mut chunk_paths = Vec::with_capacity(pointer.total_chunks);
+    for i in 0..pointer.total_chunks {
+        let path = session_dir.join(format!("{i}.tx"));
+        let meta = fs::symlink_metadata(&path).map_err(|_| StagedDiskReject::Missing)?;
+        let len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+        if meta.file_type().is_symlink() {
+            return Err(StagedDiskReject::Mismatch);
+        }
+        if !meta.file_type().is_file() || len == 0 || len > MAX_TX_V1_SIZE {
+            return Err(StagedDiskReject::Missing);
+        }
+        chunk_paths.push(path);
+    }
+
+    let filter = TxAllowlistFilter::default_iqlabs();
+    let mut tx_sigs = Vec::with_capacity(pointer.total_chunks);
+    let mut chunks = Vec::with_capacity(pointer.total_chunks);
+    for (i, path) in chunk_paths.iter().enumerate() {
+        let raw = fs::read(path).map_err(|_| StagedDiskReject::Missing)?;
+        let validated = filter.validate_tx(&raw).map_err(|rej| {
+            if matches!(
+                rej.reason,
+                FilterRejectReason::NonAllowlistedProgram
+                    | FilterRejectReason::V0AltUnsupported
+                    | FilterRejectReason::NoIqlabsInstruction
+            ) {
+                StagedDiskReject::Mismatch
+            } else {
+                StagedDiskReject::Tampered
+            }
+        })?;
+        let post_chunk = validated.post_chunk.ok_or(StagedDiskReject::Mismatch)?;
+        let expected_idx = u32::try_from(i).unwrap_or(u32::MAX);
+        if validated.fee_payer_bs58 != pointer.writer_pubkey
+            || post_chunk.user_bs58 != pointer.writer_pubkey
+            || post_chunk.session_pda_bs58 != pointer.session_pda
+            || post_chunk.index != expected_idx
+        {
+            return Err(StagedDiskReject::Mismatch);
+        }
+        tx_sigs.push(validated.tx_sig_bs58);
+        chunks.push(post_chunk.chunk);
+    }
+    Ok((tx_sigs, chunks))
 }
 
 fn is_confirmed_rpc_status(entry: &Value) -> bool {

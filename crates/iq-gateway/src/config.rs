@@ -347,13 +347,14 @@ impl GatewayConfig {
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| DEFAULT_SOLANA_RPC.to_string());
-                    let confirm_mainnet_send = matches!(
-                        std::env::var("IQ_TPU_CONFIRM_MAINNET_SEND")
-                            .ok()
-                            .as_deref()
-                            .map(str::trim),
-                        Some("1" | "true" | "TRUE" | "yes")
-                    );
+                    let confirm_mainnet_send = trimmed == "mainnet"
+                        && matches!(
+                            std::env::var("IQ_TPU_CONFIRM_MAINNET_SEND")
+                                .ok()
+                                .as_deref()
+                                .map(str::trim),
+                            Some("1" | "true" | "TRUE" | "yes")
+                        );
                     let lookahead_slots = std::env::var("IQ_TPU_LOOKAHEAD_SLOTS")
                         .ok()
                         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -478,6 +479,7 @@ impl GatewayConfig {
     pub fn apply_cli_args(&mut self, args: impl IntoIterator<Item = String>) -> Result<(), String> {
         let mut iter = args.into_iter();
         let mut confirm_flag = false;
+        let mut explicit_dry_run = false;
         let mut tpu_rpc_override: Option<String> = None;
 
         while let Some(arg) = iter.next() {
@@ -498,20 +500,28 @@ impl GatewayConfig {
                     self.max_media_mib = mib;
                 }
                 "--tpu-mode" => {
-                    let mode = iter
-                        .next()
-                        .ok_or_else(|| "--tpu-mode requires disabled|local-mock|mainnet".to_string())?;
-                    match mode.trim().to_ascii_lowercase().as_str() {
-                        "disabled" => self.tpu.mode = TpuMode::Disabled,
-                        "local-mock" => self.tpu.mode = TpuMode::LocalMock { validators: 2 },
+                    let mode = iter.next().ok_or_else(|| {
+                        "--tpu-mode requires disabled|local-mock|mainnet|mainnet-dry-run".to_string()
+                    })?;
+                    let normalized = mode.trim().to_ascii_lowercase();
+                    match normalized.as_str() {
+                        "disabled" => {
+                            explicit_dry_run = false;
+                            self.tpu.mode = TpuMode::Disabled;
+                        }
+                        "local-mock" => {
+                            explicit_dry_run = false;
+                            self.tpu.mode = TpuMode::LocalMock { validators: 2 };
+                        }
                         "mainnet" | "mainnet-dry-run" => {
+                            explicit_dry_run = normalized == "mainnet-dry-run";
                             let rpc_url = tpu_rpc_override
                                 .clone()
                                 .or_else(|| self.solana_rpc_endpoints.first().cloned())
                                 .unwrap_or_else(|| DEFAULT_SOLANA_RPC.to_string());
                             self.tpu.mode = TpuMode::Mainnet {
                                 rpc_url,
-                                confirm_mainnet_send: confirm_flag,
+                                confirm_mainnet_send: false,
                                 lookahead_slots: 16,
                                 prefer_forwards: false,
                             };
@@ -530,6 +540,18 @@ impl GatewayConfig {
                     confirm_flag = true;
                 }
                 _ => {}
+            }
+        }
+
+        if confirm_flag {
+            if explicit_dry_run {
+                return Err(
+                    "--confirm-mainnet-send cannot be combined with --tpu-mode mainnet-dry-run"
+                        .to_string(),
+                );
+            }
+            if !matches!(self.tpu.mode, TpuMode::Mainnet { .. }) {
+                return Err("--confirm-mainnet-send requires --tpu-mode mainnet".to_string());
             }
         }
 
