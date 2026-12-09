@@ -383,7 +383,7 @@ fn test_program_id_constants_cli_safety_gate_and_prewarm_bounds() -> TestResult 
         }
     ));
 
-    // Only explicit --confirm-mainnet-send enables live mainnet QUIC sending.
+    // Only explicit --confirm-mainnet-send with --tpu-mode mainnet enables live mainnet QUIC sending.
     cfg.apply_cli_args(["--confirm-mainnet-send".to_string()])?;
     assert!(matches!(
         cfg.tpu.mode,
@@ -392,6 +392,34 @@ fn test_program_id_constants_cli_safety_gate_and_prewarm_bounds() -> TestResult 
             ..
         }
     ));
+
+    // Contradictory CLI safety combinations MUST fail closed with Err!
+    let mut dry_conflict = GatewayConfig::default();
+    assert!(
+        dry_conflict
+            .apply_cli_args([
+                "--tpu-mode".to_string(),
+                "mainnet-dry-run".to_string(),
+                "--confirm-mainnet-send".to_string(),
+            ])
+            .is_err()
+    );
+    let mut mock_conflict = GatewayConfig::default();
+    assert!(
+        mock_conflict
+            .apply_cli_args([
+                "--tpu-mode".to_string(),
+                "local-mock".to_string(),
+                "--confirm-mainnet-send".to_string(),
+            ])
+            .is_err()
+    );
+    let mut disabled_conflict = GatewayConfig::default();
+    assert!(
+        disabled_conflict
+            .apply_cli_args(["--confirm-mainnet-send".to_string()])
+            .is_err()
+    );
 
     // Pre-warm queue strictly enforces 2 active + 8 pending = 10 max; 11th drops cleanly.
     let q = MediaPrewarmQueue::new();

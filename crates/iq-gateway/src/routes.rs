@@ -1927,7 +1927,7 @@ async fn load_media_read_through(
                     MediaError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("stream join: {e}"))
                 })?;
                 if streamed.is_ok() {
-                    let _ = std::fs::remove_dir_all(&staged.session_dir);
+                    let _ = tokio::fs::remove_dir_all(&staged.session_dir).await;
                 }
                 return streamed;
             }
@@ -2208,6 +2208,20 @@ async fn tpu_health_handler(State(state): State<Arc<AppState>>) -> Response {
     (StatusCode::OK, Json(relay.health())).into_response()
 }
 
+fn tpu_payload_too_large(message: String) -> Response {
+    let mut res = (
+        StatusCode::PAYLOAD_TOO_LARGE,
+        Json(json!({
+            "ok": false,
+            "error": message,
+            "reason": "PayloadTooLarge",
+        })),
+    )
+        .into_response();
+    insert_header(res.headers_mut(), "connection", "close");
+    res
+}
+
 async fn tpu_blast_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -2232,33 +2246,17 @@ async fn tpu_blast_handler(
         .and_then(|s| s.trim().parse::<usize>().ok())
         && cl > max_bytes
     {
-        let mut res = (
-            StatusCode::PAYLOAD_TOO_LARGE,
-            Json(json!({
-                "ok": false,
-                "error": format!("request body size {cl} exceeds max_body_bytes {max_bytes}"),
-                "reason": "PayloadTooLarge",
-            })),
-        )
-            .into_response();
-        insert_header(res.headers_mut(), "connection", "close");
-        return res;
+        return tpu_payload_too_large(format!(
+            "request body size {cl} exceeds max_body_bytes {max_bytes}"
+        ));
     }
 
     let raw_body = match axum::body::to_bytes(body, max_bytes).await {
         Ok(b) => b,
         Err(_) => {
-            let mut res = (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                Json(json!({
-                    "ok": false,
-                    "error": format!("request body exceeds max_body_bytes {max_bytes}"),
-                    "reason": "PayloadTooLarge",
-                })),
-            )
-                .into_response();
-            insert_header(res.headers_mut(), "connection", "close");
-            return res;
+            return tpu_payload_too_large(format!(
+                "request body exceeds max_body_bytes {max_bytes}"
+            ));
         }
     };
 
