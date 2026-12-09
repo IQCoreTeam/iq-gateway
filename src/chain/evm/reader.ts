@@ -25,6 +25,7 @@ import { NetworkMode, NETWORKS, isNetworkMode } from "./networks";
 import { isAlchemyEnabled, alchemyRpcUrl } from "./alchemy";
 import { recordSignerSig } from "./signer-index";
 import { enqueueRpc, getQueueStats, type Priority } from "../rpc-queue";
+import { decodeCompactDataUrlPayload } from "../../media-encoding";
 
 type Row = Record<string, unknown>;
 
@@ -50,7 +51,12 @@ export function generateETag(content: string | Buffer): string {
 
 export function decodeAssetData(data: string): Buffer {
   if (typeof data !== "string") return Buffer.from("");
-  if (data.startsWith("data:")) return Buffer.from(data.split(",")[1], "base64");
+  if (data.startsWith("data:")) {
+    const compact = decodeCompactDataUrlPayload(data);
+    if (compact) return compact;
+    const comma = data.indexOf(",");
+    return Buffer.from(comma >= 0 ? data.slice(comma + 1) : "", "base64");
+  }
   if (data.startsWith("0x")) {
     try { return Buffer.from(data.slice(2), "hex"); } catch {}
   }
