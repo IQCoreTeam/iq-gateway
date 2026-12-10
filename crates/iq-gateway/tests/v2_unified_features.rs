@@ -14,13 +14,16 @@ use tower::ServiceExt;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use ed25519_dalek::{Signer, SigningKey};
-use iq_gateway::media::{MediaPrewarmQueue, PrewarmEnqueue, encode_base128, encode_z85};
+use iq_gateway::media::{
+    MediaEncoding, MediaError, MediaPrewarmQueue, PrewarmEnqueue, decode_into_writer,
+    encode_base128, encode_z85, stream_chunks_into_writer, stream_media_chunks_to_disk,
+};
 use iq_gateway::site::rfc9530_sha256_digest;
 use iq_gateway::tx_filter::{
     COMPUTE_BUDGET_PROGRAM_ID_BYTES, COMPUTE_BUDGET_PROGRAM_ID_STR, IQLABS_PROGRAM_ID_BYTES,
     IQLABS_PROGRAM_ID_STR, POST_CHUNK_DISCRIMINATOR, V0_MESSAGE_PREFIX, V1_VERSION_BYTE,
 };
-use iq_gateway::{AppState, GatewayConfig, TpuConfig, TpuMode, build_router};
+use iq_gateway::{AppState, GatewayConfig, NetworkMode, TpuConfig, TpuMode, build_router};
 use reqwest::Client;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -245,6 +248,19 @@ async fn mock_rpc_handler(
             let sig = params.first().and_then(Value::as_str).unwrap_or("");
             mock.txs.lock().await.get(sig).cloned().unwrap_or(Value::Null)
         }
+        "eth_getTransactionByHash" => {
+            mock.get_tx_calls.fetch_add(1, Ordering::SeqCst);
+            let hash = params.first().and_then(Value::as_str).unwrap_or("");
+            mock.txs.lock().await.get(hash).cloned().unwrap_or(Value::Null)
+        }
+        "eth_getTransactionReceipt" => {
+            let hash = params.first().and_then(Value::as_str).unwrap_or("");
+            if mock.txs.lock().await.contains_key(hash) {
+                json!({ "status": "0x1", "blockNumber": "0x100" })
+            } else {
+                Value::Null
+            }
+        }
         "getSignaturesForAddress" => {
             mock.gsfa_calls.fetch_add(1, Ordering::SeqCst);
             let addr = params.first().and_then(Value::as_str).unwrap_or("");
@@ -302,6 +318,7 @@ async fn spawn_unified(
     let mock = Arc::new(UnifiedMockRpc::default());
     let mock_router = Router::new()
         .route("/sol", post(mock_rpc_handler))
+        .route("/evm", post(mock_rpc_handler))
         .with_state(Arc::clone(&mock));
     let mock_listener = TcpListener::bind("127.0.0.1:0").await?;
     let mock_addr = mock_listener.local_addr()?;
@@ -328,7 +345,10 @@ async fn spawn_unified(
         },
         admin_token: Some("unified-admin-token".to_string()),
         solana_rpc_endpoints: vec![format!("http://{mock_addr}/sol")],
-        evm_rpc_endpoints: BTreeMap::new(),
+        evm_rpc_endpoints: BTreeMap::from([(
+            NetworkMode::Sepolia,
+            format!("http://{mock_addr}/evm"),
+        )]),
         ..GatewayConfig::default()
     };
 
@@ -1297,5 +1317,493 @@ async fn test_compact_codecs_hls_media_limits_and_disk_head_page_refresh() -> Te
     assert!(health.pointer("/media/stagedIngest").is_some());
     assert!(health.pointer("/tpu/mode").is_some());
 
+    Ok(())
+}
+
+fn split_misaligned_chunks(input: &str, sizes: &[usize]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    let mut step = 0usize;
+    while offset < input.len() {
+        let len = sizes[step % sizes.len()].max(1);
+        let end = (offset + len).min(input.len());
+        out.push(input[offset..end].to_string());
+        offset = end;
+        step += 1;
+    }
+    out
+}
+
+#[tokio::test]
+async fn test_incremental_chunked_streaming_base64_z85_base128_split_headers_and_451() -> TestResult {
+    // 1. Multi-chunk streaming across base64, z85, and base128 with > 48 KiB payloads,
+    //    split headers ("da", "ta:video/", ...), and deliberately misaligned prime chunk sizes.
+    let h = spawn_unified(TpuMode::LocalMock { validators: 2 }, true, 1, None).await?;
+    let max_bytes = 1024 * 1024;
+    let prime_splits = [2usize, 3, 5, 7, 11, 13, 17, 19, 23, 1009, 4099];
+
+    let payloads: &[(MediaEncoding, &str, usize)] = &[
+        (MediaEncoding::Base64, "base64", 130_003),
+        (MediaEncoding::Z85, "z85", 130_007),
+        (MediaEncoding::Base128, "base128", 130_009),
+    ];
+
+    for (idx, &(encoding, enc_name, len)) in payloads.iter().enumerate() {
+        let mut raw_bytes = Vec::with_capacity(len);
+        for i in 0..len {
+            raw_bytes.push(((i * 37 + idx * 19 + 7) % 256) as u8);
+        }
+        let expected_sha256 = hex::encode(Sha256::digest(&raw_bytes));
+        let encoded = match encoding {
+            MediaEncoding::Base64 => BASE64_STD.encode(&raw_bytes),
+            MediaEncoding::Z85 => encode_z85(&raw_bytes),
+            MediaEncoding::Base128 => encode_base128(&raw_bytes),
+        };
+        let data_url = format!("data:video/mp4;name=clip_{idx}.mp4;{enc_name},{encoded}");
+        let pieces = split_misaligned_chunks(&data_url, &prime_splits);
+        assert!(pieces.len() > 20);
+
+        // Compare direct single-shot decode_into_writer vs incremental chunked disk streaming.
+        let mut single_shot = Vec::new();
+        let (single_len, single_sha) =
+            decode_into_writer(encoding, &encoded, max_bytes, &mut single_shot)
+                .map_err(|e| format!("decode_into_writer failed: {}", e.message))?;
+        assert_eq!(single_shot, raw_bytes);
+        assert_eq!(single_len, u64::try_from(len).unwrap_or(0));
+        assert_eq!(single_sha, expected_sha256);
+
+        let sig = make_sol_sig(u8::try_from(180 + idx).unwrap_or(180));
+        let record = stream_media_chunks_to_disk(
+            &h.state.cache,
+            "solana",
+            &sig,
+            pieces.into_iter().map(Ok::<String, MediaError>),
+            max_bytes,
+        )
+        .map_err(|e| format!("chunked stream {enc_name} failed: {}", e.message))?;
+
+        assert_eq!(record.mime, "video/mp4");
+        assert_eq!(record.byte_length, u64::try_from(len).unwrap_or(0));
+        assert_eq!(record.sha256, expected_sha256);
+        let on_disk = std::fs::read(&record.bin_path)?;
+        assert_eq!(on_disk, raw_bytes);
+    }
+
+    // 2. JSON envelope {"meta":{"v":2},"body":"data:audio/mpeg;z85,..."} split across tiny chunks!
+    let json_audio: Vec<u8> = (0..5003usize).map(|i| ((i * 13) % 256) as u8).collect();
+    let json_audio_sha = hex::encode(Sha256::digest(&json_audio));
+    let json_envelope = format!(
+        "{{\"meta\":{{\"v\":2,\"tags\":[\"a\",\"b\"]}},\"body\":\"data:audio/mpeg;z85,{}\"}}",
+        encode_z85(&json_audio)
+    );
+    let json_pieces = split_misaligned_chunks(&json_envelope, &[1, 2, 3, 7, 13, 31]);
+    let mut mem_out = Vec::new();
+    let (j_mime, j_len, j_sha, written_buf) = stream_chunks_into_writer(
+        json_pieces.into_iter().map(Ok::<String, MediaError>),
+        max_bytes,
+        || Ok(std::mem::take(&mut mem_out)),
+    )
+    .map_err(|e| format!("json envelope chunk stream failed: {}", e.message))?;
+    assert_eq!(j_mime, "audio/mpeg");
+    assert_eq!(j_len, u64::try_from(json_audio.len()).unwrap_or(0));
+    assert_eq!(j_sha, json_audio_sha);
+    assert_eq!(written_buf, json_audio);
+
+    // 3. End-to-end staged-ingest via /tpu/blast -> GET /media/:src_sig with split headers
+    //    and misaligned chunks for z85 and base128 (0 getTransaction chunk reads!).
+    let signer = SigningKey::from_bytes(&[83u8; 32]);
+    let writer_bytes = signer.verifying_key().to_bytes();
+    let writer_bs58 = bs58::encode(writer_bytes).into_string();
+
+    for (codec_idx, &(enc_name, seed_byte)) in [("z85", 190u8), ("base128", 191u8)].iter().enumerate()
+    {
+        let session_bytes = [seed_byte; 32];
+        let session_pda = bs58::encode(session_bytes).into_string();
+        let payload_bytes: Vec<u8> = (0..4099usize)
+            .map(|i| ((i * 29 + codec_idx * 17 + 3) % 256) as u8)
+            .collect();
+        let expected_sha = hex::encode(Sha256::digest(&payload_bytes));
+        let data_url = if enc_name == "z85" {
+            format!("data:video/mp4;name=staged.mp4;z85,{}", encode_z85(&payload_bytes))
+        } else {
+            format!(
+                "data:video/mp4;name=staged.mp4;base128,{}",
+                encode_base128(&payload_bytes)
+            )
+        };
+        // Split header across chunks 0..3 and payload across remaining misaligned chunks.
+        let chunk_slices = split_misaligned_chunks(&data_url, &[4, 9, 11, 701, 709, 719, 727, 733]);
+        let mut raw_txs = Vec::with_capacity(chunk_slices.len());
+        let mut sigs = Vec::with_capacity(chunk_slices.len());
+        for (i, piece) in chunk_slices.iter().enumerate() {
+            let ix_data = build_post_chunk_data(u32::try_from(i).unwrap_or(0), piece);
+            let (raw, sig) = build_signed_v1_tx(
+                &signer,
+                &[writer_bytes, session_bytes, IQLABS_PROGRAM_ID_BYTES],
+                1,
+                &[(2, &[0, 1], &ix_data)],
+            );
+            raw_txs.push(raw);
+            sigs.push(sig);
+        }
+
+        let refs: Vec<&[u8]> = raw_txs.iter().map(Vec::as_slice).collect();
+        let blast_resp = h
+            .client
+            .post(format!("{}/tpu/blast", h.base_url))
+            .header("content-type", "application/octet-stream")
+            .body(encode_binary_bundle(&refs))
+            .send()
+            .await?;
+        assert_eq!(blast_resp.status(), StatusCode::OK);
+
+        let src_sig = make_sol_sig(seed_byte);
+        h.mock.txs.lock().await.insert(
+            src_sig.clone(),
+            build_code_in_finalized_tx_json(
+                &writer_bs58,
+                &session_pda,
+                u32::try_from(chunk_slices.len()).unwrap_or(0),
+            ),
+        );
+        h.mock.sigs_for_addr.lock().await.insert(
+            session_pda.clone(),
+            sigs.iter()
+                .map(|s| {
+                    json!({ "signature": s, "err": Value::Null, "confirmationStatus": "finalized" })
+                })
+                .collect(),
+        );
+
+        let prev_get_tx = h.mock.get_tx_calls.load(Ordering::SeqCst);
+        let resp = h
+            .client
+            .get(format!("{}/media/{src_sig}", h.base_url))
+            .send()
+            .await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-iq-digest")
+                .and_then(|v| v.to_str().ok()),
+            Some(format!("sha256={expected_sha}").as_str())
+        );
+        assert_eq!(resp.bytes().await?.as_ref(), payload_bytes.as_slice());
+        // Exactly 1 getTransaction call (src_sig header only; 0 chunk getTransaction calls!).
+        assert_eq!(h.mock.get_tx_calls.load(Ordering::SeqCst) - prev_get_tx, 1);
+    }
+
+    // 4. Incremental IQ_MAX_MEDIA_MIB cap (1 MiB) and HTTP 451 write_unless_denied enforcement.
+    let over_cap = vec![0xCDu8; 1024 * 1024 + 17];
+    let over_url = format!("data:video/mp4;z85,{}", encode_z85(&over_cap));
+    let over_sig = make_sol_sig(192);
+    let over_res = stream_media_chunks_to_disk(
+        &h.state.cache,
+        "solana",
+        &over_sig,
+        split_misaligned_chunks(&over_url, &[5, 7, 16_384])
+            .into_iter()
+            .map(Ok::<String, MediaError>),
+        max_bytes,
+    );
+    let over_err = match over_res {
+        Ok(_) => return Err("oversized chunk stream should have failed with 413".into()),
+        Err(err) => err,
+    };
+    assert_eq!(over_err.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(!h.state.cache.has_media_on_disk("solana", &over_sig));
+
+    let blocked_sig = make_sol_sig(193);
+    let block_resp = h
+        .client
+        .post(format!("{}/admin/block-data", h.base_url))
+        .header("authorization", "Bearer unified-admin-token")
+        .json(&json!({ "id": blocked_sig, "reason": "staged 451 deny" }))
+        .send()
+        .await?;
+    assert_eq!(block_resp.status(), StatusCode::CREATED);
+    let denied_url = format!("data:video/mp4;base64,{}", BASE64_STD.encode(b"blocked-video"));
+    let denied_res = stream_media_chunks_to_disk(
+        &h.state.cache,
+        "solana",
+        &blocked_sig,
+        split_misaligned_chunks(&denied_url, &[3, 5, 7])
+            .into_iter()
+            .map(Ok::<String, MediaError>),
+        max_bytes,
+    );
+    let denied_err = match denied_res {
+        Ok(_) => return Err("blocked chunk stream should have failed with 451".into()),
+        Err(err) => err,
+    };
+    assert_eq!(denied_err.status, StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS);
+    assert!(!h.state.cache.has_media_on_disk("solana", &blocked_sig));
+
+    if let Some(ref tpu) = h.state.tpu {
+        tpu.shutdown();
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_content_dedup_composite_pk_solana_evm_coexistence_legacy_migration_and_451_purge()
+-> TestResult {
+    // 1. Seed a legacy SQLite cache.db using the old single-column `sha256 TEXT PRIMARY KEY`.
+    let legacy_dir = tempfile::tempdir()?;
+    let db_path = legacy_dir.path().join("cache.db");
+    let legacy_sha_sol = hex::encode(Sha256::digest(b"legacy-solana-blob"));
+    let legacy_sha_evm_upper = hex::encode(Sha256::digest(b"legacy-sepolia-blob")).to_ascii_uppercase();
+    let legacy_sha_evm = legacy_sha_evm_upper.to_ascii_lowercase();
+    let legacy_sol_sig = make_sol_sig(210);
+    let legacy_evm_hash = format!("0x{}", "ab".repeat(32));
+
+    {
+        let conn = rusqlite::Connection::open(&db_path)?;
+        conn.execute_batch(
+            "
+            CREATE TABLE content_dedup (
+                sha256 TEXT PRIMARY KEY,
+                network TEXT NOT NULL,
+                tx_sig TEXT NOT NULL,
+                mime TEXT NOT NULL,
+                byte_length INTEGER NOT NULL,
+                indexed_at INTEGER NOT NULL
+            );
+            CREATE INDEX idx_content_dedup_network ON content_dedup(network);
+            ",
+        )?;
+        conn.execute(
+            "INSERT INTO content_dedup(sha256, network, tx_sig, mime, byte_length, indexed_at)
+             VALUES (?1, 'solana', ?2, 'video/mp4', 1234, 1700000001)",
+            rusqlite::params![legacy_sha_sol, legacy_sol_sig],
+        )?;
+        conn.execute(
+            "INSERT INTO content_dedup(sha256, network, tx_sig, mime, byte_length, indexed_at)
+             VALUES (?1, 'sepolia', ?2, 'image/png', 567, 1700000002)",
+            rusqlite::params![legacy_sha_evm_upper, legacy_evm_hash],
+        )?;
+
+        // Confirm legacy PK before migration (sha256 pk=1, network pk=0).
+        let mut stmt = conn.prepare("PRAGMA table_info(content_dedup)")?;
+        let pk_info: Vec<(String, i64)> = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(5)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        assert!(pk_info.iter().any(|(c, pk)| c == "sha256" && *pk == 1));
+        assert!(pk_info.iter().any(|(c, pk)| c == "network" && *pk == 0));
+    }
+
+    // 2. Boot gateway on the legacy DB -> automatic atomic migration to PRIMARY KEY (sha256, network).
+    let h = spawn_unified(TpuMode::Disabled, false, 100, Some(legacy_dir.path().to_path_buf())).await?;
+
+    {
+        let conn = rusqlite::Connection::open(&db_path)?;
+        let mut stmt = conn.prepare("PRAGMA table_info(content_dedup)")?;
+        let pk_info: Vec<(String, i64)> = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(5)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        assert!(pk_info.iter().any(|(c, pk)| c == "sha256" && *pk == 1));
+        assert!(pk_info.iter().any(|(c, pk)| c == "network" && *pk == 2));
+    }
+
+    // Legacy rows survived migration losslessly (including uppercase -> lowercase normalization).
+    let leg_sol: Value = h
+        .client
+        .get(format!("{}/dedup/{legacy_sha_sol}?network=solana", h.base_url))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(leg_sol.get("found").and_then(Value::as_bool), Some(true));
+    assert_eq!(
+        leg_sol.get("txSig").and_then(Value::as_str),
+        Some(legacy_sol_sig.as_str())
+    );
+    let leg_evm: Value = h
+        .client
+        .get(format!("{}/dedup/{legacy_sha_evm}?network=sepolia", h.base_url))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(leg_evm.get("found").and_then(Value::as_bool), Some(true));
+    assert_eq!(
+        leg_evm.get("txSig").and_then(Value::as_str),
+        Some(legacy_evm_hash.as_str())
+    );
+
+    // 3. Coexistence: stream IDENTICAL media bytes on both Solana AND Sepolia (EVM)!
+    let shared_bytes = b"identical-cross-chain-media-payload-0123456789abcdef";
+    let shared_sha = hex::encode(Sha256::digest(shared_bytes));
+    let shared_data_url = format!("data:video/mp4;base64,{}", BASE64_STD.encode(shared_bytes));
+
+    let sol_sig = make_sol_sig(211);
+    let sol_signer = make_sol_pubkey(212);
+    let evm_hash = format!("0x{}", "cd".repeat(32));
+
+    h.mock
+        .txs
+        .lock()
+        .await
+        .insert(sol_sig.clone(), sol_ok_tx(&shared_data_url, &[&sol_signer]));
+    h.mock.txs.lock().await.insert(
+        evm_hash.clone(),
+        json!({
+            "hash": evm_hash,
+            "from": "0x1111111111111111111111111111111111111111",
+            "iq": { "fnName": "dbCodeIn", "data": shared_data_url }
+        }),
+    );
+
+    let r_sol = h
+        .client
+        .get(format!("{}/media/{sol_sig}", h.base_url))
+        .send()
+        .await?;
+    assert_eq!(r_sol.status(), StatusCode::OK);
+    assert_eq!(r_sol.bytes().await?.as_ref(), shared_bytes);
+
+    let r_evm = h
+        .client
+        .get(format!("{}/media/{evm_hash}?network=sepolia", h.base_url))
+        .send()
+        .await?;
+    assert_eq!(r_evm.status(), StatusCode::OK);
+    assert_eq!(r_evm.bytes().await?.as_ref(), shared_bytes);
+
+    // Both (shared_sha, "solana") and (shared_sha, "sepolia") MUST coexist!
+    let d_sol = h
+        .client
+        .get(format!("{}/dedup/{shared_sha}?network=solana", h.base_url))
+        .send()
+        .await?;
+    assert_eq!(d_sol.status(), StatusCode::OK);
+    let d_sol_json: Value = d_sol.json().await?;
+    assert_eq!(d_sol_json.get("network").and_then(Value::as_str), Some("solana"));
+    assert_eq!(
+        d_sol_json.get("txSig").and_then(Value::as_str),
+        Some(sol_sig.as_str())
+    );
+
+    let d_evm = h
+        .client
+        .get(format!("{}/dedup/{shared_sha}?network=sepolia", h.base_url))
+        .send()
+        .await?;
+    assert_eq!(d_evm.status(), StatusCode::OK);
+    let d_evm_json: Value = d_evm.json().await?;
+    assert_eq!(
+        d_evm_json.get("network").and_then(Value::as_str),
+        Some("sepolia")
+    );
+    assert_eq!(
+        d_evm_json.get("txSig").and_then(Value::as_str),
+        Some(evm_hash.as_str())
+    );
+
+    // Unfiltered /dedup/:sha256 returns 200; unrelated network returns 404; invalid network returns 400.
+    assert_eq!(
+        h.client
+            .get(format!("{}/dedup/{shared_sha}", h.base_url))
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        h.client
+            .get(format!("{}/dedup/{shared_sha}?network=monad", h.base_url))
+            .send()
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        h.client
+            .get(format!("{}/dedup/{shared_sha}?network=bogus", h.base_url))
+            .send()
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 4. HTTP 451 moderation purge: blocking Solana tx removes ONLY the Solana dedup row,
+    //    preserving the Sepolia row; blocking Sepolia tx purges the remaining row!
+    let block_sol = h
+        .client
+        .post(format!("{}/admin/block-data", h.base_url))
+        .header("authorization", "Bearer unified-admin-token")
+        .json(&json!({ "id": sol_sig, "reason": "solana takedown" }))
+        .send()
+        .await?;
+    assert_eq!(block_sol.status(), StatusCode::CREATED);
+
+    assert_eq!(
+        h.client
+            .get(format!("{}/dedup/{shared_sha}?network=solana", h.base_url))
+            .send()
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let d_evm_still = h
+        .client
+        .get(format!("{}/dedup/{shared_sha}?network=sepolia", h.base_url))
+        .send()
+        .await?;
+    assert_eq!(d_evm_still.status(), StatusCode::OK);
+    let d_evm_still_json: Value = d_evm_still.json().await?;
+    assert_eq!(
+        d_evm_still_json.get("txSig").and_then(Value::as_str),
+        Some(evm_hash.as_str())
+    );
+    // Unfiltered lookup automatically returns the remaining unblocked Sepolia row!
+    let d_any_after_sol_block: Value = h
+        .client
+        .get(format!("{}/dedup/{shared_sha}", h.base_url))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(
+        d_any_after_sol_block.get("network").and_then(Value::as_str),
+        Some("sepolia")
+    );
+
+    // Now block the Sepolia tx as well -> both networks purged, unfiltered /dedup returns 404.
+    let block_evm = h
+        .client
+        .post(format!("{}/admin/block-data", h.base_url))
+        .header("authorization", "Bearer unified-admin-token")
+        .json(&json!({ "id": evm_hash, "reason": "evm takedown" }))
+        .send()
+        .await?;
+    assert_eq!(block_evm.status(), StatusCode::CREATED);
+    assert_eq!(
+        h.client
+            .get(format!("{}/dedup/{shared_sha}?network=sepolia", h.base_url))
+            .send()
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        h.client
+            .get(format!("{}/dedup/{shared_sha}", h.base_url))
+            .send()
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // 5. Re-open gateway on the migrated DB to prove migration check is idempotent.
+    let h2 = spawn_unified(TpuMode::Disabled, false, 100, Some(legacy_dir.path().to_path_buf())).await?;
+    assert_eq!(
+        h2.client
+            .get(format!("{}/dedup/{legacy_sha_sol}?network=solana", h2.base_url))
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
     Ok(())
 }

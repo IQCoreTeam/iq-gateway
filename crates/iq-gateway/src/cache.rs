@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -259,7 +259,7 @@ impl CacheStore {
     ) -> Result<Self, CacheError> {
         fs::create_dir_all(&cache_dir)?;
         let db_path = cache_dir.join("cache.db");
-        let conn = Connection::open(&db_path)?;
+        let mut conn = Connection::open(&db_path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.busy_timeout(Duration::from_millis(
@@ -303,15 +303,18 @@ impl CacheStore {
                 ON durable_row_index(network, dbroot, table_name, block_time DESC);
 
             CREATE TABLE IF NOT EXISTS content_dedup (
-                sha256 TEXT PRIMARY KEY,
+                sha256 TEXT NOT NULL,
                 network TEXT NOT NULL,
                 tx_sig TEXT NOT NULL,
                 mime TEXT NOT NULL,
                 byte_length INTEGER NOT NULL,
-                indexed_at INTEGER NOT NULL
+                indexed_at INTEGER NOT NULL,
+                PRIMARY KEY (sha256, network)
             );
             CREATE INDEX IF NOT EXISTS idx_content_dedup_network
                 ON content_dedup(network);
+            CREATE INDEX IF NOT EXISTS idx_content_dedup_tx_sig
+                ON content_dedup(tx_sig);
 
             CREATE TABLE IF NOT EXISTS catalog_entries (
                 rowid INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -350,6 +353,8 @@ impl CacheStore {
             END;
             ",
         )?;
+
+        migrate_content_dedup_if_legacy(&mut conn)?;
 
         let (initial_entries, initial_bytes): (i64, i64) = conn.query_row(
             "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM cache_entries",
@@ -1046,7 +1051,9 @@ impl CacheStore {
                  FROM content_dedup d
                  WHERE d.sha256 = ?1
                    AND (?2 IS NULL OR d.network = ?2)
-                   AND NOT EXISTS (SELECT 1 FROM blocked_content b WHERE b.target_id = d.tx_sig)",
+                   AND NOT EXISTS (SELECT 1 FROM blocked_content b WHERE b.target_id = d.tx_sig)
+                 ORDER BY d.indexed_at ASC, d.network ASC
+                 LIMIT 1",
                 params![normalized, network],
                 |r| {
                     Ok(ContentDedupEntry {
@@ -1445,6 +1452,62 @@ pub fn now_unix_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// Automatically and atomically migrates legacy single-column `sha256 TEXT PRIMARY KEY`
+/// `content_dedup` SQLite tables to composite `PRIMARY KEY (sha256, network)` without data loss.
+fn migrate_content_dedup_if_legacy(conn: &mut Connection) -> Result<(), CacheError> {
+    let mut pk_cols: Vec<(String, i64)> = Vec::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(content_dedup)")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(1)?, row.get::<_, i64>(5)?))
+        })?;
+        for row in rows {
+            let (name, pk) = row?;
+            if pk > 0 {
+                pk_cols.push((name, pk));
+            }
+        }
+    }
+
+    pk_cols.sort_by_key(|(_, pk)| *pk);
+    let already_composite = pk_cols.len() == 2
+        && pk_cols[0].0.eq_ignore_ascii_case("sha256")
+        && pk_cols[0].1 == 1
+        && pk_cols[1].0.eq_ignore_ascii_case("network")
+        && pk_cols[1].1 == 2;
+    if already_composite || pk_cols.is_empty() {
+        return Ok(());
+    }
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        "
+        DROP TABLE IF EXISTS content_dedup_v2;
+        CREATE TABLE content_dedup_v2 (
+            sha256 TEXT NOT NULL,
+            network TEXT NOT NULL,
+            tx_sig TEXT NOT NULL,
+            mime TEXT NOT NULL,
+            byte_length INTEGER NOT NULL,
+            indexed_at INTEGER NOT NULL,
+            PRIMARY KEY (sha256, network)
+        );
+        INSERT OR IGNORE INTO content_dedup_v2(sha256, network, tx_sig, mime, byte_length, indexed_at)
+            SELECT LOWER(sha256), network, tx_sig, mime, byte_length, indexed_at
+            FROM content_dedup
+            WHERE sha256 IS NOT NULL AND network IS NOT NULL;
+        DROP TABLE content_dedup;
+        ALTER TABLE content_dedup_v2 RENAME TO content_dedup;
+        CREATE INDEX IF NOT EXISTS idx_content_dedup_network
+            ON content_dedup(network);
+        CREATE INDEX IF NOT EXISTS idx_content_dedup_tx_sig
+            ON content_dedup(tx_sig);
+        ",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn record_dedup_locked(
     conn: &Connection,
     sha256: &str,
@@ -1454,10 +1517,11 @@ fn record_dedup_locked(
     byte_length: i64,
     indexed_at: i64,
 ) {
+    let normalized = sha256.to_ascii_lowercase();
     let _ = conn.execute(
         "INSERT OR IGNORE INTO content_dedup(sha256, network, tx_sig, mime, byte_length, indexed_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![sha256, network, tx_sig, mime, byte_length, indexed_at],
+        params![normalized, network, tx_sig, mime, byte_length, indexed_at],
     );
 }
 

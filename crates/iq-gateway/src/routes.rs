@@ -32,7 +32,7 @@ use crate::config::{
 use crate::inflight::InflightFetches;
 use crate::media::{
     MediaError, MediaPrewarmQueue, PrewarmEnqueue, decode_inline_data_url, media_prewarm_src,
-    stream_media_to_disk,
+    stream_media_chunks_to_disk, stream_media_to_disk,
 };
 use crate::metrics::{GatewayMetrics, server_timing_middleware};
 use crate::site::{
@@ -1909,7 +1909,9 @@ async fn load_media_read_through(
                 return Ok(rec);
             }
 
-            // 1. Solana fast-path: Verified Staged Ingest (0 getTransaction chunk reads).
+            // 1. Solana fast-path: Verified Staged Ingest (0 getTransaction chunk reads,
+            //    incremental streaming directly from verified staged chunks to disk with
+            //    ZERO full-payload String/Vec concat peak).
             if net == NetworkMode::Solana
                 && let Some(staged) = state_ref
                     .chain
@@ -1918,18 +1920,35 @@ async fn load_media_read_through(
             {
                 let cache = Arc::clone(&state_ref.cache);
                 let id_for_disk = id_owned.clone();
-                let raw = staged.raw_assembled;
+                let session_dir = staged.session_dir.clone();
+                let chunk_read_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let chunk_read_failed_bg = Arc::clone(&chunk_read_failed);
                 let streamed = tokio::task::spawn_blocking(move || {
-                    stream_media_to_disk(&cache, net.as_str(), &id_for_disk, &raw, max_bytes)
+                    stream_media_chunks_to_disk(
+                        &cache,
+                        net.as_str(),
+                        &id_for_disk,
+                        (0..staged.total_chunks).map(|i| {
+                            staged.read_verified_chunk(i).inspect_err(|_| {
+                                chunk_read_failed_bg.store(true, Ordering::Relaxed);
+                            })
+                        }),
+                        max_bytes,
+                    )
                 })
                 .await
                 .map_err(|e| {
                     MediaError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("stream join: {e}"))
                 })?;
                 if streamed.is_ok() {
-                    let _ = tokio::fs::remove_dir_all(&staged.session_dir).await;
+                    let _ = tokio::fs::remove_dir_all(&session_dir).await;
+                    return streamed;
                 }
-                return streamed;
+                if chunk_read_failed.load(Ordering::Relaxed) {
+                    state_ref.chain.record_staged_stream_tamper_fallback();
+                } else {
+                    return streamed;
+                }
             }
 
             // 2. Standard chain read -> stream directly to disk (.bin + .meta.json + content_dedup).

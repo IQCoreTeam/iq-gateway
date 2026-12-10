@@ -5,15 +5,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use axum::http::StatusCode;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::cache::ReadOutcome;
 use crate::config::{GatewayConfig, NetworkMode, is_valid_solana_pubkey};
-use crate::media::decode_inline_data_url;
+use crate::media::{MediaError, decode_inline_data_url};
 use crate::metrics::GatewayMetrics;
 use crate::tx_filter::{
     FilterRejectReason, IQLABS_PROGRAM_ID_STR, MAX_STAGED_CHUNK_INDEX, MAX_TX_V1_SIZE,
@@ -70,9 +72,59 @@ pub struct FinalizedSessionPointer {
 }
 
 #[derive(Debug, Clone)]
-pub struct StagedMediaPayload {
-    pub raw_assembled: String,
+pub struct VerifiedStagedSession {
     pub session_dir: PathBuf,
+    pub total_chunks: usize,
+    pub chunk_sha256s: Vec<[u8; 32]>,
+}
+
+impl VerifiedStagedSession {
+    /// Reads a single staged chunk file from disk, verifies its raw bytes match the SHA-256
+    /// digest captured during Ed25519 allowlist verification (preventing TOCTOU), and returns
+    /// ONLY that single chunk string (`<= 4 KiB`) for incremental streaming decode.
+    pub fn read_verified_chunk(&self, index: usize) -> Result<String, MediaError> {
+        let expected_hash = self.chunk_sha256s.get(index).ok_or_else(|| {
+            MediaError::new(
+                StatusCode::BAD_GATEWAY,
+                "staged chunk index out of range",
+            )
+        })?;
+        let path = self.session_dir.join(format!("{index}.tx"));
+        let meta = fs::symlink_metadata(&path).map_err(|_| {
+            MediaError::new(StatusCode::BAD_GATEWAY, "staged chunk missing during stream")
+        })?;
+        let len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+        if meta.file_type().is_symlink()
+            || !meta.file_type().is_file()
+            || len == 0
+            || len > MAX_TX_V1_SIZE
+        {
+            return Err(MediaError::new(
+                StatusCode::BAD_GATEWAY,
+                "staged chunk metadata invalid during stream",
+            ));
+        }
+        let raw = fs::read(&path).map_err(|_| {
+            MediaError::new(StatusCode::BAD_GATEWAY, "failed reading staged chunk")
+        })?;
+        let actual_hash: [u8; 32] = Sha256::digest(&raw).into();
+        if actual_hash != *expected_hash {
+            return Err(MediaError::new(
+                StatusCode::BAD_GATEWAY,
+                "staged chunk modified after cryptographic verification",
+            ));
+        }
+        let filter = TxAllowlistFilter::default_iqlabs();
+        let post_chunk = filter
+            .extract_post_chunk_from_verified_tx(&raw)
+            .map_err(|_| {
+                MediaError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "failed parsing verified staged chunk",
+                )
+            })?;
+        Ok(post_chunk.chunk)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -845,15 +897,21 @@ impl ChainClient {
         Ok(discovered)
     }
 
-    /// Cryptographically Verified Staged Ingest (0 `getTransaction` chunk reads):
+    /// Cryptographically Verified Staged Ingest (0 `getTransaction` chunk reads,
+    /// zero full-payload string concatenation):
     /// 1. Fetches ONLY `src_sig` via `getTransaction` to extract `(session_pda, total_chunks, writer)`.
-    /// 2. Verifies every staged `0.tx..(total_chunks-1).tx` via `TxAllowlistFilter::validate_tx`
-    ///    (Ed25519 signature, IQLabs program ID, `feePayer == writer`, `session_pda`, `index == i`).
+    /// 2. Verifies every staged `0.tx..(total_chunks-1).tx` one at a time via
+    ///    `TxAllowlistFilter::validate_tx` (Ed25519 signature, IQLabs program ID,
+    ///    `feePayer == writer`, `session_pda`, `index == i`), retaining ONLY per-chunk
+    ///    tx signatures and 32-byte raw SHA-256 digests (dropping chunk strings immediately).
     /// 3. Confirms all chunk signatures landed (`err == null`, `confirmed|finalized`) via bounded
     ///    `getSignaturesForAddress(session_pda, limit: 1000)` with `getSignatureStatuses` fallback.
     ///
     /// Returns `None` (clean fallback to normal chain read, zero cache poisoning) on any failure.
-    pub async fn try_read_verified_staged_media(&self, src_sig: &str) -> Option<StagedMediaPayload> {
+    pub async fn try_read_verified_staged_media(
+        &self,
+        src_sig: &str,
+    ) -> Option<VerifiedStagedSession> {
         let stage_dir = self.config.staged_chunk_dir.as_deref()?;
         self.staged_stats.attempts.fetch_add(1, Ordering::Relaxed);
 
@@ -884,11 +942,11 @@ impl ChainClient {
         let session_dir_bg = session_dir.clone();
         let pointer_bg = pointer.clone();
         let verified_chunks = tokio::task::spawn_blocking(move || {
-            read_and_verify_staged_chunks(&session_dir_bg, &pointer_bg)
+            verify_staged_chunks_on_disk(&session_dir_bg, &pointer_bg)
         })
         .await;
 
-        let (tx_sigs, chunks) = match verified_chunks {
+        let (tx_sigs, chunk_sha256s) = match verified_chunks {
             Ok(Ok(pair)) => pair,
             Ok(Err(StagedDiskReject::Missing)) => {
                 self.staged_stats
@@ -1005,7 +1063,6 @@ impl ChainClient {
             }
         }
 
-        let raw_assembled = chunks.concat();
         self.staged_stats.verified.fetch_add(1, Ordering::Relaxed);
         self.staged_stats
             .total_chunks_verified
@@ -1020,10 +1077,15 @@ impl ChainClient {
             .staged_ingest_verified_total
             .fetch_add(1, Ordering::Relaxed);
 
-        Some(StagedMediaPayload {
-            raw_assembled,
+        Some(VerifiedStagedSession {
             session_dir,
+            total_chunks: pointer.total_chunks,
+            chunk_sha256s,
         })
+    }
+
+    pub fn record_staged_stream_tamper_fallback(&self) {
+        self.reject_staged(&self.staged_stats.rejected_tampered);
     }
 
     fn reject_staged(&self, counter: &AtomicU64) {
@@ -1048,16 +1110,18 @@ enum StagedDiskReject {
     Tampered,
 }
 
-fn read_and_verify_staged_chunks(
+fn verify_staged_chunks_on_disk(
     session_dir: &std::path::Path,
     pointer: &FinalizedSessionPointer,
-) -> Result<(Vec<String>, Vec<String>), StagedDiskReject> {
+) -> Result<(Vec<String>, Vec<[u8; 32]>), StagedDiskReject> {
     let dir_meta = fs::symlink_metadata(session_dir).map_err(|_| StagedDiskReject::Missing)?;
     if !dir_meta.file_type().is_dir() || dir_meta.file_type().is_symlink() {
         return Err(StagedDiskReject::Mismatch);
     }
 
-    let mut chunk_paths = Vec::with_capacity(pointer.total_chunks);
+    let filter = TxAllowlistFilter::default_iqlabs();
+    let mut tx_sigs = Vec::with_capacity(pointer.total_chunks);
+    let mut chunk_sha256s = Vec::with_capacity(pointer.total_chunks);
     for i in 0..pointer.total_chunks {
         let path = session_dir.join(format!("{i}.tx"));
         let meta = fs::symlink_metadata(&path).map_err(|_| StagedDiskReject::Missing)?;
@@ -1068,14 +1132,8 @@ fn read_and_verify_staged_chunks(
         if !meta.file_type().is_file() || len == 0 || len > MAX_TX_V1_SIZE {
             return Err(StagedDiskReject::Missing);
         }
-        chunk_paths.push(path);
-    }
-
-    let filter = TxAllowlistFilter::default_iqlabs();
-    let mut tx_sigs = Vec::with_capacity(pointer.total_chunks);
-    let mut chunks = Vec::with_capacity(pointer.total_chunks);
-    for (i, path) in chunk_paths.iter().enumerate() {
-        let raw = fs::read(path).map_err(|_| StagedDiskReject::Missing)?;
+        let raw = fs::read(&path).map_err(|_| StagedDiskReject::Missing)?;
+        let raw_hash: [u8; 32] = Sha256::digest(&raw).into();
         let validated = filter.validate_tx(&raw).map_err(|rej| {
             if matches!(
                 rej.reason,
@@ -1098,9 +1156,9 @@ fn read_and_verify_staged_chunks(
             return Err(StagedDiskReject::Mismatch);
         }
         tx_sigs.push(validated.tx_sig_bs58);
-        chunks.push(post_chunk.chunk);
+        chunk_sha256s.push(raw_hash);
     }
-    Ok((tx_sigs, chunks))
+    Ok((tx_sigs, chunk_sha256s))
 }
 
 fn is_confirmed_rpc_status(entry: &Value) -> bool {
