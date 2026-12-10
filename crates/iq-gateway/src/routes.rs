@@ -163,6 +163,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/img/{id}", get(img_handler))
         .route("/view/{id}", get(view_handler))
         .route("/site/{sig}", get(site_root_handler).head(site_root_handler))
+        .route("/site/{sig}/", get(site_root_handler).head(site_root_handler))
         .route(
             "/site/{sig}/{*path}",
             get(site_path_handler).head(site_path_handler),

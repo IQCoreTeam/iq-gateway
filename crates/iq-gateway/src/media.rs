@@ -37,6 +37,7 @@ const ALLOWED_MEDIA_MIMES: &[&str] = &[
     "video/ogg",
     "application/vnd.apple.mpegurl",
     "video/mp2t",
+    "application/octet-stream",
 ];
 
 const Z85_ALPHABET: &[u8; 85] =

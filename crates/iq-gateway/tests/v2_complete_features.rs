@@ -1128,3 +1128,244 @@ async fn anchor_borsh_inline_send_code_session_pda_meta_and_zero_rpc_chunks() {
     assert_eq!(get_tx_calls.load(Ordering::SeqCst), 1);
     assert_eq!(get_sigs_calls.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn hedged_backup_null_does_not_cancel_archival_primary() {
+    let sig = fake_sig(61);
+    let archival_primary = Router::new().route(
+        "/",
+        post(|| async {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "slot": 380_000_001,
+                    "blockTime": 1_750_000_000,
+                    "meta": { "err": null },
+                    "transaction": {
+                        "message": {
+                            "accountKeys": [{ "pubkey": "11111111111111111111111111111111", "signer": true }],
+                            "instructions": [{
+                                "programId": "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+                                "parsed": { "info": { "data": "historical-primary-payload" } }
+                            }]
+                        }
+                    }
+                }
+            }))
+        }),
+    );
+    let pruned_backup = Router::new().route(
+        "/",
+        post(|| async { Json(json!({ "jsonrpc": "2.0", "id": 1, "result": null })) }),
+    );
+
+    let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_addr = l1.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(l1, archival_primary).await;
+    });
+
+    let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backup_addr = l2.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(l2, pruned_backup).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = GatewayConfig {
+        cache_dir: dir.path().to_path_buf(),
+        solana_rpc_endpoints: vec![format!("http://{primary_addr}")],
+        solana_backup_rpc_url: Some(format!("http://{backup_addr}")),
+        rpc_hedge_delay_ms: 25,
+        ..Default::default()
+    };
+
+    let state = AppState::new(cfg).await.unwrap();
+    let app = build_router(Arc::clone(&state));
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/data/{sig}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = String::from_utf8(read_body_bytes(res).await).unwrap();
+    assert!(body.contains("historical-primary-payload"), "body={body}");
+
+    let health_res = app
+        .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let health: Value = serde_json::from_slice(&read_body_bytes(health_res).await).unwrap();
+    assert_eq!(health["rpc"]["hedge"]["enabled"], true);
+    assert_eq!(health["rpc"]["hedge"]["backupWins"], 0);
+}
+
+#[tokio::test]
+async fn site_root_trailing_slash_get_and_head_match_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = GatewayConfig {
+        cache_dir: dir.path().to_path_buf(),
+        ..Default::default()
+    };
+    let state = AppState::new(cfg).await.unwrap();
+
+    let sig_index = fake_sig(71);
+    let sig_manifest = fake_sig(72);
+    let html_body = "<!doctype html><html><body><h1>Trailing Slash OK</h1></body></html>";
+    let manifest_json = serde_json::to_vec(&json!({
+        "version": 2,
+        "index": { "path": "index.html" },
+        "paths": {
+            "index.html": { "id": sig_index }
+        }
+    }))
+    .unwrap();
+
+    seed_cached_solana_asset(&state, &sig_index, html_body).await;
+    seed_cached_solana_asset(&state, &sig_manifest, &String::from_utf8(manifest_json).unwrap())
+        .await;
+
+    let app = build_router(Arc::clone(&state));
+
+    for uri in [format!("/site/{sig_manifest}"), format!("/site/{sig_manifest}/")] {
+        let get_res = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(get_res.status(), StatusCode::OK, "GET failed for {uri}");
+        let body = String::from_utf8(read_body_bytes(get_res).await).unwrap();
+        assert!(body.contains("Trailing Slash OK"), "GET body mismatch for {uri}");
+
+        let head_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("HEAD")
+                    .uri(&uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(head_res.status(), StatusCode::OK, "HEAD failed for {uri}");
+    }
+}
+
+#[tokio::test]
+async fn media_octet_stream_512_mib_config_and_range_206() {
+    assert_eq!(iq_gateway::config::parse_media_mib("512"), Some(512));
+
+    let sig_gguf = fake_sig(79);
+    let mut payload = b"GGUF\x03\x00\x00\x00".to_vec();
+    payload.extend_from_slice(&[0x5Au8; 4096]);
+    let data_url = format!(
+        "data:application/octet-stream;name=model.gguf;base64,{}",
+        BASE64_STD.encode(&payload)
+    );
+    let data_url_for_rpc = data_url.clone();
+    let rpc_router = Router::new().route(
+        "/",
+        post(move || {
+            let body = data_url_for_rpc.clone();
+            async move {
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {
+                        "slot": 479_668_255,
+                        "blockTime": 1_765_000_000,
+                        "meta": { "err": null },
+                        "transaction": {
+                            "message": {
+                                "accountKeys": [{ "pubkey": "11111111111111111111111111111111", "signer": true }],
+                                "instructions": [{
+                                    "programId": "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+                                    "parsed": { "info": { "data": body } }
+                                }]
+                            }
+                        }
+                    }
+                }))
+            }
+        }),
+    );
+    let l_rpc = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rpc_addr = l_rpc.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(l_rpc, rpc_router).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = GatewayConfig {
+        cache_dir: dir.path().to_path_buf(),
+        max_media_mib: 512,
+        solana_rpc_endpoints: vec![format!("http://{rpc_addr}")],
+        ..Default::default()
+    };
+    assert_eq!(cfg.effective_max_media_mib(), 512);
+    assert_eq!(cfg.max_media_bytes(), 512 * 1024 * 1024);
+
+    let state = AppState::new(cfg).await.unwrap();
+    let app = build_router(Arc::clone(&state));
+    let health_res = app
+        .clone()
+        .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let health: Value = serde_json::from_slice(&read_body_bytes(health_res).await).unwrap();
+    assert_eq!(health["media"]["maxMediaMib"], 512);
+
+    let range_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/media/{sig_gguf}"))
+                .header(header::RANGE, "bytes=0-1023")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(range_res.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        range_res.headers().get(header::CONTENT_TYPE).unwrap().to_str().unwrap(),
+        "application/octet-stream"
+    );
+    assert!(range_res.headers().get("repr-digest").is_some());
+    assert_eq!(
+        range_res
+            .headers()
+            .get("access-control-allow-origin")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "*"
+    );
+    assert_eq!(
+        range_res
+            .headers()
+            .get("x-content-type-options")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "nosniff"
+    );
+    assert_eq!(
+        range_res
+            .headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "default-src 'none'; sandbox"
+    );
+    assert_eq!(read_body_bytes(range_res).await, payload[..1024]);
+}
