@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -239,6 +239,16 @@ pub struct RefQueryFilter {
     pub include_metadata: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct SessionChunkRecord {
+    pub session_pda: String,
+    pub writer: String,
+    pub chunk_index: u32,
+    pub chunk_text: String,
+    pub tx_sig: String,
+    pub slot: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RefQueryStats {
@@ -388,6 +398,19 @@ impl CacheStore {
                 ON ref_index(table_pda);
             CREATE INDEX IF NOT EXISTS idx_ref_index_kind
                 ON ref_index(kind);
+
+            CREATE TABLE IF NOT EXISTS session_chunks (
+                session_pda TEXT NOT NULL,
+                writer TEXT NOT NULL,
+                chunk_index INTEGER NOT NULL,
+                chunk_text TEXT NOT NULL,
+                tx_sig TEXT NOT NULL,
+                slot INTEGER,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (session_pda, writer, chunk_index)
+            );
+            CREATE INDEX IF NOT EXISTS idx_session_chunks_sig
+                ON session_chunks(tx_sig);
 
             CREATE TABLE IF NOT EXISTS catalog_entries (
                 rowid INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -555,6 +578,10 @@ impl CacheStore {
             )?;
             conn.execute(
                 "DELETE FROM ref_index WHERE sig = ?1",
+                params![target_id],
+            )?;
+            conn.execute(
+                "DELETE FROM session_chunks WHERE tx_sig = ?1 OR session_pda = ?1",
                 params![target_id],
             )?;
         }
@@ -1437,6 +1464,169 @@ impl CacheStore {
         Ok((items, next_cursor))
     }
 
+    pub fn get_ref_index_metadata(
+        &self,
+        sig: &str,
+        network: &str,
+    ) -> Result<Option<String>, CacheError> {
+        let conn = self.conn.lock().map_err(|_| CacheError::LockPoisoned)?;
+        let meta: Option<Option<String>> = conn
+            .query_row(
+                "SELECT metadata_json FROM ref_index WHERE sig = ?1 AND network = ?2",
+                params![sig, network],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(meta.flatten().filter(|s| !s.is_empty()))
+    }
+
+    pub fn record_session_chunk(&self, rec: &SessionChunkRecord) -> Result<bool, CacheError> {
+        let (stored, _blocked) = self.record_session_chunks_batch(std::slice::from_ref(rec), false)?;
+        Ok(stored > 0)
+    }
+
+    /// Atomically persists a batch of verified `post_chunk` payloads inside one SQLite transaction,
+    /// honoring HTTP 451 moderation and optionally populating `sig_slots` + `ref_index` for R2 backfill.
+    /// Returns `(stored_count, skipped_blocked_451_count)`.
+    pub fn record_session_chunks_batch(
+        &self,
+        records: &[SessionChunkRecord],
+        index_refs: bool,
+    ) -> Result<(usize, usize), CacheError> {
+        if records.is_empty() {
+            return Ok((0, 0));
+        }
+        let now = now_unix_secs();
+        let mut conn = self.conn.lock().map_err(|_| CacheError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut stored = 0usize;
+        let mut skipped_blocked = 0usize;
+
+        {
+            let mut blocked_stmt = tx.prepare_cached(
+                "SELECT 1 FROM blocked_content WHERE target_id = ?1 OR target_id = ?2 LIMIT 1",
+            )?;
+            let mut chunk_stmt = tx.prepare_cached(
+                "INSERT INTO session_chunks(session_pda, writer, chunk_index, chunk_text, tx_sig, slot, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(session_pda, writer, chunk_index) DO UPDATE SET
+                   chunk_text = excluded.chunk_text,
+                   tx_sig = excluded.tx_sig,
+                   slot = COALESCE(excluded.slot, session_chunks.slot),
+                   updated_at = excluded.updated_at",
+            )?;
+            let mut slot_stmt = tx.prepare_cached(
+                "INSERT INTO sig_slots(sig, slot, block_time, updated_at)
+                 VALUES (?1, ?2, NULL, ?3)
+                 ON CONFLICT(sig) DO UPDATE SET
+                   slot = excluded.slot,
+                   updated_at = excluded.updated_at",
+            )?;
+            let mut ref_stmt = tx.prepare_cached(
+                "INSERT INTO ref_index(sig, network, writer, table_pda, ref_key, instruction, kind, slot, block_time, metadata_json, updated_at)
+                 VALUES (?1, 'solana', ?2, ?3, ?4, 'post_chunk', 'chunk', ?5, NULL, NULL, ?6)
+                 ON CONFLICT(sig, network) DO UPDATE SET
+                   writer = COALESCE(excluded.writer, ref_index.writer),
+                   table_pda = COALESCE(excluded.table_pda, ref_index.table_pda),
+                   ref_key = COALESCE(excluded.ref_key, ref_index.ref_key),
+                   slot = COALESCE(excluded.slot, ref_index.slot),
+                   updated_at = excluded.updated_at",
+            )?;
+
+            for rec in records {
+                let is_blocked: Option<i64> = blocked_stmt
+                    .query_row(params![rec.tx_sig, rec.session_pda], |r| r.get(0))
+                    .optional()?;
+                if is_blocked.is_some() {
+                    skipped_blocked += 1;
+                    continue;
+                }
+                let slot_i64 = rec.slot.map(|s| i64::try_from(s).unwrap_or(i64::MAX));
+                chunk_stmt.execute(params![
+                    rec.session_pda,
+                    rec.writer,
+                    i64::from(rec.chunk_index),
+                    rec.chunk_text,
+                    rec.tx_sig,
+                    slot_i64,
+                    now,
+                ])?;
+                if index_refs {
+                    if let Some(s) = slot_i64 {
+                        slot_stmt.execute(params![rec.tx_sig, s, now])?;
+                    }
+                    let idx_key = format!("chunk:{}", rec.chunk_index);
+                    ref_stmt.execute(params![
+                        rec.tx_sig,
+                        rec.writer,
+                        rec.session_pda,
+                        idx_key,
+                        slot_i64,
+                        now,
+                    ])?;
+                }
+                stored += 1;
+            }
+        }
+
+        tx.commit()?;
+        Ok((stored, skipped_blocked))
+    }
+
+    pub fn present_session_chunk_indices(
+        &self,
+        session_pda: &str,
+        writer: &str,
+        total_chunks: Option<usize>,
+    ) -> Result<HashSet<u32>, CacheError> {
+        let conn = self.conn.lock().map_err(|_| CacheError::LockPoisoned)?;
+        let mut present = HashSet::new();
+        if let Some(total) = total_chunks {
+            let total_i64 = i64::try_from(total).unwrap_or(i64::MAX);
+            let mut stmt = conn.prepare_cached(
+                "SELECT chunk_index FROM session_chunks
+                 WHERE session_pda = ?1 AND writer = ?2 AND chunk_index >= 0 AND chunk_index < ?3",
+            )?;
+            let rows = stmt.query_map(params![session_pda, writer, total_i64], |r| {
+                r.get::<_, i64>(0)
+            })?;
+            for row in rows {
+                if let Ok(idx) = u32::try_from(row?) {
+                    present.insert(idx);
+                }
+            }
+        } else {
+            let mut stmt = conn.prepare_cached(
+                "SELECT chunk_index FROM session_chunks
+                 WHERE session_pda = ?1 AND writer = ?2 AND chunk_index >= 0",
+            )?;
+            let rows = stmt.query_map(params![session_pda, writer], |r| r.get::<_, i64>(0))?;
+            for row in rows {
+                if let Ok(idx) = u32::try_from(row?) {
+                    present.insert(idx);
+                }
+            }
+        }
+        Ok(present)
+    }
+
+    pub fn read_session_chunk(
+        &self,
+        session_pda: &str,
+        writer: &str,
+        chunk_index: u32,
+    ) -> Result<Option<String>, CacheError> {
+        let conn = self.conn.lock().map_err(|_| CacheError::LockPoisoned)?;
+        conn.query_row(
+            "SELECT chunk_text FROM session_chunks
+             WHERE session_pda = ?1 AND writer = ?2 AND chunk_index = ?3",
+            params![session_pda, writer, i64::from(chunk_index)],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
     pub fn ref_index_stats(&self) -> Result<RefQueryStats, CacheError> {
         let conn = self.conn.lock().map_err(|_| CacheError::LockPoisoned)?;
         let total_items: i64 = conn.query_row("SELECT COUNT(*) FROM ref_index", [], |r| r.get(0))?;
@@ -1702,20 +1892,25 @@ impl CacheStore {
     }
 
     fn sub_tracked(&self, count: u64, bytes: u64) {
-        if count > 0 {
-            let _ = self
-                .tracked_entries
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                    Some(cur.saturating_sub(count))
-                });
+        fn saturating_sub_atomic(atom: &AtomicU64, delta: u64) {
+            if delta == 0 {
+                return;
+            }
+            let mut cur = atom.load(Ordering::Relaxed);
+            while atom
+                .compare_exchange_weak(
+                    cur,
+                    cur.saturating_sub(delta),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_err()
+            {
+                cur = atom.load(Ordering::Relaxed);
+            }
         }
-        if bytes > 0 {
-            let _ = self
-                .tracked_bytes
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                    Some(cur.saturating_sub(bytes))
-                });
-        }
+        saturating_sub_atomic(&self.tracked_entries, count);
+        saturating_sub_atomic(&self.tracked_bytes, bytes);
     }
 
     pub fn db_path(&self) -> &Path {

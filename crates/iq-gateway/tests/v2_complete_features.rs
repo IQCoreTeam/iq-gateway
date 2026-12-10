@@ -613,3 +613,518 @@ async fn frontend_wizard_skill_openapi_and_admin_backfill_auth() {
     let st_json: Value = serde_json::from_slice(&read_body_bytes(st_res).await).unwrap();
     assert_eq!(st_json["running"], false);
 }
+
+fn encode_borsh_string(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(&u32::try_from(s.len()).unwrap().to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn encode_db_code_in(on_chain_path: &str, metadata: &str, session_total: Option<u32>) -> Vec<u8> {
+    let mut out = Vec::new();
+    // DISC_DB_CODE_IN = [38, 100, 165, 242, 99, 137, 206, 108]
+    out.extend_from_slice(&[38, 100, 165, 242, 99, 137, 206, 108]);
+    // 2 leading byte fields: db_root_id, table_seed
+    for field in [b"root32bytes".as_slice(), b"seed32bytes".as_slice()] {
+        out.extend_from_slice(&u32::try_from(field.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(field);
+    }
+    encode_borsh_string(&mut out, on_chain_path);
+    encode_borsh_string(&mut out, metadata);
+    match session_total {
+        Some(total) => {
+            out.push(1);
+            out.extend_from_slice(&13u64.to_le_bytes());
+            out.extend_from_slice(&total.to_le_bytes());
+        }
+        None => out.push(0),
+    }
+    out
+}
+
+fn encode_user_inventory_code_in_session(
+    on_chain_path: &str,
+    metadata: &str,
+    session_total: Option<u32>,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&[81, 177, 5, 122, 213, 125, 21, 238]);
+    encode_borsh_string(&mut out, on_chain_path);
+    encode_borsh_string(&mut out, metadata);
+    match session_total {
+        Some(total) => {
+            out.push(1);
+            out.extend_from_slice(&13u64.to_le_bytes());
+            out.extend_from_slice(&total.to_le_bytes());
+        }
+        None => out.push(0),
+    }
+    out
+}
+
+fn encode_post_chunk(index: u32, chunk: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&POST_CHUNK_DISCRIMINATOR);
+    out.extend_from_slice(&index.to_le_bytes());
+    encode_borsh_string(&mut out, chunk);
+    out.push(0);
+    out.push(0);
+    out
+}
+
+fn encode_send_code(code: &str, before_tx: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&iq_gateway::tx_filter::SEND_CODE_DISCRIMINATOR);
+    encode_borsh_string(&mut out, code);
+    encode_borsh_string(&mut out, before_tx);
+    out.push(0);
+    out.push(0);
+    out
+}
+
+fn make_rpc_iq_tx(slot: u64, writer: &str, accounts: Vec<String>, ix_bytes: &[u8]) -> Value {
+    let mut account_keys = vec![json!({ "pubkey": writer, "signer": true, "writable": true })];
+    for acct in &accounts {
+        if acct != writer {
+            account_keys.push(json!({ "pubkey": acct, "signer": false, "writable": false }));
+        }
+    }
+    json!({
+        "slot": slot,
+        "blockTime": 1_796_840_000i64,
+        "version": 1,
+        "meta": { "err": null },
+        "transaction": {
+            "message": {
+                "accountKeys": account_keys,
+                "instructions": [{
+                    "programId": iq_gateway::tx_filter::IQLABS_PROGRAM_ID_STR,
+                    "accounts": accounts,
+                    "data": bs58::encode(ix_bytes).into_string(),
+                }]
+            }
+        }
+    })
+}
+
+#[tokio::test]
+async fn anchor_borsh_inline_send_code_session_pda_meta_and_zero_rpc_chunks() {
+    use iq_gateway::tx_filter::{IQLABS_PROGRAM_ID_STR, SESSION_ACCOUNT_DISCRIMINATOR};
+
+    let writer = fake_pubkey(201);
+    let attacker = fake_pubkey(202);
+    let inventory = fake_pubkey(203);
+    let receiver = fake_pubkey(204);
+    let table_pda = fake_pubkey(205);
+    let session_rpc = fake_pubkey(206);
+    let session_r2 = fake_pubkey(207);
+
+    // 1. Inline user_inventory_code_in with metadata.data (PNG bytes)
+    let inline_sig = fake_sig(210);
+    let png_bytes: Vec<u8> = vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4];
+    let png_data_url = format!("data:image/png;base64,{}", BASE64_STD.encode(&png_bytes));
+    let inline_meta = json!({
+        "filename": "sprite.png",
+        "filetype": "image/png",
+        "data": png_data_url,
+    })
+    .to_string();
+    let inline_tx = make_rpc_iq_tx(
+        479_500_001,
+        &writer,
+        vec![
+            writer.clone(),
+            inventory.clone(),
+            "11111111111111111111111111111111".to_string(),
+            receiver.clone(),
+            IQLABS_PROGRAM_ID_STR.to_string(),
+            IQLABS_PROGRAM_ID_STR.to_string(),
+        ],
+        &encode_user_inventory_code_in_session("", &inline_meta, None),
+    );
+
+    // 2. db_code_in pointing to a 3-chunk send_code linked list (SolTube row with poster)
+    let row_sig = fake_sig(211);
+    let sc_genesis = fake_sig(212);
+    let sc_mid = fake_sig(213);
+    let sc_tail = fake_sig(214);
+    let soltube_row = json!({
+        "src": fake_sig(215),
+        "title": "Pokemon: The First Movie (1998)",
+        "poster": png_data_url,
+        "dur": 5115,
+    })
+    .to_string();
+    let p1 = &soltube_row[..40];
+    let p2 = &soltube_row[40..90];
+    let p3 = &soltube_row[90..];
+    let db_row_meta = r#"{"filetype":"application/octet-stream","method":0,"filename":"16.bin","total_chunks":3}"#;
+    let db_row_tx = make_rpc_iq_tx(
+        479_500_002,
+        &writer,
+        vec![
+            writer.clone(),
+            inventory.clone(),
+            "11111111111111111111111111111111".to_string(),
+            receiver.clone(),
+            IQLABS_PROGRAM_ID_STR.to_string(),
+            IQLABS_PROGRAM_ID_STR.to_string(),
+            fake_pubkey(208),
+            table_pda.clone(),
+        ],
+        &encode_db_code_in(&sc_tail, db_row_meta, None),
+    );
+    let sc_tail_tx = make_rpc_iq_tx(
+        479_500_000,
+        &writer,
+        vec![writer.clone(), fake_pubkey(209)],
+        &encode_send_code(p3, &sc_mid),
+    );
+    let sc_mid_tx = make_rpc_iq_tx(
+        479_499_999,
+        &writer,
+        vec![writer.clone(), fake_pubkey(209)],
+        &encode_send_code(p2, &sc_genesis),
+    );
+    let sc_genesis_tx = make_rpc_iq_tx(
+        479_499_998,
+        &writer,
+        vec![writer.clone(), fake_pubkey(209)],
+        &encode_send_code(p1, "Genesis"),
+    );
+
+    // 3. Multi-chunk session_pda (3 chunks via RPC, with 1 forged attacker chunk and 1 failed tx)
+    let session_src_sig = fake_sig(220);
+    let mp4_bytes = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2mp41moov-test-video-payload-1234567890".to_vec();
+    let mp4_sha256 = hex::encode(Sha256::digest(&mp4_bytes));
+    let mp4_data_url = format!("data:video/mp4;base64,{}", BASE64_STD.encode(&mp4_bytes));
+    let split1 = 29;
+    let split2 = 61;
+    let c0 = &mp4_data_url[..split1];
+    let c1 = &mp4_data_url[split1..split2];
+    let c2 = &mp4_data_url[split2..];
+
+    let chunk0_sig = fake_sig(221);
+    let chunk1_sig = fake_sig(222);
+    let chunk2_sig = fake_sig(223);
+    let attacker_chunk_sig = fake_sig(224);
+    let failed_chunk_sig = fake_sig(225);
+
+    let session_meta = r#"{"filetype":"video/mp4","method":0,"filename":"video.mp4","total_chunks":3}"#;
+    let session_src_tx = make_rpc_iq_tx(
+        479_500_010,
+        &writer,
+        vec![
+            writer.clone(),
+            inventory.clone(),
+            "11111111111111111111111111111111".to_string(),
+            receiver.clone(),
+            session_rpc.clone(),
+            IQLABS_PROGRAM_ID_STR.to_string(),
+        ],
+        &encode_user_inventory_code_in_session(&session_rpc, session_meta, Some(3)),
+    );
+    let chunk0_tx = make_rpc_iq_tx(
+        479_500_005,
+        &writer,
+        vec![writer.clone(), session_rpc.clone()],
+        &encode_post_chunk(0, c0),
+    );
+    let chunk1_tx = make_rpc_iq_tx(
+        479_500_006,
+        &writer,
+        vec![writer.clone(), session_rpc.clone()],
+        &encode_post_chunk(1, c1),
+    );
+    let chunk2_tx = make_rpc_iq_tx(
+        479_500_007,
+        &writer,
+        vec![writer.clone(), session_rpc.clone()],
+        &encode_post_chunk(2, c2),
+    );
+    let attacker_tx = make_rpc_iq_tx(
+        479_500_008,
+        &attacker,
+        vec![attacker.clone(), session_rpc.clone()],
+        &encode_post_chunk(1, "POISONED_DATA_SHOULD_BE_IGNORED"),
+    );
+
+    // 4. Multi-chunk session_pda pre-populated via Blockzilla R2 ingest (0 chunk RPC calls!)
+    let r2_src_sig = fake_sig(230);
+    let r2_src_tx = make_rpc_iq_tx(
+        479_492_290,
+        &writer,
+        vec![
+            writer.clone(),
+            inventory.clone(),
+            "11111111111111111111111111111111".to_string(),
+            receiver.clone(),
+            session_r2.clone(),
+            IQLABS_PROGRAM_ID_STR.to_string(),
+        ],
+        &encode_user_inventory_code_in_session(&session_r2, session_meta, Some(3)),
+    );
+
+    let mut txs = HashMap::new();
+    txs.insert(inline_sig.clone(), inline_tx);
+    txs.insert(row_sig.clone(), db_row_tx);
+    txs.insert(sc_tail.clone(), sc_tail_tx);
+    txs.insert(sc_mid.clone(), sc_mid_tx);
+    txs.insert(sc_genesis.clone(), sc_genesis_tx);
+    txs.insert(session_src_sig.clone(), session_src_tx);
+    txs.insert(chunk0_sig.clone(), chunk0_tx);
+    txs.insert(chunk1_sig.clone(), chunk1_tx);
+    txs.insert(chunk2_sig.clone(), chunk2_tx);
+    txs.insert(attacker_chunk_sig.clone(), attacker_tx);
+    txs.insert(r2_src_sig.clone(), r2_src_tx);
+
+    let mut sigs_by_addr: HashMap<String, Value> = HashMap::new();
+    // Out-of-order signatures + attacker tx + failed tx to prove strict ordering & filtering
+    sigs_by_addr.insert(
+        session_rpc.clone(),
+        json!([
+            { "signature": session_src_sig, "slot": 479_500_010, "err": null },
+            { "signature": attacker_chunk_sig, "slot": 479_500_008, "err": null },
+            { "signature": failed_chunk_sig, "slot": 479_500_008, "err": { "InstructionError": [0, "Custom"] } },
+            { "signature": chunk2_sig, "slot": 479_500_007, "err": null },
+            { "signature": chunk0_sig, "slot": 479_500_005, "err": null },
+            { "signature": chunk1_sig, "slot": 479_500_006, "err": null },
+        ]),
+    );
+
+    let get_tx_calls = Arc::new(AtomicUsize::new(0));
+    let get_sigs_calls = Arc::new(AtomicUsize::new(0));
+    let txs_arc = Arc::new(txs);
+    let sigs_arc = Arc::new(sigs_by_addr);
+    let get_tx_srv = Arc::clone(&get_tx_calls);
+    let get_sigs_srv = Arc::clone(&get_sigs_calls);
+    let mut session_acct_raw = Vec::new();
+    session_acct_raw.extend_from_slice(&SESSION_ACCOUNT_DISCRIMINATOR);
+    session_acct_raw.push(254);
+    session_acct_raw.extend_from_slice(&3u32.to_le_bytes());
+    session_acct_raw.push(1);
+    let session_acct_b64 = BASE64_STD.encode(&session_acct_raw);
+
+    let rpc_router = Router::new().route(
+        "/",
+        post(move |Json(req): Json<Value>| {
+            let txs = Arc::clone(&txs_arc);
+            let sigs = Arc::clone(&sigs_arc);
+            let tx_counter = Arc::clone(&get_tx_srv);
+            let sig_counter = Arc::clone(&get_sigs_srv);
+            let acct_b64 = session_acct_b64.clone();
+            async move {
+                let id = req.get("id").cloned().unwrap_or_else(|| json!(1));
+                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                let params = req.get("params").and_then(Value::as_array);
+                let first = params
+                    .and_then(|a| a.first())
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let result = match method {
+                    "getTransaction" => {
+                        tx_counter.fetch_add(1, Ordering::SeqCst);
+                        txs.get(first).cloned().unwrap_or(Value::Null)
+                    }
+                    "getSignaturesForAddress" => {
+                        sig_counter.fetch_add(1, Ordering::SeqCst);
+                        sigs.get(first).cloned().unwrap_or_else(|| json!([]))
+                    }
+                    "getAccountInfo" => json!({
+                        "value": {
+                            "owner": IQLABS_PROGRAM_ID_STR,
+                            "data": [acct_b64, "base64"]
+                        }
+                    }),
+                    _ => Value::Null,
+                };
+                Json(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rpc_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, rpc_router).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = GatewayConfig {
+        cache_dir: dir.path().to_path_buf(),
+        admin_token: Some("anchor-test-admin".to_string()),
+        solana_rpc_endpoints: vec![format!("http://{rpc_addr}")],
+        ..Default::default()
+    };
+    let state = AppState::new(cfg).await.unwrap();
+    let app = build_router(Arc::clone(&state));
+
+    // A. Inline user_inventory_code_in: /data, /meta, /img, /view, /media all return HTTP 200
+    let res = app
+        .clone()
+        .oneshot(Request::builder().uri(format!("/data/{inline_sig}")).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let inline_data_json: Value = serde_json::from_slice(&read_body_bytes(res).await).unwrap();
+    assert_eq!(inline_data_json["data"], png_data_url);
+    assert!(inline_data_json["metadata"].as_str().unwrap().contains("sprite.png"));
+
+    let res = app
+        .clone()
+        .oneshot(Request::builder().uri(format!("/meta/{inline_sig}.json")).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let inline_meta_json: Value = serde_json::from_slice(&read_body_bytes(res).await).unwrap();
+    assert_eq!(inline_meta_json["name"], "sprite");
+    assert_eq!(inline_meta_json["metadata"]["filetype"], "image/png");
+
+    let res = app
+        .clone()
+        .oneshot(Request::builder().uri(format!("/img/{inline_sig}.png")).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(read_body_bytes(res).await, png_bytes);
+
+    let res = app
+        .clone()
+        .oneshot(Request::builder().uri(format!("/view/{inline_sig}")).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let res = app
+        .clone()
+        .oneshot(Request::builder().uri(format!("/media/{inline_sig}")).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(read_body_bytes(res).await, png_bytes);
+
+    // B. db_code_in + 3-chunk send_code linked list: /data, /meta, /img (poster unwrap), /notify
+    let res = app
+        .clone()
+        .oneshot(Request::builder().uri(format!("/data/{row_sig}")).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let row_data_json: Value = serde_json::from_slice(&read_body_bytes(res).await).unwrap();
+    assert_eq!(row_data_json["data"], soltube_row);
+
+    let res = app
+        .clone()
+        .oneshot(Request::builder().uri(format!("/img/{row_sig}")).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(read_body_bytes(res).await, png_bytes);
+
+    let notify_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/table/{table_pda}/notify"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&json!({ "txSignature": row_sig })).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(notify_res.status(), StatusCode::OK);
+    let notify_json: Value = serde_json::from_slice(&read_body_bytes(notify_res).await).unwrap();
+    assert_eq!(notify_json["cached"], true);
+
+    // C. Multi-chunk session_pda: /meta takes ONLY 1 getTransaction RPC call (0 chunk fetches!)
+    get_tx_calls.store(0, Ordering::SeqCst);
+    get_sigs_calls.store(0, Ordering::SeqCst);
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/meta/{session_src_sig}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(get_tx_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(get_sigs_calls.load(Ordering::SeqCst), 0);
+    let meta_json: Value = serde_json::from_slice(&read_body_bytes(res).await).unwrap();
+    assert_eq!(meta_json["name"], "video");
+    assert_eq!(meta_json["metadata"]["filename"], "video.mp4");
+    assert_eq!(meta_json["metadata"]["total_chunks"], 3);
+
+    // D. Multi-chunk session_pda via RPC: /media streams O(1) RAM, rejects attacker & failed chunk, serves 206!
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/media/{session_src_sig}"))
+                .header(header::RANGE, "bytes=0-15")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        res.headers().get(header::CONTENT_TYPE).unwrap().to_str().unwrap(),
+        "video/mp4"
+    );
+    assert_eq!(read_body_bytes(res).await, mp4_bytes[..16]);
+
+    let full_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/media/{session_src_sig}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(full_res.status(), StatusCode::OK);
+    assert_eq!(
+        full_res.headers().get("x-iq-digest").unwrap().to_str().unwrap(),
+        format!("sha256={mp4_sha256}")
+    );
+    assert_eq!(read_body_bytes(full_res).await, mp4_bytes);
+
+    // E. Blockzilla R2 pre-indexed post_chunk fast path: 0 getSignaturesForAddress & 0 chunk RPC reads!
+    for (idx, text) in [(0u32, c0), (1u32, c1), (2u32, c2)] {
+        let out = ingest_decoded_iq_tx(
+            &state.cache,
+            &fake_sig(231 + u8::try_from(idx).unwrap()),
+            479_492_000 + u64::from(idx),
+            None,
+            Some(writer.clone()),
+            Some(session_r2.clone()),
+            "post_chunk",
+            &encode_post_chunk(idx, text),
+        )
+        .unwrap();
+        assert_eq!(out, IngestTxOutcome::PostChunk);
+    }
+
+    get_tx_calls.store(0, Ordering::SeqCst);
+    get_sigs_calls.store(0, Ordering::SeqCst);
+    let r2_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/media/{r2_src_sig}"))
+                .header(header::RANGE, "bytes=4-19")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2_res.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(read_body_bytes(r2_res).await, mp4_bytes[4..20]);
+    // ONLY 1 getTransaction(r2_src_sig), ZERO getSignaturesForAddress, ZERO chunk getTransaction!
+    assert_eq!(get_tx_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(get_sigs_calls.load(Ordering::SeqCst), 0);
+}

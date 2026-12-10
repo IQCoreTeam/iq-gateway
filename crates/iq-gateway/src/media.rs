@@ -390,16 +390,15 @@ impl<W: Write> StreamingCodecDecoder<W> {
                     }
                 }
 
-                let chunks = slice.chunks_exact(4);
-                let tail = chunks.remainder();
-                for q in chunks {
+                let (chunks, tail) = slice.as_chunks::<4>();
+                for &q in chunks {
                     if saw_pad_quantum {
                         return Err(MediaError::new(
                             StatusCode::UNSUPPORTED_MEDIA_TYPE,
                             "unsupported media type",
                         ));
                     }
-                    let (padded, noncanon) = self.decode_b64_quantum([q[0], q[1], q[2], q[3]])?;
+                    let (padded, noncanon) = self.decode_b64_quantum(q)?;
                     saw_pad_quantum = padded;
                     pending_noncanon_pad = noncanon;
                 }
@@ -442,10 +441,9 @@ impl<W: Write> StreamingCodecDecoder<W> {
                     }
                 }
 
-                let chunks = slice.chunks_exact(5);
-                let tail = chunks.remainder();
-                for g in chunks {
-                    self.decode_z85_group([g[0], g[1], g[2], g[3], g[4]])?;
+                let (chunks, tail) = slice.as_chunks::<5>();
+                for &g in chunks {
+                    self.decode_z85_group(g)?;
                 }
 
                 if !tail.is_empty() {
@@ -680,8 +678,8 @@ pub fn encode_z85(bytes: &[u8]) -> String {
     let rem = bytes.len() % 4;
     let mut out = vec![0u8; full * 5 + if rem > 0 { rem + 1 } else { 0 }];
     let mut oi = 0usize;
-    for chunk in bytes[..full * 4].chunks_exact(4) {
-        let mut v = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for &chunk in bytes[..full * 4].as_chunks::<4>().0 {
+        let mut v = u32::from_be_bytes(chunk);
         for j in (0..5).rev() {
             out[oi + j] = Z85_ALPHABET[(v % 85) as usize];
             v /= 85;

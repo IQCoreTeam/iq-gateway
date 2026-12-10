@@ -24,7 +24,9 @@ use crate::cache::{
     CacheEntryType, CacheError, CacheStore, DurableRowRecord, MediaDiskRecord, ReadOutcome,
     RefIndexRecord, RefQueryFilter,
 };
-use crate::chain::{ChainAsset, ChainClient, NotifyVerification, decode_asset_bytes};
+use crate::chain::{
+    ChainAsset, ChainClient, NotifyVerification, SolanaMediaSource, decode_asset_bytes,
+};
 use crate::config::{
     GatewayConfig, MAX_NOTIFY_BODY_BYTES_HTTP, NetworkMode, is_valid_evm_address,
     is_valid_evm_tx_hash, is_valid_solana_pubkey, is_valid_solana_signature, parse_evm_network,
@@ -90,6 +92,7 @@ impl AppState {
         )?);
         let chain = Arc::new(ChainClient::new(
             config.clone(),
+            Arc::clone(&cache),
             Arc::clone(&metrics),
             Arc::clone(&verified),
         )?);
@@ -152,6 +155,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/.well-known", get(well_known_root_handler))
         .route("/.well-known/{*path}", get(well_known_path_handler))
         .route("/data/{id}", get(data_handler))
+        .route("/meta/{id}", get(meta_handler))
         .route("/media/{id}", get(media_handler))
         .route("/dedup/{sha256}", get(dedup_handler))
         .route("/tpu/blast", post(tpu_blast_handler))
@@ -457,9 +461,7 @@ async fn load_asset_read_through(
     let (outcome, _was_waiter) = state
         .inflight_assets
         .run(&cache_key, move || async move {
-            chain
-                .read_asset_with_slot_hint(net, &id_owned, slot_hint)
-                .await
+            chain.read_asset(net, &id_owned, slot_hint).await
         })
         .await;
 
@@ -586,6 +588,191 @@ async fn data_handler(
             res
         }
     }
+}
+
+// ---- GET /meta/{id} ----
+
+async fn meta_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(raw_id): Path<String>,
+    Query(query): Query<DataQuery>,
+) -> Response {
+    let id = raw_id.strip_suffix(".json").unwrap_or(&raw_id);
+    let net = match resolve_validated_tx_network(&state, id, query.network.as_deref()) {
+        Ok(n) => n,
+        Err(resp) => return resp,
+    };
+    let fresh = matches!(query.fresh.as_deref(), Some("1" | "true"));
+    let cache_key = format!("{}:{id}", net.as_str());
+
+    match state.cache.is_blocked(id) {
+        Ok(Some(blocked)) => {
+            state
+                .metrics
+                .moderation_blocked_451_total
+                .fetch_add(1, Ordering::Relaxed);
+            return blocked_451_response(id, &blocked.reason);
+        }
+        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        Ok(None) => {}
+    }
+
+    let mut raw_meta_str: Option<String> = None;
+    if !fresh {
+        match state.cache.get_blob(CacheEntryType::Meta, id, &cache_key) {
+            Ok(Some(ReadOutcome::Found(bytes))) => {
+                if let Ok(s) = String::from_utf8(bytes)
+                    && !s.is_empty()
+                {
+                    raw_meta_str = Some(s);
+                }
+            }
+            Ok(Some(ReadOutcome::PermanentMiss)) => {
+                return json_error(StatusCode::NOT_FOUND, "metadata not found");
+            }
+            Err(CacheError::Blocked451(reason)) => return blocked_451_response(id, &reason),
+            _ => {}
+        }
+        if raw_meta_str.is_none()
+            && let Ok(Some(indexed_meta)) = state.cache.get_ref_index_metadata(id, net.as_str())
+        {
+            raw_meta_str = Some(indexed_meta);
+        }
+    }
+
+    let metadata_str = match raw_meta_str {
+        Some(s) => s,
+        None => {
+            let outcome = if net == NetworkMode::Solana {
+                state.chain.read_solana_metadata(id).await
+            } else {
+                match load_asset_read_through(&state, net, id, fresh).await {
+                    Ok(ReadOutcome::Found(a)) if !a.metadata.is_empty() => {
+                        ReadOutcome::Found(a.metadata)
+                    }
+                    Ok(ReadOutcome::Found(_) | ReadOutcome::PermanentMiss) => {
+                        ReadOutcome::PermanentMiss
+                    }
+                    Ok(ReadOutcome::TransientError(err)) => ReadOutcome::TransientError(err),
+                    Err(CacheError::Blocked451(reason)) => return blocked_451_response(id, &reason),
+                    Err(err) => {
+                        return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
+                    }
+                }
+            };
+            match outcome {
+                ReadOutcome::Found(s) => {
+                    let _ = state.cache.write_unless_denied(
+                        CacheEntryType::Meta,
+                        id,
+                        &cache_key,
+                        s.as_bytes(),
+                    );
+                    s
+                }
+                ReadOutcome::PermanentMiss => {
+                    state
+                        .cache
+                        .record_permanent_miss(CacheEntryType::Meta, &cache_key);
+                    return json_error(StatusCode::NOT_FOUND, "metadata not found");
+                }
+                ReadOutcome::TransientError(err) => {
+                    let mut res =
+                        json_error(StatusCode::BAD_GATEWAY, format!("upstream rpc error: {err}"));
+                    res.headers_mut()
+                        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                    return res;
+                }
+            }
+        }
+    };
+
+    let raw_meta = serde_json::from_str::<Value>(&metadata_str)
+        .unwrap_or_else(|_| Value::String(metadata_str.clone()));
+    let raw_proto = headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok());
+    let safe_proto = match state.verified.evaluate_view_console(raw_proto) {
+        Ok((_st, proto)) => proto,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let safe_host = normalize_host_header(headers.get(header::HOST).and_then(|v| v.to_str().ok()))
+        .unwrap_or_else(|| "gateway.iqlabs.dev".to_string());
+    let base_url = format!("{safe_proto}://{safe_host}");
+
+    let symbol_opt = raw_meta
+        .get("symbol")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let filename_stem = raw_meta
+        .get("filename")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|f| f.rsplit_once('.').map_or(f, |(stem, _)| stem))
+        .filter(|s| !s.is_empty());
+    let name = symbol_opt.or(filename_stem).unwrap_or("IQ Asset");
+    let symbol = symbol_opt.unwrap_or("IQ");
+    let description = raw_meta
+        .get("description")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("on chain data storage");
+    let filetype = raw_meta
+        .get("filetype")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("image/png");
+    let attributes = raw_meta.get("attributes").cloned().unwrap_or_else(|| {
+        json!([
+            { "trait_type": "Storage", "value": "On-chain" },
+            { "trait_type": "Protocol", "value": "IQLabs" }
+        ])
+    });
+    let image_url = format!("{base_url}/img/{id}.png");
+    let external_url = format!("{base_url}/view/{id}");
+
+    let payload = json!({
+        "name": name,
+        "symbol": symbol,
+        "description": description,
+        "image": image_url,
+        "external_url": external_url,
+        "attributes": attributes,
+        "properties": {
+            "files": [{ "uri": image_url, "type": filetype }],
+            "category": "image"
+        },
+        "metadata": raw_meta,
+    });
+
+    let body_bytes = match serde_json::to_vec(&payload) {
+        Ok(b) => b,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let etag = sha256_etag(&body_bytes);
+    if headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|inm| inm.trim() == etag)
+    {
+        let mut res = StatusCode::NOT_MODIFIED.into_response();
+        insert_header(res.headers_mut(), "etag", &etag);
+        return res;
+    }
+    let digest = rfc9530_sha256_digest(&body_bytes);
+    let mut res = (StatusCode::OK, body_bytes).into_response();
+    insert_header(res.headers_mut(), "content-type", "application/json; charset=utf-8");
+    insert_header(res.headers_mut(), "x-content-type-options", "nosniff");
+    insert_header(res.headers_mut(), "content-digest", &digest);
+    insert_header(res.headers_mut(), "etag", &etag);
+    insert_header(res.headers_mut(), "x-iq-resolved-id", id);
+    insert_header(res.headers_mut(), "x-iq-chain", net.as_str());
+    insert_header(res.headers_mut(), "x-iq-verified", "true");
+    insert_header(
+        res.headers_mut(),
+        "cache-control",
+        "public, max-age=31536000, immutable",
+    );
+    res
 }
 
 // ---- GET /img/{id} ----
@@ -2433,8 +2620,88 @@ async fn load_media_read_through(
                 }
             }
 
-            // 2. Standard chain read -> stream directly to disk (.bin + .meta.json + content_dedup).
-            let asset = match state_ref.chain.read_asset(net, &id_owned).await {
+            // 2. Canonical chain read -> O(1) RAM chunk streaming for Solana session_pda
+            //    (0 RPC when chunks are already indexed by Blockzilla R2), or direct stream-to-disk
+            //    for inline code_in, send_code linked lists, and EVM assets.
+            if net == NetworkMode::Solana {
+                match state_ref.chain.prepare_solana_media_source(&id_owned).await {
+                    ReadOutcome::Found(SolanaMediaSource::Session(sess)) => {
+                        let cache = Arc::clone(&state_ref.cache);
+                        let id_for_disk = id_owned.clone();
+                        return tokio::task::spawn_blocking(move || {
+                            stream_media_chunks_to_disk(
+                                &cache,
+                                net.as_str(),
+                                &id_for_disk,
+                                (0..sess.total_chunks).map(|i| {
+                                    let idx = u32::try_from(i).map_err(|_| {
+                                        MediaError::new(
+                                            StatusCode::BAD_GATEWAY,
+                                            "session chunk index overflow",
+                                        )
+                                    })?;
+                                    cache
+                                        .read_session_chunk(&sess.session_pda, &sess.writer_pubkey, idx)
+                                        .map_err(|e| {
+                                            MediaError::new(
+                                                StatusCode::BAD_GATEWAY,
+                                                format!("read session chunk: {e}"),
+                                            )
+                                        })?
+                                        .ok_or_else(|| {
+                                            MediaError::new(
+                                                StatusCode::BAD_GATEWAY,
+                                                format!("missing session chunk {i}"),
+                                            )
+                                        })
+                                }),
+                                max_bytes,
+                            )
+                        })
+                        .await
+                        .map_err(|e| {
+                            MediaError::new(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                format!("stream join: {e}"),
+                            )
+                        })?;
+                    }
+                    ReadOutcome::Found(SolanaMediaSource::InlineOrAssembled(asset)) => {
+                        let cache = Arc::clone(&state_ref.cache);
+                        let id_for_disk = id_owned.clone();
+                        return tokio::task::spawn_blocking(move || {
+                            stream_media_to_disk(
+                                &cache,
+                                net.as_str(),
+                                &id_for_disk,
+                                &asset.data,
+                                max_bytes,
+                            )
+                        })
+                        .await
+                        .map_err(|e| {
+                            MediaError::new(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                format!("stream join: {e}"),
+                            )
+                        })?;
+                    }
+                    ReadOutcome::PermanentMiss => {
+                        return Err(MediaError::new(
+                            StatusCode::NOT_FOUND,
+                            "inscription not found",
+                        ));
+                    }
+                    ReadOutcome::TransientError(err) => {
+                        return Err(MediaError::new(
+                            StatusCode::BAD_GATEWAY,
+                            format!("could not read inscription: {err}"),
+                        ));
+                    }
+                }
+            }
+
+            let asset = match state_ref.chain.read_asset(net, &id_owned, None).await {
                 ReadOutcome::Found(a) => a,
                 ReadOutcome::PermanentMiss => {
                     return Err(MediaError::new(

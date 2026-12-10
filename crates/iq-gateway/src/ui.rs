@@ -172,7 +172,7 @@ const HOME_HTML: &str = r#"<!doctype html>
 <div class="ep"><code>GET /table/{pda}/rows?kind=</code><span class="desc">Durable SQLite-indexed rows with optional kind filter + background head refresh</span></div>
 <div class="ep"><code>POST /table/{pda}/notify</code><span class="desc">Fail-closed on-chain verified row ingest + async media pre-warm + SSE fan-out</span></div>
 <div class="ep"><code>GET /table/{pda}/subscribe</code><span class="desc">Bounded SSE live stream (hello / row / 30s ping)</span></div>
-<div class="ep"><code>GET /data/{id} · /img/{id} · /view/{id}</code><span class="desc">Verified asset data, SolTube poster unwrap, CSP-sandboxed viewer</span></div>
+<div class="ep"><code>GET /data/{id} · /meta/{id} · /img/{id} · /view/{id}</code><span class="desc">Verified asset data, metadata, SolTube poster unwrap, CSP-sandboxed viewer</span></div>
 <div class="ep"><code>GET /gate/{table}/{wallet}</code><span class="desc">SPL / ERC-20 token-gate verification (u128-safe)</span></div>
 <div class="ep"><code>POST /admin/backfill/blockzilla</code><span class="desc">0-RPC historical epoch backfill from Solana Foundation Compact V2 R2 archive</span></div>
 <div class="ep"><code>GET /cache/snapshot · /cache/manifest.json</code><span class="desc">WAL-safe VACUUM INTO tar.gz peer bootstrap + SHA-256 manifest</span></div>
@@ -730,6 +730,56 @@ pub fn docs_response() -> Response {
 }
 
 pub fn build_openapi_spec(version: &str) -> Value {
+    let mut paths = serde_json::Map::new();
+    let entries: &[(&str, &str, &str)] = &[
+        ("/", "get", "Gateway terminal homepage with live node telemetry"),
+        ("/setup", "get", "Interactive self-host setup wizard (VPS, Akash, Docker, Fly.io, Local)"),
+        ("/setup/SKILL.md", "get", "Agent-agnostic Markdown setup skill for Claude/Codex/Antigravity/Cursor"),
+        ("/health", "get", "Live health, RPC pool/hedge, cache, TPU QUIC, Blockzilla, and Dafny machine status"),
+        ("/version", "get", "Gateway runtime and version metadata"),
+        ("/metrics", "get", "Prometheus text format metrics"),
+        ("/openapi.json", "get", "OpenAPI 3.1 schema"),
+        ("/docs", "get", "Self-hosted API documentation explorer"),
+        ("/data/{id}", "get", "Read verified on-chain asset bytes with RFC 9530 Content-Digest and ETag"),
+        ("/meta/{id}", "get", "Read inscription Metaplex and raw code_in metadata in 1 RPC call (0 RPC when cached/backfilled)"),
+        ("/media/{id}", "get", "Stream-to-disk media (base64/z85/base128), HTTP 206 Range, and passive HLS (.m3u8/.ts)"),
+        ("/dedup/{sha256}", "get", "Per-network SHA-256 content dedup lookup (451-safe)"),
+        ("/img/{id}", "get", "Serve image asset or SolTube video poster with SVG sandbox CSP"),
+        ("/view/{id}", "get", "Escaped HTML viewer with strict X-Forwarded-Proto allowlist"),
+        ("/site/{sig}", "get", "Serve site manifest index with Manifest v1/v2, _site.json policy, and sandbox redirects"),
+        ("/site/{sig}", "head", "Site manifest index headers and byte length"),
+        ("/site/{sig}/{path}", "get", "Serve site file or PR #40 verified chunked file with HTTP 206/416 byte ranges"),
+        ("/site/{sig}/{path}", "head", "Site file headers and byte length"),
+        ("/search", "get", "FTS5 full-text search across indexed rows and assets"),
+        ("/v1/query", "post", "Structured SQLite query over indexed inscriptions (writers, tables, kinds, slot range)"),
+        ("/v1/query/stats", "get", "Counts of indexed items, sig_slots, writers, and tables"),
+        ("/tpu/blast", "post", "In-process QUIC TPU blast for allowlisted IQLabs transactions with bounded chunk staging"),
+        ("/tpu/health", "get", "In-process QUIC TPU relay health and stats"),
+        ("/table/{pda}/rows", "get", "Paginated Solana table rows with optional ?kind= filter and background head refresh"),
+        ("/table/{pda}/notify", "post", "Fail-closed verified Solana table row ingest + async media pre-warm"),
+        ("/table/{pda}/subscribe", "get", "Bounded SSE live row stream for a Solana table PDA"),
+        ("/table/{root}/{name}/rows", "get", "Paginated EVM table rows (?network=)"),
+        ("/table/{root}/{name}/notify", "post", "Fail-closed verified EVM table row ingest"),
+        ("/table/{root}/{name}/subscribe", "get", "Bounded SSE live row stream for an EVM table"),
+        ("/gate/{tablePda}/check/{wallet}", "get", "Solana SPL token-gate balance verification"),
+        ("/gate/{root}/{table}/check/{wallet}", "get", "EVM ERC-20/native token-gate verification (u128-safe)"),
+        ("/cache/info", "get", "Disk & memory cache statistics"),
+        ("/cache/manifest.json", "get", "SHA-256 manifest of cached blobs"),
+        ("/cache/snapshot", "get", "Admin-authenticated single-flight WAL-safe VACUUM INTO tar.gz snapshot"),
+        ("/admin/block-data", "get", "Admin list HTTP 451 moderation entries"),
+        ("/admin/block-data", "post", "Admin block content under HTTP 451 and purge caches"),
+        ("/admin/block-data/{id}", "delete", "Admin remove HTTP 451 moderation entry"),
+        ("/admin/backfill/blockzilla", "post", "Admin trigger 0-RPC Solana Foundation Compact V2 R2 historical epoch backfill"),
+        ("/admin/backfill/blockzilla/status", "get", "Admin inspect Blockzilla R2 backfill status and last report"),
+    ];
+    for &(path, method, summary) in entries {
+        let entry = paths
+            .entry(path.to_string())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Value::Object(ops) = entry {
+            ops.insert(method.to_string(), json!({ "summary": summary }));
+        }
+    }
     json!({
         "openapi": "3.1.0",
         "info": {
@@ -737,42 +787,6 @@ pub fn build_openapi_spec(version: &str) -> Value {
             "version": version,
             "description": "Formally verified multi-chain HTTP cache for IQ Labs on-chain content with PR #40 chunked /site streaming, stream-to-disk media & HLS, embedded QUIC TPU relay, Verified Staged Ingest, Blockzilla 0-RPC R2 backfill, and /v1/query."
         },
-        "paths": {
-            "/": { "get": { "summary": "Gateway terminal homepage with live node telemetry" } },
-            "/setup": { "get": { "summary": "Interactive self-host setup wizard (VPS, Akash, Docker, Fly.io, Local)" } },
-            "/setup/SKILL.md": { "get": { "summary": "Agent-agnostic Markdown setup skill for Claude/Codex/Antigravity/Cursor" } },
-            "/health": { "get": { "summary": "Live health, RPC pool/hedge, cache, TPU QUIC, Blockzilla, and Dafny machine status" } },
-            "/version": { "get": { "summary": "Gateway runtime and version metadata" } },
-            "/metrics": { "get": { "summary": "Prometheus text format metrics" } },
-            "/openapi.json": { "get": { "summary": "OpenAPI 3.1 schema" } },
-            "/docs": { "get": { "summary": "Self-hosted API documentation explorer" } },
-            "/data/{id}": { "get": { "summary": "Read verified on-chain asset bytes with RFC 9530 Content-Digest and ETag" } },
-            "/media/{id}": { "get": { "summary": "Stream-to-disk media (base64/z85/base128), HTTP 206 Range, and passive HLS (.m3u8/.ts)" } },
-            "/dedup/{sha256}": { "get": { "summary": "Per-network SHA-256 content dedup lookup (451-safe)" } },
-            "/img/{id}": { "get": { "summary": "Serve image asset or SolTube video poster with SVG sandbox CSP" } },
-            "/view/{id}": { "get": { "summary": "Escaped HTML viewer with strict X-Forwarded-Proto allowlist" } },
-            "/site/{sig}": { "get": { "summary": "Serve site manifest index with Manifest v1/v2, _site.json policy, and sandbox redirects" }, "head": { "summary": "Site manifest index headers and byte length" } },
-            "/site/{sig}/{path}": { "get": { "summary": "Serve site file or PR #40 verified chunked file with HTTP 206/416 byte ranges" }, "head": { "summary": "Site file headers and byte length" } },
-            "/search": { "get": { "summary": "FTS5 full-text search across indexed rows and assets" } },
-            "/v1/query": { "post": { "summary": "Structured SQLite query over indexed inscriptions (writers, tables, kinds, slot range)" } },
-            "/v1/query/stats": { "get": { "summary": "Counts of indexed items, sig_slots, writers, and tables" } },
-            "/tpu/blast": { "post": { "summary": "In-process QUIC TPU blast for allowlisted IQLabs transactions with bounded chunk staging" } },
-            "/tpu/health": { "get": { "summary": "In-process QUIC TPU relay health and stats" } },
-            "/table/{pda}/rows": { "get": { "summary": "Paginated Solana table rows with optional ?kind= filter and background head refresh" } },
-            "/table/{pda}/notify": { "post": { "summary": "Fail-closed verified Solana table row ingest + async media pre-warm" } },
-            "/table/{pda}/subscribe": { "get": { "summary": "Bounded SSE live row stream for a Solana table PDA" } },
-            "/table/{root}/{name}/rows": { "get": { "summary": "Paginated EVM table rows (?network=)" } },
-            "/table/{root}/{name}/notify": { "post": { "summary": "Fail-closed verified EVM table row ingest" } },
-            "/table/{root}/{name}/subscribe": { "get": { "summary": "Bounded SSE live row stream for an EVM table" } },
-            "/gate/{tablePda}/check/{wallet}": { "get": { "summary": "Solana SPL token-gate balance verification" } },
-            "/gate/{root}/{table}/check/{wallet}": { "get": { "summary": "EVM ERC-20/native token-gate verification (u128-safe)" } },
-            "/cache/info": { "get": { "summary": "Disk & memory cache statistics" } },
-            "/cache/manifest.json": { "get": { "summary": "SHA-256 manifest of cached blobs" } },
-            "/cache/snapshot": { "get": { "summary": "Admin-authenticated single-flight WAL-safe VACUUM INTO tar.gz snapshot" } },
-            "/admin/block-data": { "get": { "summary": "Admin list HTTP 451 moderation entries" }, "post": { "summary": "Admin block content under HTTP 451 and purge caches" } },
-            "/admin/block-data/{id}": { "delete": { "summary": "Admin remove HTTP 451 moderation entry" } },
-            "/admin/backfill/blockzilla": { "post": { "summary": "Admin trigger 0-RPC Solana Foundation Compact V2 R2 historical epoch backfill" } },
-            "/admin/backfill/blockzilla/status": { "get": { "summary": "Admin inspect Blockzilla R2 backfill status and last report" } }
-        }
+        "paths": Value::Object(paths)
     })
 }

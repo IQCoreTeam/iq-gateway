@@ -16,12 +16,14 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::cache::{CacheEntryType, CacheStore, DurableRowRecord, RefIndexRecord};
+use crate::cache::{
+    CacheEntryType, CacheStore, DurableRowRecord, RefIndexRecord, SessionChunkRecord,
+};
 use crate::chain::ChainAsset;
 use crate::config::NetworkMode;
 use crate::tx_filter::{
-    IQLABS_PROGRAM_ID_BYTES, IQLABS_PROGRAM_ID_STR, POST_CHUNK_DISCRIMINATOR, V0_MESSAGE_PREFIX,
-    V1_VERSION_BYTE, decode_code_in_instruction,
+    DecodedCodeInArgs, IQLABS_PROGRAM_ID_BYTES, IQLABS_PROGRAM_ID_STR, POST_CHUNK_DISCRIMINATOR,
+    V0_MESSAGE_PREFIX, V1_VERSION_BYTE, decode_code_in_instruction, decode_post_chunk_instruction,
 };
 
 const CIRCUIT_FAILURE_THRESHOLD: u32 = 3;
@@ -212,12 +214,13 @@ fn extract_asset_from_block_lite_entry(
                 });
             if let Some(bytes) = raw_bytes
                 && let Some(decoded) = decode_code_in_instruction(&bytes)
+                && let (Some(data), metadata) = decoded.extract_inline_payload()
             {
                 return Some(ChainAsset {
                     id: target_sig.to_string(),
                     chain: NetworkMode::Solana.as_str().to_string(),
-                    data: decoded.on_chain_path,
-                    metadata: decoded.metadata,
+                    data,
+                    metadata,
                     signer: entry.get("signer").and_then(Value::as_str).map(ToOwned::to_owned),
                     block_time,
                     slot: Some(slot),
@@ -242,11 +245,14 @@ fn extract_asset_from_block_lite_entry(
     if decoded_wire.signature != target_sig {
         return None;
     }
+    let (Some(data), metadata) = decoded_wire.decoded.extract_inline_payload() else {
+        return None;
+    };
     Some(ChainAsset {
         id: decoded_wire.signature,
         chain: NetworkMode::Solana.as_str().to_string(),
-        data: decoded_wire.on_chain_path,
-        metadata: decoded_wire.metadata,
+        data,
+        metadata,
         signer: decoded_wire.signer,
         block_time,
         slot: Some(slot),
@@ -257,8 +263,7 @@ fn extract_asset_from_block_lite_entry(
 pub struct DecodedWireIqTx {
     pub signature: String,
     pub signer: Option<String>,
-    pub on_chain_path: String,
-    pub metadata: String,
+    pub decoded: DecodedCodeInArgs,
 }
 
 /// Decodes Legacy, V0, and SIMD-0385 `txv1` (`0x81` tail-signature) Solana wire bytes,
@@ -328,8 +333,7 @@ pub fn decode_wire_tx_for_iq(wire: &[u8]) -> Option<DecodedWireIqTx> {
             return Some(DecodedWireIqTx {
                 signature: primary_sig,
                 signer,
-                on_chain_path: decoded.on_chain_path,
-                metadata: decoded.metadata,
+                decoded,
             });
         }
     }
@@ -388,8 +392,7 @@ fn decode_v1_wire_iq(wire: &[u8]) -> Option<DecodedWireIqTx> {
             return Some(DecodedWireIqTx {
                 signature: primary_sig,
                 signer,
-                on_chain_path: decoded.on_chain_path,
-                metadata: decoded.metadata,
+                decoded,
             });
         }
     }
@@ -433,6 +436,8 @@ const fn default_max_blocks() -> u32 {
 pub struct BackfillReport {
     pub epoch: u64,
     pub archive_url: String,
+    pub first_slot: Option<u64>,
+    pub last_slot: Option<u64>,
     pub blocks_scanned: u64,
     pub iq_txs_matched: u64,
     pub code_in_ingested: u64,
@@ -544,78 +549,113 @@ pub fn ingest_decoded_iq_tx(
     }
 
     if let Some(decoded) = decode_code_in_instruction(ix_data) {
-        let parsed_row = serde_json::from_str::<Value>(&decoded.on_chain_path).ok();
+        let (inline_data, cleaned_meta) = decoded.extract_inline_payload();
+        if !cleaned_meta.is_empty() {
+            let meta_key = format!("solana:{sig}");
+            let _ = cache.write_unless_denied(
+                CacheEntryType::Meta,
+                sig,
+                &meta_key,
+                cleaned_meta.as_bytes(),
+            );
+        }
+
+        let parsed_row = inline_data
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok());
         let kind = parsed_row
             .as_ref()
             .and_then(|v| v.get("kind"))
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
 
-        let asset = ChainAsset {
-            id: sig.to_string(),
-            chain: NetworkMode::Solana.as_str().to_string(),
-            data: decoded.on_chain_path.clone(),
-            metadata: decoded.metadata.clone(),
-            signer: writer.clone(),
-            block_time,
-            slot: Some(slot),
+        let ref_key = if inline_data.is_none() && !decoded.on_chain_path.is_empty() {
+            Some(decoded.on_chain_path.clone())
+        } else {
+            decoded.session_total_chunks.map(|n| format!("chunks:{n}"))
         };
-        if let Ok(blob) = serde_json::to_vec(&asset) {
-            let cache_key = format!("solana:{sig}");
-            let _ = cache.write_unless_denied(CacheEntryType::Data, sig, &cache_key, &blob);
-        }
 
         let _ = cache.record_ref_index_item(&RefIndexRecord {
             sig: sig.to_string(),
             network: NetworkMode::Solana.as_str().to_string(),
             writer: writer.clone(),
             table_pda: table_pda.clone(),
-            ref_key: decoded.session_total_chunks.map(|n| format!("chunks:{n}")),
-            instruction: Some(instruction_name.to_string()),
+            ref_key,
+            instruction: Some(decoded.instruction_name.to_string()),
             kind: kind.clone(),
             slot: Some(slot),
             block_time,
-            metadata_json: (!decoded.metadata.is_empty()).then_some(decoded.metadata.clone()),
+            metadata_json: (!cleaned_meta.is_empty()).then_some(cleaned_meta.clone()),
         });
 
-        if let Some(ref pda) = table_pda
-            && parsed_row.is_some()
-        {
-            let record = DurableRowRecord {
-                network: NetworkMode::Solana.as_str().to_string(),
-                dbroot: String::new(),
-                table_name: pda.clone(),
-                tx_id: sig.to_string(),
-                signer: writer,
+        if let Some(data) = inline_data {
+            let asset = ChainAsset {
+                id: sig.to_string(),
+                chain: NetworkMode::Solana.as_str().to_string(),
+                data: data.clone(),
+                metadata: cleaned_meta.clone(),
+                signer: writer.clone(),
                 block_time,
-                row_json: decoded.on_chain_path.clone(),
+                slot: Some(slot),
             };
-            let _ = cache.record_durable_row(&record, pda, &decoded.on_chain_path);
-        } else {
-            let title = if decoded.metadata.is_empty() {
-                sig.to_string()
+            if let Ok(blob) = serde_json::to_vec(&asset) {
+                let cache_key = format!("solana:{sig}");
+                let _ = cache.write_unless_denied(CacheEntryType::Data, sig, &cache_key, &blob);
+            }
+
+            if let Some(ref pda) = table_pda
+                && parsed_row.is_some()
+            {
+                let record = DurableRowRecord {
+                    network: NetworkMode::Solana.as_str().to_string(),
+                    dbroot: String::new(),
+                    table_name: pda.clone(),
+                    tx_id: sig.to_string(),
+                    signer: writer,
+                    block_time,
+                    row_json: data.clone(),
+                };
+                let _ = cache.record_durable_row(&record, pda, &data);
             } else {
-                decoded.metadata
-            };
-            let _ = cache.index_catalog_entry(
-                &format!("solana:asset:{sig}"),
-                kind.as_deref().unwrap_or("asset"),
-                NetworkMode::Solana.as_str(),
-                &title,
-                &decoded.on_chain_path,
-                sig,
-            );
+                let title = if cleaned_meta.is_empty() {
+                    sig.to_string()
+                } else {
+                    cleaned_meta
+                };
+                let _ = cache.index_catalog_entry(
+                    &format!("solana:asset:{sig}"),
+                    kind.as_deref().unwrap_or("asset"),
+                    NetworkMode::Solana.as_str(),
+                    &title,
+                    &data,
+                    sig,
+                );
+            }
         }
         return Ok(IngestTxOutcome::CodeIn);
     }
 
     if ix_data.starts_with(&POST_CHUNK_DISCRIMINATOR) {
+        let mut ref_key = None;
+        if let Some(post_chunk) = decode_post_chunk_instruction(ix_data) {
+            ref_key = Some(format!("chunk:{}", post_chunk.index));
+            if let (Some(w), Some(session_pda)) = (writer.as_deref(), table_pda.as_deref()) {
+                let _ = cache.record_session_chunk(&SessionChunkRecord {
+                    session_pda: session_pda.to_string(),
+                    writer: w.to_string(),
+                    chunk_index: post_chunk.index,
+                    chunk_text: post_chunk.chunk,
+                    tx_sig: sig.to_string(),
+                    slot: Some(slot),
+                });
+            }
+        }
         let _ = cache.record_ref_index_item(&RefIndexRecord {
             sig: sig.to_string(),
             network: NetworkMode::Solana.as_str().to_string(),
             writer,
             table_pda,
-            ref_key: None,
+            ref_key,
             instruction: Some("post_chunk".to_string()),
             kind: Some("chunk".to_string()),
             slot: Some(slot),
@@ -672,9 +712,10 @@ fn execute_r2_backfill(
         .unwrap_or_else(|| Path::new("."))
         .join("blockzilla-control");
     std::fs::create_dir_all(&bz_cache_dir).map_err(|e| format!("create blockzilla cache dir: {e}"))?;
+    let bz_cache_dir = std::fs::canonicalize(&bz_cache_dir).unwrap_or(bz_cache_dir);
 
     let mut archive = CompactV2Archive::open_epoch_url(&epoch_url, epoch, &bz_cache_dir)
-        .map_err(|e| format!("open Blockzilla archive {epoch_url}: {e}"))?;
+        .map_err(|e| format!("open Blockzilla archive {epoch_url}: {e:?}"))?;
 
     let range = archive
         .bounded_range(first_block, max_blocks_nz)
@@ -688,15 +729,21 @@ fn execute_r2_backfill(
     request.require_complete_instruction_data = false;
     request.include_instruction_accounts = true;
 
+    const CHUNK_BATCH_SIZE: usize = 512;
+    let mut first_slot: Option<u64> = None;
+    let mut last_slot: Option<u64> = None;
     let mut iq_txs_matched = 0u64;
     let mut code_in_ingested = 0u64;
     let mut post_chunk_indexed = 0u64;
     let mut skipped_failed = 0u64;
     let mut skipped_blocked_451 = 0u64;
+    let mut chunk_batch: Vec<SessionChunkRecord> = Vec::with_capacity(CHUNK_BATCH_SIZE);
 
     let receipt = archive
         .for_each_block(&request, |block| {
             let slot = block.header.slot;
+            first_slot.get_or_insert(slot);
+            last_slot = Some(slot);
             for tx in block.transaction_views() {
                 let mut matched_iq = false;
                 for ix in tx.instructions {
@@ -712,11 +759,52 @@ fn execute_r2_backfill(
                         continue;
                     };
                     let sig = bs58::encode(sig_bytes).into_string();
+
+                    // Fast batched path for verified post_chunk instructions: persists both
+                    // chunk text (for 0-RPC media/data assembly) and ref_index in one transaction.
+                    if ix.data.starts_with(&POST_CHUNK_DISCRIMINATOR)
+                        && let Some(post_chunk) = decode_post_chunk_instruction(&ix.data)
+                        && let (Some(user_key), Some(session_key)) =
+                            (ix.accounts.first(), ix.accounts.get(1))
+                        && tx.required_signers.contains(user_key)
+                    {
+                        chunk_batch.push(SessionChunkRecord {
+                            session_pda: bs58::encode(session_key).into_string(),
+                            writer: bs58::encode(user_key).into_string(),
+                            chunk_index: post_chunk.index,
+                            chunk_text: post_chunk.chunk,
+                            tx_sig: sig,
+                            slot: Some(slot),
+                        });
+                        if chunk_batch.len() >= CHUNK_BATCH_SIZE {
+                            if let Ok((stored, blocked)) =
+                                cache.record_session_chunks_batch(&chunk_batch, true)
+                            {
+                                post_chunk_indexed =
+                                    post_chunk_indexed.saturating_add(stored as u64);
+                                skipped_blocked_451 =
+                                    skipped_blocked_451.saturating_add(blocked as u64);
+                            }
+                            chunk_batch.clear();
+                        }
+                        continue;
+                    }
+
                     let writer = tx
                         .required_signers
                         .first()
                         .map(|k| bs58::encode(k).into_string());
-                    let table_pda = ix.accounts.get(1).map(|k| bs58::encode(k).into_string());
+                    let table_pda = match decode_code_in_instruction(&ix.data) {
+                        Some(ref dec) if dec.is_db_instruction() => {
+                            ix.accounts.get(7).map(|k| bs58::encode(k).into_string())
+                        }
+                        Some(_) => ix
+                            .accounts
+                            .get(4)
+                            .or_else(|| ix.accounts.get(1))
+                            .map(|k| bs58::encode(k).into_string()),
+                        None => ix.accounts.get(1).map(|k| bs58::encode(k).into_string()),
+                    };
 
                     if let Ok(outcome) = ingest_decoded_iq_tx(
                         cache,
@@ -725,7 +813,7 @@ fn execute_r2_backfill(
                         None,
                         writer,
                         table_pda,
-                        "code_in",
+                        "iq_instruction",
                         &ix.data,
                     ) {
                         match outcome {
@@ -750,9 +838,18 @@ fn execute_r2_backfill(
         })
         .map_err(|e| format!("scan Blockzilla epoch {epoch}: {e}"))?;
 
+    if !chunk_batch.is_empty()
+        && let Ok((stored, blocked)) = cache.record_session_chunks_batch(&chunk_batch, true)
+    {
+        post_chunk_indexed = post_chunk_indexed.saturating_add(stored as u64);
+        skipped_blocked_451 = skipped_blocked_451.saturating_add(blocked as u64);
+    }
+
     Ok(BackfillReport {
         epoch,
         archive_url: epoch_url,
+        first_slot,
+        last_slot,
         blocks_scanned: receipt.blocks,
         iq_txs_matched,
         code_in_ingested,
