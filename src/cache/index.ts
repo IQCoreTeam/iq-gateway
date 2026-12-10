@@ -24,9 +24,11 @@ export {
 } from "./media-disk";
 export {
   SHA256_HEX_RE,
+  ensureDedupSchema,
   normalizeSha256Hex,
   recordDedupEntry,
   lookupDedupEntry,
+  removeDedupEntriesForTx,
   getDedupStats,
   type ContentDedupEntry,
 } from "./dedup-index";

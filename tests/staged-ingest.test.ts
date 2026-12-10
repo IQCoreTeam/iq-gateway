@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { createPrivateKey, sign } from "node:crypto";
+import { createHash, createPrivateKey, sign } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -18,7 +18,14 @@ import bs58 from "bs58";
 import { Hono } from "hono";
 
 import "./helpers/cache-fixture";
-import { getDiskCache, getMediaDiskMeta } from "../src/cache";
+import {
+  formatContentDigest,
+  formatIqDigest,
+  getDiskCache,
+  getMediaDiskMeta,
+  lookupDedupEntry,
+  streamMediaToDisk,
+} from "../src/cache";
 import {
   IQLABS_PROGRAM_ID,
   POST_CHUNK_DISCRIMINATOR,
@@ -676,7 +683,8 @@ describe("Cryptographically Verified Staged Ingest (Zero getTransaction chunk re
 
     const res = await tryReadVerifiedStagedMedia(srcSig, mockRpc);
     expect(res).not.toBeNull();
-    expect(res!.rawAssembled).toBe(dataUrl);
+    expect(Array.isArray(res!.body)).toBe(true);
+    expect(res!.chunks.join("")).toBe(dataUrl);
     expect(res!.sigAddressPages).toBe(2);
     expect(res!.statusBatches).toBe(0);
     expect(getTxCalls).toEqual([srcSig]);
@@ -892,5 +900,142 @@ describe("Cryptographically Verified Staged Ingest (Zero getTransaction chunk re
     } finally {
       await rm(outsideDir, { recursive: true, force: true });
     }
+  });
+
+  test("streams multi-chunk base64 staged uploads incrementally across non-4-char-aligned seams and 64 KiB windows without chunks.join()", async () => {
+    // 100 KiB + 13 bytes -> > 136 KiB base64 (> 2x 64 KiB streaming decode windows)
+    const rawPayload = Buffer.alloc(100 * 1024 + 13);
+    for (let i = 0; i < rawPayload.length; i++) {
+      rawPayload[i] = (i * 131 + 17) & 0xff;
+    }
+    const expectedSha = createHash("sha256").update(rawPayload).digest("hex");
+    const dataUrl = `data:video/mp4;name=multi.mp4;base64,${rawPayload.toString("base64")}`;
+    const commaIdx = dataUrl.indexOf(",");
+
+    // Split across "data:", MIME, comma, empty chunk, and prime-sized non-4-char-aligned
+    // base64 seams that cross 65,536-char decode window boundaries mid-chunk.
+    const chunkStrings: string[] = [
+      dataUrl.slice(0, 2),
+      dataUrl.slice(2, 7),
+      dataUrl.slice(7, commaIdx - 2),
+      dataUrl.slice(commaIdx - 2, commaIdx + 1),
+      "",
+    ];
+    const primeSizes = [3, 7, 13, 997, 1009, 1733, 2111];
+    let pos = commaIdx + 1;
+    let step = 0;
+    while (pos < dataUrl.length) {
+      const size = primeSizes[step % primeSizes.length]!;
+      chunkStrings.push(dataUrl.slice(pos, pos + size));
+      pos += size;
+      step++;
+    }
+
+    const writer = Keypair.generate();
+    const sessionPda = Keypair.generate().publicKey;
+    const blockhash = bs58.encode(Buffer.alloc(32, 0x88));
+    const sessionDir = join(tempStageDir, sessionPda.toBase58());
+    await mkdir(sessionDir, { recursive: true });
+
+    const chunkSigs: string[] = [];
+    for (let i = 0; i < chunkStrings.length; i++) {
+      const built = buildSignedV1Tx(
+        writer,
+        [buildPostChunkIx(writer.publicKey, sessionPda, i, chunkStrings[i]!)],
+        blockhash,
+      );
+      chunkSigs.push(built.signature);
+      await writeFile(join(sessionDir, `${i}.tx`), built.raw);
+    }
+
+    const { srcSig, txResponse } = makeFinalizedSrcTxResponse(writer, sessionPda, chunkStrings.length);
+    const mockRpc: StagedIngestRpc = {
+      getTransaction: async (sig) => (sig === srcSig ? txResponse : null),
+      getSignaturesForAddress: async () =>
+        chunkSigs.map((signature) => ({ signature, err: null, confirmationStatus: "finalized" })),
+      getSignatureStatuses: async () => {
+        throw new Error("should confirm via gSFA");
+      },
+    };
+
+    const staged = await tryReadVerifiedStagedMedia(srcSig, mockRpc);
+    expect(staged).not.toBeNull();
+    expect(Array.isArray(staged!.body)).toBe(true);
+    expect(staged!.chunks.length).toBe(chunkStrings.length);
+
+    const streamed = await streamMediaToDisk(srcSig, "solana", staged!.body);
+    expect(streamed.ok).toBe(true);
+    if (streamed.ok) {
+      expect(streamed.media.mime).toBe("video/mp4");
+      expect(streamed.media.byteLength).toBe(rawPayload.length);
+      expect(streamed.media.sha256).toBe(expectedSha);
+      expect(Buffer.from(await Bun.file(streamed.media.binPath).arrayBuffer())).toEqual(rawPayload);
+    }
+
+    // Serve through GET /media/:id and verify RFC 9530 + dedup parity.
+    const app = new Hono<{ Variables: { chain: MediaChain } }>();
+    app.use("*", async (c, next) => {
+      c.set("chain", {
+        kind: "solana",
+        network: "solana",
+        readSingleRow: async () => {
+          throw new Error("should serve from streamed disk cache");
+        },
+      });
+      await next();
+    });
+    app.route("/media", mediaRouter);
+
+    const res = await app.request(`/media/${srcSig}`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Repr-Digest")).toBe(formatContentDigest(expectedSha));
+    expect(res.headers.get("Content-Digest")).toBe(formatContentDigest(expectedSha));
+    expect(res.headers.get("X-IQ-Digest")).toBe(formatIqDigest(expectedSha));
+    expect(Buffer.from(await res.arrayBuffer())).toEqual(rawPayload);
+
+    const dedup = await lookupDedupEntry(expectedSha, "solana");
+    expect(dedup?.txSig).toBe(srcSig);
+    expect(dedup?.byteLength).toBe(rawPayload.length);
+    await staged!.cleanup();
+  });
+
+  test("staged ingest preserves JSON-enveloped payload compatibility", async () => {
+    const raw = Buffer.from("json-wrapped-staged-media-bytes");
+    const envelope = JSON.stringify({ body: `data:image/png;base64,${raw.toString("base64")}` });
+    const writer = Keypair.generate();
+    const sessionPda = Keypair.generate().publicKey;
+    const blockhash = bs58.encode(Buffer.alloc(32, 0x89));
+    const sessionDir = join(tempStageDir, sessionPda.toBase58());
+    await mkdir(sessionDir, { recursive: true });
+
+    const c0 = buildSignedV1Tx(
+      writer,
+      [buildPostChunkIx(writer.publicKey, sessionPda, 0, envelope.slice(0, 15))],
+      blockhash,
+    );
+    const c1 = buildSignedV1Tx(
+      writer,
+      [buildPostChunkIx(writer.publicKey, sessionPda, 1, envelope.slice(15))],
+      blockhash,
+    );
+    await writeFile(join(sessionDir, "0.tx"), c0.raw);
+    await writeFile(join(sessionDir, "1.tx"), c1.raw);
+
+    const { srcSig, txResponse } = makeFinalizedSrcTxResponse(writer, sessionPda, 2);
+    const staged = await tryReadVerifiedStagedMedia(srcSig, {
+      getTransaction: async (sig) => (sig === srcSig ? txResponse : null),
+      getSignaturesForAddress: async () => [
+        { signature: c0.signature, err: null, confirmationStatus: "finalized" },
+        { signature: c1.signature, err: null, confirmationStatus: "finalized" },
+      ],
+      getSignatureStatuses: async () => [],
+    });
+    expect(staged).not.toBeNull();
+    const streamed = await streamMediaToDisk(srcSig, "solana", staged!.body);
+    expect(streamed.ok).toBe(true);
+    if (streamed.ok) {
+      expect(Buffer.from(await Bun.file(streamed.media.binPath).arrayBuffer())).toEqual(raw);
+    }
+    await staged!.cleanup();
   });
 });
