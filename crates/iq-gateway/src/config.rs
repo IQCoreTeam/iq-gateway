@@ -343,7 +343,10 @@ impl GatewayConfig {
         {
             cfg.site_chunk_cache_bytes = bytes;
         }
-        if let Ok(mib_str) = std::env::var("IQ_MAX_MEDIA_MIB")
+        if let Some(mib_str) = std::env::var("IQ_MAX_MEDIA_MIB")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| std::env::var("MAX_MEDIA_MIB").ok().filter(|s| !s.trim().is_empty()))
             && let Some(mib) = parse_media_mib(&mib_str)
         {
             cfg.max_media_mib = mib;

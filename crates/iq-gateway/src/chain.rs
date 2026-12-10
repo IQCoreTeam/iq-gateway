@@ -428,7 +428,9 @@ impl ChainClient {
                         }
                     }
                     res = &mut backup_fut => {
-                        if let Ok(v) = res {
+                        if let Ok(v) = res
+                            && !v.is_null()
+                        {
                             self.hedge_wins_backup.fetch_add(1, Ordering::Relaxed);
                             return Ok(v);
                         }
