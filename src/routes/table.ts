@@ -481,11 +481,21 @@ tableRouter.get("/:tablePda/rows", async (c) => {
   const tablePda = c.req.param("tablePda");
   const limit = Math.min(Number(c.req.query("limit")) || 50, 100);
   const before = c.req.query("before") || undefined;
+  const kindFilter = c.req.query("kind")?.trim() || undefined;
   const fresh = isFreshParam(c.req.query("fresh"));
 
   if (!isValidPublicKey(tablePda)) {
     return c.json({ error: "invalid table PDA" }, 400);
   }
+
+  const filterRowsPayload = (rawJson: string, cached: boolean) => {
+    const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+    if (!kindFilter) return { ...parsed, cached };
+    const rows = Array.isArray(parsed.rows)
+      ? parsed.rows.filter((r) => r && typeof r === "object" && (r as Record<string, unknown>).kind === kindFilter)
+      : [];
+    return { ...parsed, kind: kindFilter, rows, count: rows.length, cached };
+  };
 
   const key = cacheKey(tablePda, String(limit), before || "");
   const isHead = !before;
@@ -496,7 +506,8 @@ tableRouter.get("/:tablePda/rows", async (c) => {
     const mem = rowsCache.get(key);
     if (mem) {
       if (isHead) refreshHead(tablePda, key, limit, ttl);
-      return respondWithEtag(c, { ...JSON.parse(mem.json), cached: true }, etagFor(mem.json));
+      const body = filterRowsPayload(mem.json, true);
+      return respondWithEtag(c, body, etagFor(kindFilter ? JSON.stringify(body) : mem.json));
     }
 
     // Disk cache hit - promote to memory, then serve.
@@ -509,14 +520,16 @@ tableRouter.get("/:tablePda/rows", async (c) => {
         // A client polling at or past the memory TTL only ever lands here, so
         // the promoted page must catch up too or it never sees a new row.
         if (isHead) refreshHead(tablePda, key, limit, ttl);
-        return respondWithEtag(c, { ...JSON.parse(entry.json), cached: true }, etagFor(entry.json));
+        const body = filterRowsPayload(entry.json, true);
+        return respondWithEtag(c, body, etagFor(kindFilter ? JSON.stringify(body) : entry.json));
       }
     }
   }
 
   try {
     const entry = await deduped(inflight, rowsInflightKey("fetch", key), () => fetchRowsCold(tablePda, key, limit, before, ttl));
-    return respondWithEtag(c, { ...JSON.parse(entry.json), cached: false }, etagFor(entry.json));
+    const body = filterRowsPayload(entry.json, false);
+    return respondWithEtag(c, body, etagFor(kindFilter ? JSON.stringify(body) : entry.json));
   } catch (e) {
     const message = e instanceof Error ? e.message : "unknown error";
     if (message.includes("not found") || message.includes("Invalid public key")) {
@@ -535,7 +548,8 @@ tableRouter.get("/:tablePda/rows", async (c) => {
       if (entry) {
         rowsCache.set(key, entry, ttl);
         console.warn(`[table] RPC failed for ${tablePda}, serving stale cache`);
-        return respondWithEtag(c, { ...JSON.parse(entry.json), cached: true }, etagFor(entry.json));
+        const body = filterRowsPayload(entry.json, true);
+        return respondWithEtag(c, body, etagFor(kindFilter ? JSON.stringify(body) : entry.json));
       }
     }
     console.error(`[table] failed to read ${tablePda}:`, message);

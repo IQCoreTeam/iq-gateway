@@ -16,4 +16,6 @@ export { dbrootsRouter } from "./dbroots";
 export { searchRouter } from "./search";
 export { tpuRouter } from "./tpu";
 export { dedupRouter } from "./dedup";
+export { queryRouter } from "./query";
+export { setupRouter } from "./setup";
 export { adminRouter, isAdminEnabled, checkAdminAuth } from "./admin";

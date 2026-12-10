@@ -21,6 +21,8 @@ import {
   type StagedMediaResult,
 } from "./staged-ingest";
 import { decodeCompactDataUrlPayload } from "../../media-encoding";
+import { getSigSlot, recordRefIndexItem } from "../../cache/ref-index";
+import { tryBlockzillaGetBlockAsset } from "./blockzilla-getblock";
 import { isSolanaId } from "../../utils";
 import { evaluateReadOutcome } from "../../verified/chain";
 
@@ -120,6 +122,29 @@ function isTxFailed(tx: any): boolean {
 }
 
 export async function readAsset(txSig: string) {
+  const slotHint = await getSigSlot(txSig).catch(() => null);
+  if (slotHint !== null) {
+    const bz = await tryBlockzillaGetBlockAsset(slotHint, txSig);
+    if (bz) {
+      let parsedKind: string | null = null;
+      try {
+        const obj = JSON.parse(bz.data);
+        if (obj && typeof obj === "object" && typeof obj.kind === "string") parsedKind = obj.kind;
+      } catch {}
+      void recordRefIndexItem({
+        sig: txSig,
+        network: "solana",
+        writer: bz.signer ?? null,
+        instruction: "code_in",
+        kind: parsedKind,
+        slot: bz.slot,
+        blockTime: bz.blockTime,
+        metadataJson: bz.metadata || null,
+      }).catch(() => {});
+      return bz;
+    }
+  }
+
   const tx = await withRetry((conn) =>
     conn.getTransaction(txSig, { maxSupportedTransactionVersion: 1 }),
   );
@@ -144,6 +169,24 @@ export async function readAsset(txSig: string) {
     isVersionedV0: tx.version === 0,
     altLookupsProvided: Boolean(tx.meta?.loadedAddresses) || tx.version !== 0,
   });
+
+  let parsedKind: string | null = null;
+  if (typeof result.data === "string") {
+    try {
+      const obj = JSON.parse(result.data);
+      if (obj && typeof obj === "object" && typeof obj.kind === "string") parsedKind = obj.kind;
+    } catch {}
+  }
+  void recordRefIndexItem({
+    sig: txSig,
+    network: "solana",
+    writer: signer ?? null,
+    instruction: "code_in",
+    kind: parsedKind,
+    slot: tx.slot,
+    blockTime: tx.blockTime ?? null,
+    metadataJson: result.metadata || null,
+  }).catch(() => {});
 
   return {
     ...result,

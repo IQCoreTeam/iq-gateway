@@ -662,6 +662,22 @@ export const openapiSpec = {
         },
       },
     },
+    "/v1/query": {
+      post: {
+        tags: ["system"],
+        summary: "Structured SQLite query over indexed inscriptions (writers, tables, kinds, slotRange)",
+        responses: { 200: { description: "`{ items, count, nextCursor, tookMs }`" }, 400: { description: "Invalid query body" } },
+      },
+    },
+    "/v1/query/stats": {
+      get: { tags: ["system"], summary: "Counts of ref_index and sig_slots records", responses: { 200: { description: "Query index stats" } } },
+    },
+    "/setup": {
+      get: { tags: ["system"], summary: "Interactive self-host setup wizard (VPS, Akash, Docker, Fly.io, Local)", responses: { 200: { description: "HTML wizard" } } },
+    },
+    "/setup/SKILL.md": {
+      get: { tags: ["system"], summary: "Agent-agnostic self-host setup SKILL.md", responses: { 200: { description: "Markdown skill" } } },
+    },
     "/health": {
       get: { tags: ["system"], summary: "Health + cache + RPC metrics", responses: { 200: { description: "ok" } } },
     },

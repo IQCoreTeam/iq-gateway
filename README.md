@@ -1,6 +1,8 @@
-# IQ Gateway
+# IQ Gateway v2 (Bun/TS + Vibestack v0.3.5)
 
-A read-only HTTP cache for IQ Labs on-chain data. Fetches from the blockchain and serves it over HTTP with multi-tier caching. Anyone can run their own gateway.
+A formally verified (**221/221 Dafny proofs**), multi-chain HTTP cache for IQ Labs on-chain data. Fetches from Solana and EVM chains and serves content over HTTP with multi-tier SQLite WAL + FTS5 caching, **PR `#40` chunked `/site` streaming (`HTTP 206`/`416`)**, **`_site.json` policy**, **stream-to-disk media + HLS + composite `(sha256, network)` `/dedup/:sha256`**, **Verified Staged Ingest + `/tpu/blast` proxy**, **Blockzilla `getBlock` cold-miss fallback + `POST /v1/query`**, and an interactive **Self-Host Setup Wizard (`/setup`) + copy-paste Agent Skill (`/setup/SKILL.md`, [docs/SETUP_SKILL.md](docs/SETUP_SKILL.md))**. Anyone can run their own gateway.
+
+> **Looking for the single-binary native Rust edition with embedded QUIC TPU + direct Blockzilla 0-RPC R2 archive backfill?** See the `vibestack-rust` branch (`iq-gateway-vibestack-rust`).
 
 **One codebase, every chain.** By default one process serves Solana plus every
 configured EVM network at once, with the chain picked per request. `IQ_CHAIN`

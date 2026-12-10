@@ -129,6 +129,8 @@ if (MODE === "evm") {
   app.route("/dbroots", r.dbrootsRouter);
   app.route("/search", searchRouter);
   app.route("/dedup", dedupRouter);
+  app.route("/setup", (await import("./routes/setup")).setupRouter);
+  app.route("/v1", (await import("./routes/query")).queryRouter);
   if (isAdminEnabled()) {
     app.route("/admin", adminRouter);
     console.log("[admin] /admin routes enabled (ADMIN_TOKEN set)");
@@ -217,9 +219,16 @@ if (MODE === "evm") {
   const { getMaxMediaMib } = await import("./cache/media-disk");
   const { getPrewarmStats } = await import("./routes/media");
   const { isTpuRelayConfigured } = await import("./routes/tpu");
+  const { setupRouter } = await import("./routes/setup");
+  const { queryRouter } = await import("./routes/query");
+  const { verifiedObjectDiskCache } = await import("./cache/verified-objects");
+  const { getBlockzillaStats } = await import("./chain/solana/blockzilla-getblock");
+  const { getQueryIndexStats } = await import("./cache/ref-index");
   app.route("/cache", cacheRouter);
   app.route("/search", searchRouter);
   app.route("/dedup", dedupRouter);
+  app.route("/setup", setupRouter);
+  app.route("/v1", queryRouter);
   if (isAdminEnabled()) {
     app.route("/admin", adminRouter);
     console.log("[admin] /admin routes enabled (ADMIN_TOKEN set)");
@@ -228,9 +237,10 @@ if (MODE === "evm") {
 
   app.get("/health", async (c) => {
     const { getStats } = await import("./cache/store");
-    const [disk, dedup] = await Promise.all([
+    const [disk, dedup, queryIndex] = await Promise.all([
       getStats().catch(() => null),
       getDedupStats().catch(() => ({ entries: 0, totalBytes: 0 })),
+      getQueryIndexStats().catch(() => ({ totalItems: 0, sigSlotsCount: 0, distinctWriters: 0, distinctTables: 0 })),
     ]);
     return c.json({
       status: "ok",
@@ -240,6 +250,8 @@ if (MODE === "evm") {
       rpcPool: getSolanaRpcPool().getMetrics(),
       stagedIngest: getStagedIngestStats(),
       tpuRelay: { configured: isTpuRelayConfigured() },
+      chunkedSite: verifiedObjectDiskCache.stats(),
+      blockzilla: { getBlock: getBlockzillaStats(), queryIndex },
       media: { maxMediaMib: getMaxMediaMib(), prewarm: getPrewarmStats() },
       dedup,
       cache: disk ? { entries: disk.entryCount, totalSize: disk.totalSize } : null,
@@ -398,6 +410,8 @@ async function bootSolana(target: Hono<any>): Promise<void> {
     const { searchRouter } = await import("./routes/search");
     target.route("/cache", r.cacheRouter);
     target.route("/search", searchRouter);
+    target.route("/setup", r.setupRouter);
+    target.route("/v1", r.queryRouter);
     if (r.isAdminEnabled()) {
       target.route("/admin", r.adminRouter);
       console.log("[admin] /admin routes enabled (ADMIN_TOKEN set)");
@@ -457,6 +471,8 @@ async function mountSolSiteMiddleware(target: Hono<any>): Promise<void> {
     const response = await serveManifestPath({
       manifestSig: sig,
       filePath,
+      method: c.req.method,
+      origin: c.req.header("origin") ?? null,
       spaFallback: true,
       ifNoneMatch: c.req.header("If-None-Match") ?? null,
       range: c.req.header("Range") ?? null,

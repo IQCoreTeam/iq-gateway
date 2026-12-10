@@ -23,6 +23,7 @@ export const RESERVED_GATEWAY_PATHS = [
   "/admin",
   "/openapi.json",
   "/docs",
+  "/setup",
   "/health",
   "/version",
   "/metrics",
@@ -31,6 +32,7 @@ export const RESERVED_GATEWAY_PATHS = [
   "/cache",
   "/tpu",
   "/dedup",
+  "/v1",
 ] as const;
 
 /** Normalize a request path (percent-decode safely, fold backslashes and

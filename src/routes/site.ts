@@ -7,6 +7,7 @@
 //   - HTTP 451 moderation + writeUnlessDenied race-free cache guard
 //   - Origin sandboxing (SITE_SANDBOX_DOMAIN -> 302 to https://<base32>.<sandbox>/site/<sig>/...)
 
+import { createHash } from "node:crypto";
 import { Hono } from "hono";
 import { readAsset, decodeAssetData } from "../chain/solana";
 import { MemoryCache, TTL, getDiskCache, setDiskCache, deduped } from "../cache";
@@ -21,8 +22,25 @@ import { evaluateSiteSandbox, applySandboxHeaders, sandboxRedirectResponse } fro
 import { buildVerifiabilityHeaders, etagMatches, sha256Hex } from "../http-verifiability";
 import { isValidSolanaSignature } from "../utils";
 import { evaluateSiteFileResponse } from "../verified/sites";
+import { verifiedObjectDiskCache } from "../cache/verified-objects";
+import {
+  parseChunkedSiteFile,
+  SiteChunkError,
+  SiteChunkStore,
+  type ChunkedSiteFile,
+} from "../site-chunked-file";
+import { applySitePolicyHeaders, parseSitePolicy, type SitePolicy } from "../site-policy";
 
 export const siteRouter = new Hono();
+
+const siteChunkStore = new SiteChunkStore(
+  async (id) => {
+    const res = await withBoundedSiteRead(() => readAsset(id));
+    return { data: res.data ?? null };
+  },
+  verifiedObjectDiskCache,
+  async (id) => Boolean(await getBlockedContent(id)),
+);
 
 const manifestCache = new MemoryCache<string>(200, 8 * 1024 * 1024);
 const fileCache = new MemoryCache<Buffer>(500, 64 * 1024 * 1024);
@@ -69,6 +87,7 @@ export interface Manifest {
   indexPath: string;
   files: Record<string, string>; // path -> txId (preserved for backwards compat)
   fileMeta?: Record<string, ManifestFileEntry>;
+  chunkedFiles?: Record<string, ChunkedSiteFile>;
   fallbackId?: string;
   redirects?: Record<string, ManifestRedirect>;
   headers?: Record<string, Record<string, string>>;
@@ -102,6 +121,7 @@ function sanitizeHeaderValue(name: string, rawVal: string): string | null {
 export function parseManifest(raw: Record<string, unknown>): Manifest {
   const files: Record<string, string> = {};
   const fileMeta: Record<string, ManifestFileEntry> = {};
+  const chunkedFiles: Record<string, ChunkedSiteFile> = {};
   let indexPath = "index.html";
 
   const rawVersion = typeof raw.version === "string" ? raw.version.trim() : "";
@@ -115,10 +135,19 @@ export function parseManifest(raw: Record<string, unknown>): Manifest {
   let hasSha256 = false;
 
   if (raw.paths && typeof raw.paths === "object") {
-    const paths = raw.paths as Record<string, { id?: string; sha256?: string; contentType?: string }>;
+    const paths = raw.paths as Record<string, { id?: string; sha256?: string; contentType?: string; chunked?: unknown }>;
     for (const [rawPath, entry] of Object.entries(paths)) {
-      if (!entry || typeof entry !== "object" || typeof entry.id !== "string" || !entry.id) continue;
+      if (!entry || typeof entry !== "object") continue;
       const p = normalizeManifestKey(rawPath);
+      if (entry.chunked !== undefined) {
+        const parsedChunked = parseChunkedSiteFile(entry.chunked);
+        if (parsedChunked) {
+          chunkedFiles[p] = parsedChunked;
+          files[p] = parsedChunked.index.id;
+          continue;
+        }
+      }
+      if (typeof entry.id !== "string" || !entry.id) continue;
       files[p] = entry.id;
       const meta: ManifestFileEntry = { id: entry.id };
       if (typeof entry.sha256 === "string" && entry.sha256.trim()) {
@@ -148,6 +177,9 @@ export function parseManifest(raw: Record<string, unknown>): Manifest {
   const manifest: Manifest = { version, indexPath, files };
   if (version === 2) {
     manifest.fileMeta = fileMeta;
+  }
+  if (Object.keys(chunkedFiles).length > 0) {
+    manifest.chunkedFiles = chunkedFiles;
   }
 
   if (raw.fallback && typeof raw.fallback === "object") {
@@ -462,13 +494,15 @@ function isSafeRedirectLocation(to: string, currentPath: string): boolean {
 export async function serveManifestPath(input: {
   manifestSig: string;
   filePath: string;
+  method?: string;
+  origin?: string | null;
   indexPath?: string;
   spaFallback?: boolean;
   ifNoneMatch?: string | null;
   range?: string | null;
   resolvedTtlSeconds?: number | null;
 }): Promise<Response> {
-  const { manifestSig, filePath, indexPath, spaFallback, ifNoneMatch, range, resolvedTtlSeconds } = input;
+  const { manifestSig, filePath, method = "GET", origin, indexPath, spaFallback, ifNoneMatch, range, resolvedTtlSeconds } = input;
 
   // Check HTTP 451 moderation BEFORE fetching manifest.
   const blockedManifest = await getBlockedContent(manifestSig);
@@ -513,6 +547,15 @@ export async function serveManifestPath(input: {
       ? { ...manifest, indexPath: effectiveIndex }
       : manifest;
 
+  let sitePolicy: SitePolicy | null = null;
+  const policyTxId = resolveFile(lookupManifest, "_site.json");
+  if (policyTxId && !manifest.chunkedFiles?.["_site.json"]) {
+    try {
+      const policyBuf = await fetchFile(policyTxId);
+      sitePolicy = parseSitePolicy(policyBuf);
+    } catch {}
+  }
+
   const directTxId = resolveFile(lookupManifest, filePath);
   let targetTxId: string | null = directTxId;
   let servePath: string;
@@ -527,6 +570,13 @@ export async function serveManifestPath(input: {
     const entryMeta = manifest.fileMeta?.[servePath];
     expectedSha256 = entryMeta?.sha256;
     contentTypeOverride = entryMeta?.contentType;
+  } else if (sitePolicy && sitePolicy.spaFallback !== undefined) {
+    if (sitePolicy.spaFallback === false) {
+      return new Response("not found", { status: 404, headers: { "Content-Type": "text/plain" } });
+    }
+    const targetPath = typeof sitePolicy.spaFallback === "string" ? sitePolicy.spaFallback : effectiveIndex;
+    targetTxId = resolveFile(lookupManifest, targetPath);
+    servePath = targetPath;
   } else if (manifest.version === 2) {
     // Manifest v2: strict 404 unless fallback.id is explicitly declared.
     if (manifest.fallbackId) {
@@ -559,6 +609,68 @@ export async function serveManifestPath(input: {
   // Check HTTP 451 moderation on the resolved asset file ID too!
   const blockedFile = await getBlockedContent(targetTxId);
   if (blockedFile) return blockedContentResponse(blockedFile);
+
+  // PR #40 Verified Chunked /site File Streaming (HEAD / GET / 206 / 416 / 422)
+  const chunkedEntry = manifest.chunkedFiles?.[servePath];
+  if (chunkedEntry) {
+    const mime = getMimeType(servePath);
+    const parsed = range ? parseRange(range, chunkedEntry.bytes) : null;
+    if (range && !parsed) {
+      return new Response(null, {
+        status: 416,
+        headers: {
+          "Content-Range": `bytes */${chunkedEntry.bytes}`,
+          "Accept-Ranges": "bytes",
+          "Cache-Control": "no-store",
+          "Access-Control-Allow-Origin": "*",
+          "X-Content-Type-Options": "nosniff",
+        },
+      });
+    }
+    if (method === "HEAD") {
+      const hdrs = new Headers({
+        "Content-Type": mime,
+        "Content-Length": String(chunkedEntry.bytes),
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "public, max-age=31536000, immutable",
+        "Access-Control-Allow-Origin": "*",
+        "X-Content-Type-Options": "nosniff",
+        "X-IQ-Verified": "true",
+        "X-IQ-Resolved-Id": chunkedEntry.index.id,
+      });
+      if (sitePolicy) applySitePolicyHeaders(hdrs, sitePolicy, origin, false);
+      return new Response(null, { status: 200, headers: hdrs });
+    }
+    const start = parsed ? parsed.start : 0;
+    const end = parsed ? parsed.end : chunkedEntry.bytes - 1;
+    try {
+      const payload = await siteChunkStore.readRange(chunkedEntry, start, end);
+      const isPartial = Boolean(parsed);
+      const digestB64 = createHash("sha256").update(payload).digest("base64");
+      const hdrs = new Headers({
+        "Content-Type": mime,
+        "Content-Length": String(payload.length),
+        "Accept-Ranges": "bytes",
+        "Content-Digest": `sha-256=:${digestB64}:`,
+        ...(isPartial ? { "Content-Range": `bytes ${start}-${end}/${chunkedEntry.bytes}` } : { "Repr-Digest": `sha-256=:${digestB64}:` }),
+        "Cache-Control": "public, max-age=31536000, immutable",
+        "Access-Control-Allow-Origin": "*",
+        "X-Content-Type-Options": "nosniff",
+        "X-IQ-Verified": "true",
+        "X-IQ-Resolved-Id": chunkedEntry.index.id,
+      });
+      if (sitePolicy) applySitePolicyHeaders(hdrs, sitePolicy, origin, false);
+      return new Response(new Uint8Array(payload), { status: isPartial ? 206 : 200, headers: hdrs });
+    } catch (e) {
+      if (e instanceof SiteChunkError) {
+        return new Response(JSON.stringify({ error: e.message }), {
+          status: e.status,
+          headers: { "Content-Type": "application/json; charset=UTF-8", "Cache-Control": "no-store" },
+        });
+      }
+      return new Response(`chunk error: ${e instanceof Error ? e.message : "unknown"}`, { status: 500 });
+    }
+  }
 
   let buf: Buffer;
   try {
@@ -607,6 +719,16 @@ export async function serveManifestPath(input: {
     resolvedTtlSeconds,
   });
 
+  if (sitePolicy) {
+    const isSvg = (res.headers.get("Content-Type") || "").includes("image/svg+xml");
+    applySitePolicyHeaders(res.headers, sitePolicy, origin, isSvg);
+  }
+
+  if (method === "HEAD" && res.status === 200) {
+    res.headers.set("Content-Length", String(buf.length));
+    return new Response(null, { status: 200, headers: res.headers });
+  }
+
   if (res.status === 200) {
     const etag = res.headers.get("ETag");
     if (etag && etagMatches(ifNoneMatch, etag)) {
@@ -640,7 +762,7 @@ siteRouter.get("/:sig/manifest", async (c) => {
   }
 });
 
-siteRouter.get("/:sig{.+}", async (c) => {
+siteRouter.on(["GET", "HEAD"], "/:sig{.+}", async (c) => {
   const raw = c.req.param("sig");
   const slashIdx = raw.indexOf("/");
   const manifestSig = slashIdx > 0 ? raw.slice(0, slashIdx) : raw;
@@ -680,6 +802,8 @@ siteRouter.get("/:sig{.+}", async (c) => {
   let response = await serveManifestPath({
     manifestSig,
     filePath,
+    method: c.req.method,
+    origin: c.req.header("origin") ?? null,
     spaFallback: true,
     ifNoneMatch: c.req.header("If-None-Match") ?? null,
     range: c.req.header("Range") ?? null,

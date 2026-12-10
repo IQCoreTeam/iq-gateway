@@ -47,9 +47,15 @@ const HTML = `<!doctype html>
     margin: 0 0 8px;
     overflow-x: auto;
   }
-  .meta { color: var(--fg-faint); font-size: 12px; margin-bottom: 28px; }
+  .meta { color: var(--fg-faint); font-size: 12px; margin-bottom: 24px; }
   .meta a { color: var(--green); text-decoration: none; }
   .meta a:hover { text-decoration: underline; }
+  .cta-box { border: 1px solid var(--green); background: var(--bg-alt); padding: 14px 16px; margin: 16px 0 24px; max-width: 720px; }
+  .cta-box h3 { margin: 0 0 6px; color: var(--green); font-size: 13px; text-transform: uppercase; letter-spacing: 0.08em; }
+  .cta-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; }
+  .btn { display: inline-block; border: 1px solid var(--green); background: transparent; color: var(--green); font: inherit; font-size: 12px; padding: 5px 10px; cursor: pointer; text-decoration: none; }
+  .btn:hover { background: var(--green); color: #000; }
+  .btn.primary { background: var(--green); color: #000; font-weight: 700; }
 
   h2 {
     margin: 36px 0 8px;
@@ -135,12 +141,25 @@ const HTML = `<!doctype html>
                                                     |___/ </pre>
 
 <div class="meta">
-  read-only http cache for IQ on-chain content — Solana + EVM
+  verified http cache for IQ on-chain content — Solana + EVM (v2 · 221 Dafny proofs)
   &middot; <span id="ver">loading…</span>
+  &middot; <a href="/setup">/setup (wizard)</a>
+  &middot; <a href="/setup/SKILL.md">/setup/SKILL.md</a>
   &middot; <a href="/docs">/docs</a>
   &middot; <a href="/openapi.json">/openapi.json</a>
   &middot; <a href="/health">/health</a>
+  &middot; <a href="/metrics">/metrics</a>
   &middot; <a href="https://github.com/IQCoreTeam/iq-gateway">github</a>
+</div>
+
+<div class="cta-box">
+  <h3>$ self-host your own iq gateway v2 anywhere</h3>
+  <p style="margin:0;">Supports VPS (Ubuntu + Caddy), Akash Network (Manifest v2 + SDL), Docker Compose, Fly.io, Blockzilla 0-RPC R2 backfill, PR #40 chunked <code>/site</code> streaming, and embedded/sidecar QUIC TPU.</p>
+  <div class="cta-actions">
+    <a class="btn primary" href="/setup">Open Self-Host Setup Wizard &rarr;</a>
+    <a class="btn" href="/setup/SKILL.md">Copy-Paste SKILL.md</a>
+    <button class="btn" id="copy-agent-btn" type="button">Copy AI Agent Prompt</button>
+  </div>
 </div>
 
 <h2><span class="num">$</span> what this is</h2>
@@ -184,7 +203,12 @@ const HTML = `<!doctype html>
 <div class="ep"><code>GET /sns/{domain}</code><span class="desc">resolve sns → 302 to /site/&lt;sig&gt;/</span></div>
 <div class="ep"><code>GET /sns/{domain}/{path}</code><span class="desc">drill into a specific file</span></div>
 <div class="ep"><code>GET /site/{sig}</code><span class="desc">serve the manifest's index</span></div>
-<div class="ep"><code>GET /site/{sig}/{path}</code><span class="desc">serve a file from the manifest</span></div>
+<div class="ep"><code>GET /site/{sig}/{path}</code><span class="desc">Manifest v1/v2 + PR #40 chunked streaming (HTTP 206/416) + _site.json policy</span></div>
+<div class="ep"><code>GET /media/{id}</code><span class="desc">stream-to-disk media (base64/z85/base128), HTTP 206, passive HLS (.m3u8/.ts)</span></div>
+<div class="ep"><code>GET /dedup/{sha256}</code><span class="desc">per-network SHA-256 content dedup lookup (451-safe)</span></div>
+<div class="ep"><code>POST /tpu/blast · GET /tpu/health</code><span class="desc">opt-in QUIC TPU blast proxy + verified staged ingest (0 chunk reads)</span></div>
+<div class="ep"><code>POST /v1/query · GET /v1/query/stats</code><span class="desc">structured SQLite query index + Blockzilla getBlock cold-miss fallback</span></div>
+<div class="ep"><code>GET /setup · GET /setup/SKILL.md</code><span class="desc">interactive self-host generator + agent-agnostic setup skill</span></div>
 <div class="ep"><code>GET /meta/{sig}.json</code><span class="desc">metaplex-compatible json metadata</span></div>
 <div class="ep"><code>GET /token-meta/{sig}</code><span class="desc">inscribed code-in body, verbatim (token uri)</span></div>
 <div class="ep"><code>GET /img/{sig}.png</code><span class="desc">raw image bytes</span></div>
@@ -275,6 +299,19 @@ bun run dev</div>
   // template the gateway origin into the example blocks
   const origin = location.origin;
   document.body.innerHTML = document.body.innerHTML.replaceAll('${"${0}"}', origin);
+  const copyBtn = document.getElementById('copy-agent-btn');
+  if (copyBtn) {
+    copyBtn.addEventListener('click', async () => {
+      const prompt = 'Read ' + origin + '/setup/SKILL.md and walk me step-by-step through deploying and verifying my own IQ Gateway v2.';
+      try {
+        await navigator.clipboard.writeText(prompt);
+        copyBtn.textContent = 'Copied Agent Prompt!';
+        setTimeout(() => { copyBtn.textContent = 'Copy AI Agent Prompt'; }, 1800);
+      } catch {
+        window.prompt('Copy prompt:', prompt);
+      }
+    });
+  }
 })();
 </script>
 

@@ -13,6 +13,9 @@ import { getSolanaRpcPool } from "../chain/solana/rpc-pool";
 import { getRpcMetrics as getEvmRpcMetrics, NETWORK as EVM_DEFAULT_NETWORK } from "../chain/evm";
 import { getPrewarmStats } from "./media";
 import { isTpuRelayConfigured } from "./tpu";
+import { verifiedObjectDiskCache } from "../cache/verified-objects";
+import { getBlockzillaStats } from "../chain/solana/blockzilla-getblock";
+import { getQueryIndexStats } from "../cache/ref-index";
 import { rowsCache, indexCache, sliceCache, inflight } from "./table";
 import {
   rowsCache as evmRowsCache,
@@ -37,9 +40,10 @@ function formatBytes(bytes: number): string {
 }
 
 healthRouter.get("/health", async (c) => {
-  const [diskStats, dedupStats] = await Promise.all([
+  const [diskStats, dedupStats, queryIndex] = await Promise.all([
     getStats(),
     getDedupStats().catch(() => ({ entries: 0, totalBytes: 0 })),
+    getQueryIndexStats().catch(() => ({ totalItems: 0, sigSlotsCount: 0, distinctWriters: 0, distinctTables: 0 })),
   ]);
   const chain = c.get("chain");
   const isEvm = chain?.kind === "evm";
@@ -52,6 +56,8 @@ healthRouter.get("/health", async (c) => {
     rpcPool: isEvm ? undefined : getSolanaRpcPool().getMetrics(),
     stagedIngest: isEvm ? undefined : getStagedIngestStats(),
     tpuRelay: isEvm ? undefined : { configured: isTpuRelayConfigured() },
+    chunkedSite: isEvm ? undefined : verifiedObjectDiskCache.stats(),
+    blockzilla: isEvm ? undefined : { getBlock: getBlockzillaStats(), queryIndex },
     media: { maxMediaMib: getMaxMediaMib(), prewarm: getPrewarmStats() },
     dedup: dedupStats,
     sse: sseHub.stats(),
