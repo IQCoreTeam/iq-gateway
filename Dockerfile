@@ -14,8 +14,13 @@ COPY Cargo.toml Cargo.lock ./
 COPY gen ./gen
 COPY crates ./crates
 
+ARG TARGETARCH
 ARG CARGO_FEATURES=blockzilla-r2
-RUN cargo build --release -p iq-gateway --features "${CARGO_FEATURES}"
+RUN case "${TARGETARCH}" in \
+      amd64) export RUSTFLAGS="-C target-feature=+aes,+sse2" ;; \
+      arm64) export RUSTFLAGS="-C target-feature=+aes,+neon" ;; \
+    esac && \
+    cargo build --release -p iq-gateway --features "${CARGO_FEATURES}"
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
