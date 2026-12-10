@@ -4,7 +4,7 @@
 >
 > **Stack:** Builds cleanly on `feat/verified-staged-ingest` (which stacks on `feat/notify-media-prewarm` PR #48, `603dfa4`). Also hardens `staged-ingest.ts` with an explicit `lstat(sessionDir)` symlink check and shared `isValidPublicKey` / `cacheBaseDir` helpers.
 >
-> **Status:** Implemented, unit-tested (`196/196`), typechecked, built, and staged locally on `feat/stream-to-disk-and-dedup`. Zero breaking changes to existing `/media/:id` callers or legacy `.json` disk cache entries.
+> **Status:** Implemented, unit-tested (`200/200`), typechecked, built, and staged locally on `feat/stream-to-disk-and-dedup`. Zero breaking changes to existing `/media/:id` callers, legacy `.json` disk cache entries, or legacy single-column `content_dedup` SQLite databases.
 
 ---
 
@@ -24,10 +24,10 @@ This branch replaces in-memory media decoding with a constant-memory 64 KiB disk
 
 ```mermaid
 flowchart LR
-    IN["Verified Row or Staged Payload\ndata:{mime};base64,..."] --> HDR["Prefix Header Check\nFirst 4096 chars only\nMIME allowlist + IQ_MAX_MEDIA_MIB"]
-    HDR -->|"64 KiB ASCII window\nB64_LUT strict check"| DEC["48 KiB Reusable Output Buffer\nIncremental SHA-256 Hasher\n0.00 MiB JS heap delta"]
+    IN["Verified Row or Staged Chunks\ndata:{mime};base64,..."] --> HDR["Prefix Header Check\nFirst 4096 chars across chunks\nMIME allowlist + IQ_MAX_MEDIA_MIB"]
+    HDR -->|"64 KiB aligned window\nB64_LUT strict check"| DEC["48 KiB Reusable Output Buffer\nIncremental SHA-256 Hasher\n0.00 MiB JS heap delta"]
     DEC -->|"Atomic .tmp -> rename"| DISK["Disk Cache\n{hash}.bin + {hash}.meta.json\nSQLite cache_entries"]
-    DEC -->|"INSERT OR IGNORE\n(sha256, tx_sig)"| DEDUP["SQLite content_dedup\nGET /dedup/:sha256"]
+    DEC -->|"INSERT OR IGNORE\n(sha256, network)"| DEDUP["SQLite content_dedup\nGET /dedup/:sha256"]
     DISK -->|"<= 8 MiB"| RAM["RAM mediaCache LRU (16)\nSubarray slice"]
     DISK -->|"> 8 MiB\nZero-copy fd"| ZC["Bun.file(binPath).slice()\nHTTP 200 / 206 / 416\nRFC 9530 Repr-Digest"]
 ```
@@ -93,24 +93,27 @@ Table created idempotently inside `CACHE_DIR/cache.db`:
 
 ```sql
 CREATE TABLE IF NOT EXISTS content_dedup (
-  sha256 TEXT PRIMARY KEY,
+  sha256 TEXT NOT NULL,
   network TEXT NOT NULL,
   tx_sig TEXT NOT NULL,
   mime TEXT NOT NULL,
   byte_length INTEGER NOT NULL,
-  indexed_at INTEGER NOT NULL
+  indexed_at INTEGER NOT NULL,
+  PRIMARY KEY (sha256, network)
 );
 CREATE INDEX IF NOT EXISTS idx_content_dedup_network ON content_dedup(network);
+CREATE INDEX IF NOT EXISTS idx_content_dedup_tx_sig ON content_dedup(tx_sig);
 ```
 
-- **Population:** `streamMediaToDisk()` and `readMediaDiskEntry()` call `recordDedupEntry()` using `INSERT OR IGNORE`, so only chain-verified or cryptographically staged-verified media populates the index and the first canonical `tx_sig` stays immutable across duplicate uploads.
+- **Schema migration:** `ensureDedupSchema()` detects legacy single-column `sha256 TEXT PRIMARY KEY` tables via `PRAGMA table_info(content_dedup)` and migrates them atomically inside `BEGIN IMMEDIATE ... COMMIT` to composite `PRIMARY KEY (sha256, network)`, preserving all existing rows (defaulting empty network values to `solana`) and recreating both indexes.
+- **Population:** `streamMediaToDisk()` and `readMediaDiskEntry()` call `recordDedupEntry()` using `INSERT OR IGNORE`, so only chain-verified or cryptographically staged-verified media populates the index and the first canonical `tx_sig` per `(sha256, network)` stays immutable across duplicate uploads.
 - **HTTP route (`src/routes/dedup.ts`):** Mounted at `/dedup`, reserved in `src/site-hosts.ts` (`/dedup`), and documented in `src/openapi.ts`.
   - `GET /dedup/:sha256` (optional `?network=<name>`):
     - `400 Bad Request` (`Cache-Control: no-store`) if `:sha256` is not 64 hex chars.
     - `404 Not Found` (`{ "found": false }`, `Cache-Control: no-store`) on cache miss.
-    - `200 OK` (`Cache-Control: public, max-age=31536000, immutable`) returning `{ found: true, txSig, mime, byteLength, sha256, network, indexedAt }`.
+    - `200 OK` (`Cache-Control: public, max-age=31536000, immutable`) returning `{ found: true, txSig, mime, byteLength, sha256, network, indexedAt }` (deterministic `ORDER BY indexed_at ASC, network ASC` when `?network=` is omitted).
 - **Observability:** `GET /health` exposes `dedup: { entries, totalBytes }`.
-- **HTTP 451 takedown purge contract:** Because `origin/main` does not yet include the HTTP 451 moderation layer, any 451 takedown integration purges blocked media by transaction signature (`DELETE FROM content_dedup WHERE tx_sig = ?`) and suppresses blocked `tx_sig` hits on `GET /dedup/:sha256`. That purge hook is already wired end-to-end in `vibestack-next` (`registerModerationPurgeHook` + `getBlockedContent`) and `vibestack-rust` (`DELETE FROM content_dedup WHERE tx_sig = ?1`).
+- **HTTP 451 takedown purge contract:** `removeDedupEntriesForTx(txSig)` deletes blocked rows by transaction signature (exact match for Solana base58, case-insensitive `LOWER(tx_sig)` for EVM `0x` hashes) without affecting rows for the same `sha256` on other networks. Because `origin/main` does not yet include the HTTP 451 moderation table, that helper is ready for any moderation hook and is already wired end-to-end in `vibestack-next` (`registerModerationPurgeHook` + `getBlockedContent`) and `vibestack-rust` (`DELETE FROM content_dedup WHERE tx_sig = ?1`).
 
 ---
 
@@ -118,8 +121,8 @@ CREATE INDEX IF NOT EXISTS idx_content_dedup_network ON content_dedup(network);
 
 | File | Role |
 |---|---|
-| `src/cache/media-disk.ts` | `streamMediaToDisk()`, `readMediaDiskEntry()`, `hasMediaOnDisk()`, `getMediaDiskMeta()`, `B64_LUT` 64 KiB streaming decoder, `MEDIA_TYPES` (incl. HLS), `IQ_MAX_MEDIA_MIB`, `formatContentDigest()`, `formatIqDigest()` |
-| `src/cache/dedup-index.ts` | `content_dedup` SQLite table, `recordDedupEntry()`, `lookupDedupEntry()`, `normalizeSha256Hex()`, `getDedupStats()` |
+| `src/cache/media-disk.ts` | `streamMediaToDisk()` (single string or unjoined chunk arrays), `decodeBase64Window()` 64 KiB streaming decoder, `readMediaDiskEntry()`, `hasMediaOnDisk()`, `getMediaDiskMeta()`, `MEDIA_TYPES` (incl. HLS), `IQ_MAX_MEDIA_MIB`, `formatContentDigest()`, `formatIqDigest()` |
+| `src/cache/dedup-index.ts` | Composite `PRIMARY KEY (sha256, network)` `content_dedup` SQLite table, `ensureDedupSchema()` atomic migration, `recordDedupEntry()`, `lookupDedupEntry()`, `removeDedupEntriesForTx()`, `normalizeSha256Hex()`, `getDedupStats()` |
 | `src/cache/disk.ts` | Exports `DEFAULT_NETWORK`, `cacheBaseDir()`, `ensureCacheDir()`, `hashKey()`, `storeKey()`, `chainOnKey()` for shared disk locking and `.bin` lookup |
 | `src/cache/store.ts` | `unlinkWithMeta()` paired `.bin` + `.meta.json` cleanup in `removeEntry()` and `pruneIfNeeded()` |
 | `src/cache/index.ts` | Re-exports media-disk and dedup-index APIs |
@@ -128,13 +131,13 @@ CREATE INDEX IF NOT EXISTS idx_content_dedup_network ON content_dedup(network);
 | `src/routes/health.ts` | Exposes `dedup` stats (`entries`, `totalBytes`) on `GET /health` |
 | `src/routes/index.ts` | Exports `dedupRouter` |
 | `src/routes/tpu.ts` | Shared `forwardUpstreamJson()` helper removing duplicated proxy logic across `/tpu/blast` and `/tpu/health` |
-| `src/chain/solana/staged-ingest.ts` | Adds explicit `lstat(sessionDir)` directory/non-symlink guard and reuses shared `isValidPublicKey` |
+| `src/chain/solana/staged-ingest.ts` | Explicit `lstat(sessionDir)` directory/non-symlink guard, shared `isValidPublicKey`, and unjoined `chunks` passthrough into `streamMediaToDisk()` |
 | `src/openapi.ts` | Documents `/dedup/{sha256}` in the OpenAPI schema |
 | `src/server.ts` | Mounts `/dedup` router |
 | `src/site-hosts.ts` | Adds `/dedup` to `RESERVED_PATHS` |
-| `tests/stream-media-and-dedup.test.ts` | Tests 10 MiB streaming decode, RAM non-buffering (`> 8 MiB`), `HTTP 206`/`416`/`200` RFC 9530 headers, strict canonical base64 rejection, legacy `.json` migration, HLS MIME types, `IQ_MAX_MEDIA_MIB`, and `GET /dedup/:sha256` |
+| `tests/stream-media-and-dedup.test.ts` | Tests 10 MiB streaming decode, RAM non-buffering (`> 8 MiB`), `HTTP 206`/`416`/`200` RFC 9530 headers, strict canonical base64 rejection, legacy `.json` migration, HLS MIME types, `IQ_MAX_MEDIA_MIB`, multi-network `(sha256, network)` dedup isolation + purge, and atomic legacy SQLite PK migration |
 | `tests/media-prewarm.test.ts` | Updated prewarm assertions for `.bin` + `.meta.json` storage |
-| `tests/staged-ingest.test.ts` | Adds regression test rejecting symlinked `sessionDir` pointing outside `stageDir` |
+| `tests/staged-ingest.test.ts` | Adds symlinked `sessionDir` regression test plus multi-chunk non-4-char-aligned incremental streaming and JSON-envelope compatibility tests |
 
 ---
 
@@ -142,7 +145,7 @@ CREATE INDEX IF NOT EXISTS idx_content_dedup_network ON content_dedup(network);
 
 | Check | Command / Harness | Result |
 |---|---|---|
-| Unit & integration tests | `bun test` | `196 pass`, `0 fail`, `1,472 expect() calls` across `27` files |
+| Unit & integration tests | `bun test` | `200 pass`, `0 fail`, `1,517 expect() calls` across `27` files |
 | TypeScript check | `bunx tsc --noEmit` | `0` errors |
 | Production bundle | `bun run build` | `Bundled 867 modules`, `dist/server.js` (`4.0 MB`) |
 | `48 MiB` stream-to-disk benchmark | Local Bun heap measurement on `48 MiB` base64 data URL | `153.5 ms` decode, **`0.00 MiB` JS heap delta** (down from `+112 MiB` buffered decode) |
@@ -151,7 +154,7 @@ CREATE INDEX IF NOT EXISTS idx_content_dedup_network ON content_dedup(network);
 
 ## 7. Trade-Offs & Open Questions
 
-1. **Transient `chunks.join("")` peak on staged ingest (`src/chain/solana/staged-ingest.ts`):** `streamMediaToDisk()` eliminates the post-decode binary heap allocation (`0.00 MiB` delta during 64 KiB streaming), but `tryReadVerifiedStagedMedia()` still joins verified chunk strings with `chunks.join("")` before passing the data URL into `streamMediaToDisk()`. Streaming chunk strings incrementally into the base64 decoder would remove that transient string allocation for `>100 MiB` staged uploads.
-2. **Dedup primary key scope (`src/cache/dedup-index.ts`):** `content_dedup` currently uses `sha256 TEXT PRIMARY KEY` (with an optional `AND network = ?` filter on lookup) rather than a composite `PRIMARY KEY (sha256, network)`. If the same binary payload is inscribed on both Solana and an EVM network sharing one SQLite database, `INSERT OR IGNORE` keeps only the first network's `tx_sig`. Scoping the primary key to `(sha256, network)` is a clean follow-up before enabling multi-chain dedup on one gateway instance.
-3. **HTTP 451 moderation purge integration:** `origin/main` has no 451 moderation table yet, so `content_dedup` does not register a moderation purge callback on this branch. If 451 moderation is merged to `main`, wire `DELETE FROM content_dedup WHERE tx_sig = ?` and a blocked-content check in `src/routes/dedup.ts` (matching `vibestack-next` and `vibestack-rust`).
+1. **Transient `chunks.join("")` peak on staged ingest (`src/chain/solana/staged-ingest.ts`, resolved):** `tryReadVerifiedStagedMedia()` now passes verified `chunks: readonly string[]` directly to `streamMediaToDisk()`, which scans headers across chunk boundaries and decodes arbitrary non-4-char-aligned seams in `64 KiB` aligned windows via `decodeBase64Window()` without allocating a concatenated full-file string (JSON-enveloped metadata rows still unwrap cleanly via `JSON.parse`).
+2. **Dedup primary key scope (`src/cache/dedup-index.ts`, resolved):** `content_dedup` now uses composite `PRIMARY KEY (sha256, network)` with automatic atomic SQLite migration (`ensureDedupSchema()` via `BEGIN IMMEDIATE ... COMMIT`) from legacy `sha256 TEXT PRIMARY KEY` databases, deterministic network-less ordering (`ORDER BY indexed_at ASC, network ASC`), and per-`tx_sig` purge via `removeDedupEntriesForTx()` so Solana and EVM (`robinhood`, `monad`, etc.) share one DB without colliding.
+3. **HTTP 451 moderation purge integration:** `origin/main` has no 451 moderation table yet, so `removeDedupEntriesForTx()` is exposed and tested in `src/cache/dedup-index.ts` ready to wire into any future moderation callback (already wired end-to-end in `vibestack-next` and `vibestack-rust`).
 4. **Compact media codecs (`z85`, `base128`):** This branch stays strictly on standard `base64` data URLs to keep the PR diff small and reviewable. Compact `z85` (`+25%`) and `base128` (`+14.29%`) streaming decoders live in PR #47 on `main` and are already unified in `vibestack-next` and `vibestack-rust`.

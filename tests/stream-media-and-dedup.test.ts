@@ -1,14 +1,17 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import "./helpers/cache-fixture";
+import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { readFile, readdir } from "node:fs/promises";
-import { dirname } from "node:path";
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { Hono } from "hono";
 import bs58 from "bs58";
 import {
   INLINE_MEDIA_MAX_BYTES,
   STREAM_DECODE_CHUNK_CHARS,
+  ensureDedupSchema,
   formatContentDigest,
   formatIqDigest,
   getDedupStats,
@@ -17,6 +20,7 @@ import {
   getMaxMediaMib,
   getMediaDiskMeta,
   mediaPathsFor,
+  removeDedupEntriesForTx,
   setDiskCache,
   streamMediaToDisk,
 } from "../src/cache";
@@ -489,19 +493,23 @@ describe("Stream-to-Disk Media Engine, HLS, and SHA-256 Dedup Index", () => {
       readSingleRow: async () => {
         throw new Error("should not fall back to readSingleRow when staged ingest succeeds");
       },
-      readStagedMedia: async () => ({
-        body: `data:image/webp;base64,${stagedBytes.toString("base64")}`,
-        rawAssembled: `data:image/webp;base64,${stagedBytes.toString("base64")}`,
-        metadata: "{}",
-        sessionPda: "11111111111111111111111111111111",
-        writerPubkey: "11111111111111111111111111111111",
-        totalChunks: 2,
-        sigAddressPages: 1,
-        statusBatches: 0,
-        cleanup: async () => {
-          cleaned = true;
-        },
-      }),
+      readStagedMedia: async () => {
+        const dataUrl = `data:image/webp;base64,${stagedBytes.toString("base64")}`;
+        const stagedChunks = [dataUrl.slice(0, 17), dataUrl.slice(17)];
+        return {
+          body: stagedChunks,
+          chunks: stagedChunks,
+          metadata: "{}",
+          sessionPda: "11111111111111111111111111111111",
+          writerPubkey: "11111111111111111111111111111111",
+          totalChunks: 2,
+          sigAddressPages: 1,
+          statusBatches: 0,
+          cleanup: async () => {
+            cleaned = true;
+          },
+        };
+      },
     });
 
     const stagedRes = await stagedApp.request(`/media/${stagedSig}`);
@@ -632,5 +640,152 @@ describe("Stream-to-Disk Media Engine, HLS, and SHA-256 Dedup Index", () => {
       "indexed_at",
     ]);
     expect(cols.find((c) => c.name === "sha256")?.pk).toBe(1);
+    expect(cols.find((c) => c.name === "network")?.pk).toBe(2);
+  });
+
+  test("composite (sha256, network) PK isolates solana vs robinhood dedup entries and purges cleanly by txSig", async () => {
+    const sharedBytes = makePatternBuffer(1536, 0x13572468);
+    const sharedSha = sha256Hex(sharedBytes);
+    const dataUrl = `data:video/mp4;base64,${sharedBytes.toString("base64")}`;
+
+    const solId = freshSolSig();
+    const robinhoodId = `0x${createHash("sha256").update("robinhood-tx-1").digest("hex")}`;
+
+    const solStream = await streamMediaToDisk(solId, "solana", dataUrl);
+    expect(solStream.ok).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const robinhoodStream = await streamMediaToDisk(robinhoodId, "robinhood", dataUrl);
+    expect(robinhoodStream.ok).toBe(true);
+
+    const app = makeApp({
+      kind: "solana",
+      network: "solana",
+      readSingleRow: async () => null,
+    });
+
+    // Both networks resolve independently for the exact same SHA-256.
+    const solRes = await app.request(`/dedup/${sharedSha}?network=solana`);
+    expect(solRes.status).toBe(200);
+    expect(await solRes.json()).toMatchObject({
+      found: true,
+      network: "solana",
+      txSig: solId,
+      sha256: sharedSha,
+      byteLength: sharedBytes.length,
+    });
+
+    const robinhoodRes = await app.request(`/dedup/${sharedSha}?network=robinhood`);
+    expect(robinhoodRes.status).toBe(200);
+    expect(await robinhoodRes.json()).toMatchObject({
+      found: true,
+      network: "robinhood",
+      txSig: robinhoodId,
+      sha256: sharedSha,
+      byteLength: sharedBytes.length,
+    });
+
+    // Network-less lookup deterministically selects the earliest entry (solana).
+    const anyRes = await app.request(`/dedup/${sharedSha}`);
+    expect(anyRes.status).toBe(200);
+    expect(await anyRes.json()).toMatchObject({ found: true, network: "solana", txSig: solId });
+
+    // Purging the Solana txSig removes ONLY the Solana entry and preserves robinhood.
+    await removeDedupEntriesForTx(solId);
+    expect((await app.request(`/dedup/${sharedSha}?network=solana`)).status).toBe(404);
+    const robinhoodAfter = await app.request(`/dedup/${sharedSha}?network=robinhood`);
+    expect(robinhoodAfter.status).toBe(200);
+    expect(await robinhoodAfter.json()).toMatchObject({ found: true, network: "robinhood", txSig: robinhoodId });
+
+    const anyAfter = await app.request(`/dedup/${sharedSha}`);
+    expect(anyAfter.status).toBe(200);
+    expect(await anyAfter.json()).toMatchObject({ found: true, network: "robinhood", txSig: robinhoodId });
+
+    // Case-insensitive EVM 0x purge cleans the robinhood entry cleanly.
+    await removeDedupEntriesForTx(robinhoodId.toUpperCase());
+    expect((await app.request(`/dedup/${sharedSha}?network=robinhood`)).status).toBe(404);
+    expect((await app.request(`/dedup/${sharedSha}`)).status).toBe(404);
+  });
+
+  test("legacy single-column sha256 PK SQLite database migrates atomically to composite (sha256, network) PK preserving existing rows", async () => {
+    const tmpDir = await mkdtemp(join(tmpdir(), "iq-dedup-mig-"));
+    const dbPath = join(tmpDir, "legacy.db");
+    const legacyDb = new Database(dbPath);
+    try {
+      legacyDb.run(`
+        CREATE TABLE content_dedup (
+          sha256 TEXT PRIMARY KEY,
+          network TEXT NOT NULL,
+          tx_sig TEXT NOT NULL,
+          mime TEXT NOT NULL,
+          byte_length INTEGER NOT NULL,
+          indexed_at INTEGER NOT NULL
+        )
+      `);
+      const shaA = "a".repeat(64);
+      const shaB = "b".repeat(64);
+      const shaC = "c".repeat(64);
+      legacyDb.run(
+        `INSERT INTO content_dedup (sha256, network, tx_sig, mime, byte_length, indexed_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [shaA, "solana", "legacy-sol-sig-a", "video/mp4", 1234, 1000],
+      );
+      legacyDb.run(
+        `INSERT INTO content_dedup (sha256, network, tx_sig, mime, byte_length, indexed_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [shaB, "robinhood", "0x" + "1".repeat(64), "image/png", 567, 2000],
+      );
+      legacyDb.run(
+        `INSERT INTO content_dedup (sha256, network, tx_sig, mime, byte_length, indexed_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [shaC, "", "legacy-blank-net-sig", "image/webp", 890, 3000],
+      );
+
+      const beforeCols = legacyDb
+        .query<{ name: string; pk: number }, []>(`PRAGMA table_info(content_dedup)`)
+        .all();
+      expect(beforeCols.find((c) => c.name === "sha256")?.pk).toBe(1);
+      expect(beforeCols.find((c) => c.name === "network")?.pk).toBe(0);
+
+      expect(ensureDedupSchema(legacyDb)).toBe(true);
+      expect(ensureDedupSchema(legacyDb)).toBe(false);
+
+      const afterCols = legacyDb
+        .query<{ name: string; pk: number }, []>(`PRAGMA table_info(content_dedup)`)
+        .all();
+      expect(afterCols.find((c) => c.name === "sha256")?.pk).toBe(1);
+      expect(afterCols.find((c) => c.name === "network")?.pk).toBe(2);
+
+      const indexes = legacyDb
+        .query<{ name: string }, []>(`PRAGMA index_list(content_dedup)`)
+        .all()
+        .map((r) => r.name);
+      expect(indexes).toContain("idx_content_dedup_network");
+      expect(indexes).toContain("idx_content_dedup_tx_sig");
+
+      const rows = legacyDb
+        .query<{ sha256: string; network: string; tx_sig: string; mime: string; byte_length: number; indexed_at: number }, []>(
+          `SELECT sha256, network, tx_sig, mime, byte_length, indexed_at FROM content_dedup ORDER BY indexed_at ASC`,
+        )
+        .all();
+      expect(rows).toEqual([
+        { sha256: shaA, network: "solana", tx_sig: "legacy-sol-sig-a", mime: "video/mp4", byte_length: 1234, indexed_at: 1000 },
+        { sha256: shaB, network: "robinhood", tx_sig: "0x" + "1".repeat(64), mime: "image/png", byte_length: 567, indexed_at: 2000 },
+        { sha256: shaC, network: "solana", tx_sig: "legacy-blank-net-sig", mime: "image/webp", byte_length: 890, indexed_at: 3000 },
+      ]);
+
+      // Identical sha256 on another network can now coexist without colliding.
+      legacyDb.run(
+        `INSERT OR IGNORE INTO content_dedup (sha256, network, tx_sig, mime, byte_length, indexed_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [shaA, "robinhood", "0x" + "2".repeat(64), "video/mp4", 1234, 4000],
+      );
+      const countA = legacyDb
+        .query<{ c: number }, [string]>(`SELECT COUNT(*) AS c FROM content_dedup WHERE sha256 = ?`)
+        .get(shaA);
+      expect(countA?.c).toBe(2);
+    } finally {
+      legacyDb.close();
+      await rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });
