@@ -3,8 +3,8 @@ import { open, readFile, rename, stat, unlink, writeFile, type FileHandle } from
 import { join } from "node:path";
 import {
   MEDIA_TYPES,
-  parseMediaDataUrlHeader,
-  streamDecodeMediaPayload,
+  parseMediaDataUrlChunksHeader,
+  streamDecodeMediaPayloadChunks,
 } from "../media-encoding";
 import { DEFAULT_NETWORK, cacheBaseDir, chainOnKey, ensureCacheDir, hashKey, storeKey } from "./disk";
 import { normalizeSha256Hex, recordDedupEntry } from "./dedup-index";
@@ -70,9 +70,11 @@ async function writeAll(fh: FileHandle, buf: Uint8Array): Promise<void> {
   }
 }
 
-/** Validate a data-URL media payload (base64, z85, or base128) and stream its
- *  decoded bytes into an atomic `.bin` + `.meta.json` pair in 64 KiB windows
- *  (zero full-file RAM decode for > 8 MiB), guarded by writeUnlessDenied (451). */
+/** Validate a data-URL media payload (single string or verified chunk strings,
+ *  encoded in base64, z85, or base128) and stream its decoded bytes into an
+ *  atomic `.bin` + `.meta.json` pair in 65,520-char aligned windows (zero
+ *  full-file RAM decode for > 8 MiB, zero chunks.join("") peak), guarded by
+ *  writeUnlessDenied (451). */
 export async function streamMediaToDisk(
   id: string,
   network: string,
@@ -82,13 +84,21 @@ export async function streamMediaToDisk(
     return { ok: false, status: 451, error: "Unavailable For Legal Reasons" };
   }
 
+  let chunks: readonly string[];
+  if (typeof body === "string") {
+    chunks = [body];
+  } else if (Array.isArray(body) && body.every((item): item is string => typeof item === "string")) {
+    chunks = body;
+  } else {
+    return { ok: false, status: 415, error: "unsupported media payload" };
+  }
+
   const maxMib = getMaxMediaMib();
   const maxBytes = getMaxMediaBytes();
-  const checked = parseMediaDataUrlHeader(body, MEDIA_TYPES, maxBytes);
+  const checked = parseMediaDataUrlChunksHeader(chunks, MEDIA_TYPES, maxBytes);
   if (!checked.ok) return checked;
 
-  const { mime, encoding, payloadStart, payloadEnd, expectedBytes } = checked;
-  const rawBody = body as string;
+  const { mime, encoding, startChunkIndex, startCharOffset, payloadLength, expectedBytes } = checked;
   const sk = storeKey(network, "media", id);
   let result: MediaStreamResult = { ok: false, status: 502, error: "failed to persist media" };
 
@@ -110,10 +120,11 @@ export async function streamMediaToDisk(
       const activeFh = fh;
       let overflow = false;
 
-      const decoded = await streamDecodeMediaPayload(
-        rawBody,
-        payloadStart,
-        payloadEnd,
+      const decoded = await streamDecodeMediaPayloadChunks(
+        chunks,
+        startChunkIndex,
+        startCharOffset,
+        payloadLength,
         encoding,
         async (chunk) => {
           if (totalWritten + chunk.byteLength > maxBytes) {

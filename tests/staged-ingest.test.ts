@@ -21,7 +21,8 @@ import {
   tryReadVerifiedStagedMedia,
   type StagedIngestRpc,
 } from "../src/chain/solana/staged-ingest";
-import { lookupDedupEntry } from "../src/cache";
+import { lookupDedupEntry, streamMediaToDisk } from "../src/cache";
+import { encodeMediaDataUrl, type MediaEncoding } from "../src/media-encoding";
 import { mediaCache, mediaRouter, type MediaChain } from "../src/routes/media";
 
 interface TestSigner {
@@ -397,5 +398,120 @@ describe("Cryptographically Verified Staged Ingest (Zero getTransaction chunk re
     });
     expect(res).toBeNull();
     expect(getStagedIngestStats().enabled).toBe(false);
+  });
+
+  test("streams multi-chunk base64, z85, and base128 staged uploads directly across unaligned header & 65,520-char codec boundaries", async () => {
+    // 100 KiB raw payload ensures encoded length > 65,520 chars for all 3 codecs (multiple decode windows)
+    const rawPayload = Buffer.alloc(100 * 1024 + 13);
+    for (let i = 0; i < rawPayload.length; i++) rawPayload[i] = (i * 131 + 17) & 0xff;
+    const expectedSha = createHash("sha256").update(rawPayload).digest("hex");
+
+    const encodings: readonly MediaEncoding[] = ["base64", "z85", "base128"];
+    for (let eIdx = 0; eIdx < encodings.length; eIdx++) {
+      const encoding = encodings[eIdx];
+      const signer = makeSigner();
+      const sessionPdaBytes = randomPubkeyBytes(600 + eIdx);
+      const sessionPda = bs58.encode(sessionPdaBytes);
+      const dataUrl = encodeMediaDataUrl("video/mp4", rawPayload, encoding, "multi.mp4");
+
+      // Split header across multiple tiny chunks (including inside "data:" and around ",")
+      // and split payload with prime-sized chunks (997 / 1009 / 1733) that misalign 4/5/8-char
+      // codec quanta and cross the 65,520-char window boundary mid-chunk.
+      const commaIdx = dataUrl.indexOf(",");
+      const chunkStrings: string[] = [
+        dataUrl.slice(0, 2), // "da"
+        dataUrl.slice(2, 7), // "ta:vi"
+        dataUrl.slice(7, commaIdx - 2),
+        dataUrl.slice(commaIdx - 2, commaIdx + 1), // ends right at ","
+        "", // empty chunk between header and payload
+      ];
+      const primeSizes = [3, 7, 13, 997, 1009, 1733, 2111];
+      let pos = commaIdx + 1;
+      let step = 0;
+      while (pos < dataUrl.length) {
+        const size = primeSizes[step % primeSizes.length];
+        chunkStrings.push(dataUrl.slice(pos, pos + size));
+        pos += size;
+        step++;
+      }
+
+      const sessionDir = join(stageRoot, sessionPda);
+      await mkdir(sessionDir, { recursive: true });
+      const sigs: string[] = [];
+      for (let i = 0; i < chunkStrings.length; i++) {
+        const tx = buildSignedTxV1({ signer, sessionPdaBytes, index: i, chunk: chunkStrings[i] });
+        sigs.push(tx.txSig);
+        await writeFile(join(sessionDir, `${i}.tx`), tx.raw);
+      }
+
+      const srcSig = bs58.encode(Buffer.alloc(64, 70 + eIdx));
+      const rpc: StagedIngestRpc = {
+        getTransaction: async (sig) =>
+          sig === srcSig ? makeCodeInTx(signer.pubkeyB58, sessionPda, chunkStrings.length) : null,
+        getSignaturesForAddress: async () =>
+          sigs.map((signature) => ({ signature, err: null, confirmationStatus: "finalized" })),
+        getSignatureStatuses: async () => {
+          throw new Error("should confirm via gSFA");
+        },
+      };
+
+      // Verify tryReadVerifiedStagedMedia keeps chunks unjoined (array) instead of chunks.join("")
+      const staged = await tryReadVerifiedStagedMedia(srcSig, rpc);
+      expect(staged).not.toBeNull();
+      expect(Array.isArray(staged!.body)).toBe(true);
+      expect(staged!.chunks.length).toBe(chunkStrings.length);
+
+      // Stream chunked staged body directly to disk and compare against single-string decode
+      const streamedChunked = await streamMediaToDisk(srcSig, "solana", staged!.body);
+      expect(streamedChunked.ok).toBe(true);
+      if (streamedChunked.ok) {
+        expect(streamedChunked.media.sha256).toBe(expectedSha);
+        expect(streamedChunked.media.byteLength).toBe(rawPayload.length);
+        expect(streamedChunked.media.mime).toBe("video/mp4");
+        expect(Buffer.from(await Bun.file(streamedChunked.media.binPath).arrayBuffer())).toEqual(rawPayload);
+      }
+
+      const singleSig = bs58.encode(Buffer.alloc(64, 90 + eIdx));
+      const streamedSingle = await streamMediaToDisk(singleSig, "solana", dataUrl);
+      expect(streamedSingle.ok).toBe(true);
+      if (streamedSingle.ok && streamedChunked.ok) {
+        expect(streamedChunked.media.sha256).toBe(streamedSingle.media.sha256);
+        expect(streamedChunked.media.byteLength).toBe(streamedSingle.media.byteLength);
+      }
+
+      await staged!.cleanup();
+    }
+  });
+
+  test("staged ingest still unwraps JSON-enveloped payloads cleanly", async () => {
+    const signer = makeSigner();
+    const sessionPdaBytes = randomPubkeyBytes(650);
+    const sessionPda = bs58.encode(sessionPdaBytes);
+    const raw = Buffer.from("json-wrapped-staged-media-bytes");
+    const envelope = JSON.stringify({ body: `data:image/png;base64,${raw.toString("base64")}` });
+    const tx0 = buildSignedTxV1({ signer, sessionPdaBytes, index: 0, chunk: envelope.slice(0, 15) });
+    const tx1 = buildSignedTxV1({ signer, sessionPdaBytes, index: 1, chunk: envelope.slice(15) });
+
+    const sessionDir = join(stageRoot, sessionPda);
+    await mkdir(sessionDir, { recursive: true });
+    await writeFile(join(sessionDir, "0.tx"), tx0.raw);
+    await writeFile(join(sessionDir, "1.tx"), tx1.raw);
+
+    const srcSig = bs58.encode(Buffer.alloc(64, 99));
+    const staged = await tryReadVerifiedStagedMedia(srcSig, {
+      getTransaction: async () => makeCodeInTx(signer.pubkeyB58, sessionPda, 2),
+      getSignaturesForAddress: async () => [
+        { signature: tx0.txSig, err: null, confirmationStatus: "finalized" },
+        { signature: tx1.txSig, err: null, confirmationStatus: "finalized" },
+      ],
+      getSignatureStatuses: async () => [],
+    });
+    expect(staged).not.toBeNull();
+    const streamed = await streamMediaToDisk(srcSig, "solana", staged!.body);
+    expect(streamed.ok).toBe(true);
+    if (streamed.ok) {
+      expect(Buffer.from(await Bun.file(streamed.media.binPath).arrayBuffer())).toEqual(raw);
+    }
+    await staged!.cleanup();
   });
 });

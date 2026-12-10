@@ -68,7 +68,7 @@ export interface StagedIngestRpc {
 
 export interface StagedMediaResult {
   body: unknown;
-  rawAssembled: string;
+  chunks: readonly string[];
   metadata: string;
   sessionPda: string;
   writerPubkey: string;
@@ -560,16 +560,42 @@ export function extractFinalizedSessionPointer(
   return null;
 }
 
-function normalizeAssembledMediaBody(assembled: string): unknown {
-  if (assembled.startsWith("data:")) return assembled;
-  try {
-    const parsed = JSON.parse(assembled);
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      const rec = parsed as Record<string, unknown>;
-      return rec.body ?? rec.data;
+function chunksStartWithDataUrl(chunks: readonly string[]): boolean {
+  const prefix = "data:";
+  let matched = 0;
+  for (let i = 0; i < chunks.length && matched < prefix.length; i++) {
+    const chunk = chunks[i];
+    for (let j = 0; j < chunk.length && matched < prefix.length; j++) {
+      if (chunk.charCodeAt(j) !== prefix.charCodeAt(matched)) return false;
+      matched++;
     }
-  } catch {}
-  return assembled;
+  }
+  return matched === prefix.length;
+}
+
+function firstNonWhitespaceChar(chunks: readonly string[]): string {
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i];
+    for (let j = 0; j < chunk.length; j++) {
+      const ch = chunk[j];
+      if (ch !== " " && ch !== "\t" && ch !== "\n" && ch !== "\r") return ch;
+    }
+  }
+  return "";
+}
+
+function normalizeStagedMediaBody(chunks: readonly string[]): unknown {
+  if (chunksStartWithDataUrl(chunks)) return chunks;
+  if (firstNonWhitespaceChar(chunks) === "{") {
+    try {
+      const parsed = JSON.parse(chunks.join(""));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const rec = parsed as Record<string, unknown>;
+        return rec.body ?? rec.data;
+      }
+    } catch {}
+  }
+  return chunks;
 }
 
 function isConfirmedStatus(
@@ -778,9 +804,9 @@ export async function tryReadVerifiedStagedMedia(
     }
   }
 
-  // (e) Reassemble payload for streamMediaToDisk + immutable disk cache.
-  const rawAssembled = chunks.join("");
-  const body = normalizeAssembledMediaBody(rawAssembled);
+  // (e) Stream verified chunk strings directly into streamMediaToDisk without
+  //     concatenating a giant transient string via chunks.join("").
+  const body = normalizeStagedMediaBody(chunks);
 
   stagedStats.verified++;
   stagedStats.totalChunksVerified += pointer.totalChunks;
@@ -793,7 +819,7 @@ export async function tryReadVerifiedStagedMedia(
 
   return {
     body,
-    rawAssembled,
+    chunks,
     metadata: pointer.metadata,
     sessionPda: pointer.sessionPda,
     writerPubkey: pointer.writerPubkey,

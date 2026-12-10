@@ -18,9 +18,12 @@ export {
   type MediaStreamResult,
 } from "./media-disk";
 export {
+  ensureDedupSchema,
   normalizeSha256Hex,
   recordDedupEntry,
+  lookupDedupEntries,
   lookupDedupEntry,
   removeDedupEntriesForTx,
   getDedupStats,
+  type DedupEntry,
 } from "./dedup-index";

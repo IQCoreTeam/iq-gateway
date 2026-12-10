@@ -4,7 +4,7 @@
 >
 > **Background:** Extends [IQCoreTeam/iq6900#3](https://github.com/IQCoreTeam/iq6900/issues/3) (Model B browser burner write-path bottleneck), [IQCoreTeam/iq-gateway#39](https://github.com/IQCoreTeam/iq-gateway/issues/39) (zero-trust `/notify` and verified read-back fast path), and `HOW-IT-WORKS.md` (multi-gateway protocol).
 >
-> **Status:** Built, formally verified (`221/221` Dafny obligations), unit-tested (`238/238`), typechecked, and staged locally on `vibestack-next`. Zero pushes and zero deploys until reviewed.
+> **Status:** Built, formally verified (`221/221` Dafny obligations), unit-tested (`243/243`), typechecked, and staged locally on `vibestack-next`. Zero pushes and zero deploys until reviewed.
 
 ---
 
@@ -25,7 +25,7 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    B["Browser / Client"] --> VN["vibestack-next (Bun/TS)\n221/221 Dafny specs\n238/238 Bun tests"]
+    B["Browser / Client"] --> VN["vibestack-next (Bun/TS)\n221/221 Dafny specs\n243/243 Bun tests"]
     VN -->|"Localhost HTTP proxy\nIQ_TPU_RELAY_URL"| SJ["sol-quic-jet sidecar\nRust QUIC TPU + TxAllowlistFilter"]
     VN -->|"Zero-copy Bun.file().slice()\n+ 451 writeUnlessDenied"| DSK["Disk Cache + SQLite Dedup"]
 ```
@@ -43,7 +43,7 @@ flowchart LR
 
 | Property | Track 1: Incremental `main` PRs | Track 2: `vibestack-next` (This Branch) | Track 3: `vibestack-rust` |
 |---|---|---|---|
-| Runtime & build output | Bun/TS (`867` modules, `4.0 MB`) | Bun/TS (`852` modules, `3.30 MB`) | Single native Rust binary (`7.71 MiB`, `8,089,040 B`) |
+| Runtime & build output | Bun/TS (`867` modules, `4.0 MB`) | Bun/TS (`852` modules, `3.31 MB`) | Single native Rust binary (`7.71 MiB`, `8,089,040 B`) |
 | Formal Dafny proofs | None | **221/221 proved** (`npx spec check`) | **221/221 proved** (`pnpm check`) |
 | TPU QUIC sender | External `sol-quic-jet` sidecar | External `sol-quic-jet` sidecar | **Embedded in-process (`quinn-udp`, `0` sidecar)** |
 | `base128` / `z85` streaming codecs | Separate PR `#47` | Built in (`src/media-encoding.ts`) | Built in (`crates/iq-gateway/src/media.rs`) |
@@ -51,7 +51,7 @@ flowchart LR
 | Origin sandbox + Manifest v2 + Prometheus | Not on `main` yet | Built in | Built in |
 | Verified Staged Ingest (`gSFA` fast-path) | Yes (`10` gSFA / `0` chunk reads) | Yes (`10` gSFA / `0` chunk reads) | Yes (`10` gSFA / `0` chunk reads) |
 | Stream-to-Disk + RFC 9530 + HLS + Dedup | Yes (`0.00 MiB` JS heap delta) | Yes (`0.00 MiB` JS heap delta) | Yes (`tokio::fs::File` 64 KiB stream) |
-| Automated test suite | `196/196` Bun (`1,472` expects) | `238/238` Bun (`1,803` expects) | `35/35` Rust release (`0` clippy warnings) |
+| Automated test suite | `200/200` Bun (`1,517` expects) | `243/243` Bun (`1,871` expects) | `35/35` Rust release (`0` clippy warnings) |
 | Review / ops trade-off | Smallest PR diffs; 2 processes for QUIC | Keeps Bun/TS codebase + Dafny; 2 processes for QUIC | Single binary, lowest RAM; full Rust review |
 
 ---
@@ -79,7 +79,7 @@ sequenceDiagram
         R-->>GW: HTTP 403 Forbidden (0 sent, 0 staged)
         GW-->>B: Forward exact 403 JSON + CORS
     else All txs valid IQLabs instructions
-        R->>S: 7. Stage <sessionPda>/<index>.tx on local disk
+        R->>S: 7. Stage {sessionPda}/{index}.tx on local disk
         R->>V: 8. Blast parallel QUIC streams to leader schedule (0 RPC sends)
         R-->>GW: HTTP 200 OK (accepted count, leader slots, elapsed ms)
         GW-->>B: Forward exact 200 JSON + CORS
@@ -106,7 +106,7 @@ sequenceDiagram
     alt All N chunks confirmed (err == null) and valid
         GW->>V: 7. Check HTTP 451 moderation + writeUnlessDenied guard
         GW->>D: 8. Stream-decode (base64/z85/base128) in 65,520-char slices -> .bin + .meta.json + content_dedup
-        GW->>S: 9. Cleanup <stageDir>/<sessionPda>
+        GW->>S: 9. Cleanup {stageDir}/{sessionPda}
         GW-->>C: 10. Serve HTTP 200/206 zero-copy + RFC 9530 Repr-Digest / Content-Digest / X-IQ-Digest
     else Missing, tampered, unlanded, or unconfigured
         GW->>RPC: Fallback to canonical chain read (0 cache poisoning)
@@ -147,7 +147,7 @@ All four core gateway state machines are formally specified under `spec/`, verif
 | `GET /tpu/health` | Relay health status (`5s` timeout) | Returns `{ ok: false, configured: false }` when unset; forwards upstream JSON otherwise |
 | `POST /table/:pda/notify` | Accepts `txSignature` only; ignores `body.row` (`iq-gateway#39`) | Dafny-verified ingest guard + non-blocking bounded media prewarm (`2` active / `8` pending) + verified staged ingest |
 | `GET /media/:id` | Supports `base64` (`+33.33%`), `z85` (`+25%`), and `base128` (`+14.29%`) decoded in `65,520`-char (`LCM(4,5,8)`) streaming windows; `IQ_MAX_MEDIA_MIB` up to `1024`; passive HLS (`.m3u8`/`.ts`) | HTTP 451 check before and after load; `writeUnlessDenied` atomic disk commit; `<= 8 MiB` RAM LRU / `> 8 MiB` zero-copy `Bun.file().slice()`; RFC 9530 `Repr-Digest` on `200`/`206`/`416`, `Content-Digest` + `X-IQ-Digest: sha256=<hex>` on `200` only; `default-src 'none'; sandbox` CSP |
-| `GET /dedup/:sha256` | Optional `?network=<name>` filter against SQLite `content_dedup` | Populated via `INSERT OR IGNORE` only from verified ingests; `registerModerationPurgeHook` deletes `WHERE tx_sig = ?` on 451 takedown and `dedupRouter` double-checks `getBlockedContent(entry.txSig)` |
+| `GET /dedup/:sha256` | Optional `?network=<name>` filter against SQLite `content_dedup` (`PRIMARY KEY (sha256, network)`) | Populated via `INSERT OR IGNORE` only from verified ingests (with automatic atomic migration from legacy single-column PK); `registerModerationPurgeHook` deletes `WHERE tx_sig = ?` on 451 takedown and `dedupRouter` deterministically filters candidates with `getBlockedContent(entry.txSig)` |
 | `GET /health`, `GET /metrics` | JSON health + Prometheus metrics | Exposes `stagedIngest`, `tpuRelay`, `dedup`, `prewarm`, RPC pool health, and disk/memory stats |
 
 ---
@@ -177,9 +177,9 @@ All four core gateway state machines are formally specified under `spec/`, verif
 | Check | Command | Result |
 |---|---|---|
 | Dafny + Quint formal verification | `npx spec check` | **`221/221` obligations proved** (`100` cache + `41` chain + `34` ingest + `46` sites), `48,000` traces, `1,622` replay traces, `all green` |
-| Unit & integration tests | `bun test` | **`238 pass`, `0 fail`**, `1,803 expect() calls` across `31` files |
+| Unit & integration tests | `bun test` | **`243 pass`, `0 fail`**, `1,871 expect() calls` across `31` files |
 | TypeScript check | `bunx tsc --noEmit` | `0` errors |
-| Production bundle | `bun run build` | `Bundled 852 modules`, `dist/server.js` (`3.30 MB`) |
+| Production bundle | `bun run build` | `Bundled 852 modules`, `dist/server.js` (`3.31 MB`) |
 
 ---
 
@@ -187,6 +187,6 @@ All four core gateway state machines are formally specified under `spec/`, verif
 
 1. **Deployment track selection (open decision):** `vibestack-next` preserves TypeScript/Bun ergonomics and adds `221/221` Dafny proofs, 451 moderation, compact codecs, and origin sandboxing in one branch. If minimal per-PR review diffs on `main` are preferred, pick Track 1; if single-binary deployment with zero sidecar is preferred, pick Track 3 (`vibestack-rust`).
 2. **Sidecar process for QUIC TPU:** Because Bun/TS does not speak Solana's X25519 TLS 1.3 QUIC TPU directly, enabling `/tpu/blast` requires running `sol-quic-jet` as a second process sharing `IQ_STAGED_CHUNK_DIR`. (`vibestack-rust` eliminates this sidecar hop by embedding `quinn-udp` in-process.)
-3. **Transient `chunks.join("")` peak on staged ingest:** `src/chain/solana/staged-ingest.ts` joins verified chunk strings before handing the data URL to `streamMediaToDisk()`. Streaming chunk strings directly into `streamDecodeMediaPayload()` would remove that transient heap peak for `>100 MiB` staged uploads.
-4. **Dedup primary key scope (`src/cache/dedup-index.ts`):** `content_dedup` keys on `sha256 TEXT PRIMARY KEY` rather than `PRIMARY KEY (sha256, network)`. Worth migrating to a composite `(sha256, network)` primary key before multi-chain Solana + EVM deduplication runs on a single SQLite DB.
+3. **Transient `chunks.join("")` peak on staged ingest (resolved):** `src/chain/solana/staged-ingest.ts` now hands verified chunk strings directly to `streamMediaToDisk()`, which validates headers and streams `base64`/`z85`/`base128` payloads across arbitrary chunk boundaries in exact `65,520`-char aligned windows via `parseMediaDataUrlChunksHeader()` and `streamDecodeMediaPayloadChunks()` without joining chunks into a single giant string.
+4. **Dedup primary key scope (`src/cache/dedup-index.ts`, resolved):** `content_dedup` now uses a composite `PRIMARY KEY (sha256, network)` with automatic atomic SQLite migration (`BEGIN IMMEDIATE` -> swap -> recreate indexes -> `COMMIT`) from legacy `sha256 TEXT PRIMARY KEY` databases, deterministic ordering (`ORDER BY indexed_at ASC, network ASC`) on network-less lookups, and per-`tx_sig` HTTP 451 moderation isolation.
 5. **Formal spec boundary:** The 4 Dafny specs (`221/221`) formally prove cache lifecycle/451/snapshot, `txv1` read/gates, `/notify` cursor/proof safety, and `.sol.site` routing. The newer `/tpu/blast` proxy and `staged-ingest.ts` module compose with those verified guards (`writeUnlessDenied`, chain-only `/notify`) and are covered by Bun unit tests + Surfpool E2E proofs rather than separate Dafny state machines.

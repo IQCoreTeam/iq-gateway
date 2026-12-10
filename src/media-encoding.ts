@@ -48,65 +48,81 @@ export interface MediaEncodingError {
   error: string;
 }
 
-function scanBase64AlphabetAndPadding(body: string, start: number, end: number): boolean {
+function scanBase64AlphabetAndPaddingChunks(
+  chunks: readonly string[],
+  startChunkIndex: number,
+  startCharOffset: number,
+): boolean {
   let padCount = 0;
-  for (let i = start; i < end; i++) {
-    const code = body.charCodeAt(i);
-    const v = code < 128 ? B64_LUT[code] : -1;
-    if (v === -1) return false;
-    if (v === -2) {
-      padCount++;
-      if (padCount > 2) return false;
-    } else if (padCount > 0) {
-      return false;
+  for (let ci = startChunkIndex; ci < chunks.length; ci++) {
+    const chunk = chunks[ci];
+    const start = ci === startChunkIndex ? startCharOffset : 0;
+    for (let i = start; i < chunk.length; i++) {
+      const code = chunk.charCodeAt(i);
+      const v = code < 128 ? B64_LUT[code] : -1;
+      if (v === -1) return false;
+      if (v === -2) {
+        padCount++;
+        if (padCount > 2) return false;
+      } else if (padCount > 0) {
+        return false;
+      }
     }
   }
   return true;
 }
 
-function computeExpectedBytes(
-  body: string,
-  start: number,
-  end: number,
+function computeExpectedBytesChunks(
+  chunks: readonly string[],
+  startChunkIndex: number,
+  startCharOffset: number,
+  payloadLength: number,
   encoding: MediaEncoding,
 ): { ok: true; expectedBytes: number } | { ok: false; status: 415 | 422; error: string } {
-  const len = end - start;
-  if (len === 0) return { ok: false, status: 422, error: "invalid media encoding" };
+  if (payloadLength === 0) return { ok: false, status: 422, error: "invalid media encoding" };
 
   if (encoding === "base64") {
-    if (len % 4 !== 0) {
-      if (!scanBase64AlphabetAndPadding(body, start, end)) {
+    if (payloadLength % 4 !== 0) {
+      if (!scanBase64AlphabetAndPaddingChunks(chunks, startChunkIndex, startCharOffset)) {
         return { ok: false, status: 415, error: "unsupported media type" };
       }
       return { ok: false, status: 422, error: "invalid media encoding" };
     }
-    const last = body.charCodeAt(end - 1);
-    const prev = body.charCodeAt(end - 2);
+    let last = -1;
+    let prev = -1;
+    for (let ci = chunks.length - 1; ci >= startChunkIndex && prev === -1; ci--) {
+      const chunk = chunks[ci];
+      const minIdx = ci === startChunkIndex ? startCharOffset : 0;
+      for (let i = chunk.length - 1; i >= minIdx && prev === -1; i--) {
+        if (last === -1) last = chunk.charCodeAt(i);
+        else prev = chunk.charCodeAt(i);
+      }
+    }
     const pad = (last === 61 ? 1 : 0) + (last === 61 && prev === 61 ? 1 : 0);
-    const expectedBytes = (len / 4) * 3 - pad;
+    const expectedBytes = (payloadLength / 4) * 3 - pad;
     if (expectedBytes <= 0) return { ok: false, status: 422, error: "invalid media encoding" };
     return { ok: true, expectedBytes };
   }
 
   if (encoding === "z85") {
-    const rem = len % 5;
+    const rem = payloadLength % 5;
     if (rem === 1) return { ok: false, status: 422, error: "invalid media encoding" };
-    const expectedBytes = Math.floor(len / 5) * 4 + (rem > 0 ? rem - 1 : 0);
+    const expectedBytes = Math.floor(payloadLength / 5) * 4 + (rem > 0 ? rem - 1 : 0);
     if (expectedBytes <= 0) return { ok: false, status: 422, error: "invalid media encoding" };
     return { ok: true, expectedBytes };
   }
 
   // base128 (7 bits per ASCII char, MSB-first)
-  if (len % 8 === 1) return { ok: false, status: 422, error: "invalid media encoding" };
-  const expectedBytes = Math.floor((len * 7) / 8);
+  if (payloadLength % 8 === 1) return { ok: false, status: 422, error: "invalid media encoding" };
+  const expectedBytes = Math.floor((payloadLength * 7) / 8);
   if (expectedBytes <= 0) return { ok: false, status: 422, error: "invalid media encoding" };
   return { ok: true, expectedBytes };
 }
 
-/** Validate a data-URL media header and compute exact decoded byte size in O(1)
- *  before allocating any buffers or touching disk. */
-export function parseMediaDataUrlHeader(
-  body: unknown,
+/** Validate a data-URL media header across an array of string chunks without
+ *  concatenating them via chunks.join(""), and compute exact decoded byte size. */
+export function parseMediaDataUrlChunksHeader(
+  chunks: readonly string[],
   allowedMimes: ReadonlySet<string> = MEDIA_TYPES,
   maxMediaBytes = MAX_MEDIA_BYTES,
 ):
@@ -114,33 +130,53 @@ export function parseMediaDataUrlHeader(
       ok: true;
       mime: string;
       encoding: MediaEncoding;
-      payloadStart: number;
-      payloadEnd: number;
+      startChunkIndex: number;
+      startCharOffset: number;
+      payloadLength: number;
       expectedBytes: number;
     }
   | MediaEncodingError {
-  if (typeof body !== "string") {
-    return { ok: false, status: 415, error: "unsupported media payload" };
-  }
-
   const maxMediaMib = Number((maxMediaBytes / (1024 * 1024)).toFixed(3));
   const maxEncodedChars = Math.ceil(maxMediaBytes / 3) * 4;
-  const headerProbe = body.slice(0, MAX_DATA_URL_HEADER_LEN);
-  const commaIdx = headerProbe.indexOf(",");
-  if (commaIdx <= 0) {
-    if (body.length > maxEncodedChars) {
+
+  let totalChars = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    totalChars += chunks[i].length;
+  }
+
+  let headerProbe = "";
+  let commaChunkIndex = -1;
+  let commaCharOffset = -1;
+  let scannedChars = 0;
+
+  for (let i = 0; i < chunks.length && scannedChars < MAX_DATA_URL_HEADER_LEN; i++) {
+    const chunk = chunks[i];
+    if (chunk.length === 0) continue;
+    const take = Math.min(chunk.length, MAX_DATA_URL_HEADER_LEN - scannedChars);
+    const localComma = chunk.indexOf(",");
+    if (localComma !== -1 && localComma < take) {
+      headerProbe += chunk.slice(0, localComma);
+      commaChunkIndex = i;
+      commaCharOffset = localComma;
+      break;
+    }
+    headerProbe += take === chunk.length ? chunk : chunk.slice(0, take);
+    scannedChars += take;
+  }
+
+  if (commaChunkIndex === -1 || headerProbe.length === 0) {
+    if (totalChars > maxEncodedChars) {
       return { ok: false, status: 413, error: `media exceeds the ${maxMediaMib} MiB limit` };
     }
     return { ok: false, status: 415, error: "unsupported media type" };
   }
 
-  const payloadStart = commaIdx + 1;
-  const payloadEnd = body.length;
-  if (payloadEnd - payloadStart > maxEncodedChars) {
+  const payloadLength = totalChars - (headerProbe.length + 1);
+  if (payloadLength > maxEncodedChars) {
     return { ok: false, status: 413, error: `media exceeds the ${maxMediaMib} MiB limit` };
   }
 
-  const headerMatch = DATA_URL_HEADER_RE.exec(headerProbe.slice(0, commaIdx));
+  const headerMatch = DATA_URL_HEADER_RE.exec(headerProbe);
   if (!headerMatch) {
     return { ok: false, status: 415, error: "unsupported media type" };
   }
@@ -150,7 +186,14 @@ export function parseMediaDataUrlHeader(
   }
   const encoding = headerMatch[2] as MediaEncoding;
 
-  const sized = computeExpectedBytes(body, payloadStart, payloadEnd, encoding);
+  let startChunkIndex = commaChunkIndex;
+  let startCharOffset = commaCharOffset + 1;
+  while (startChunkIndex < chunks.length && startCharOffset >= chunks[startChunkIndex].length) {
+    startChunkIndex++;
+    startCharOffset = 0;
+  }
+
+  const sized = computeExpectedBytesChunks(chunks, startChunkIndex, startCharOffset, payloadLength, encoding);
   if (!sized.ok) return sized;
   if (sized.expectedBytes > maxMediaBytes) {
     return { ok: false, status: 413, error: `media exceeds the ${maxMediaMib} MiB limit` };
@@ -160,8 +203,9 @@ export function parseMediaDataUrlHeader(
     ok: true,
     mime,
     encoding,
-    payloadStart,
-    payloadEnd,
+    startChunkIndex,
+    startCharOffset,
+    payloadLength,
     expectedBytes: sized.expectedBytes,
   };
 }
@@ -293,28 +337,84 @@ function decodePayloadChunk(
   return { ok: true, written: outPos };
 }
 
-/** Stream-decode a validated data-URL payload in 64 KiB windows directly to an
- *  async sink without allocating the full binary payload in RAM. */
-export async function streamDecodeMediaPayload(
-  rawBody: string,
-  payloadStart: number,
-  payloadEnd: number,
+/** Stream-decode a validated data-URL payload across arbitrary string chunk
+ *  boundaries in exact 65,520-char aligned windows without chunks.join(""). */
+export async function streamDecodeMediaPayloadChunks(
+  chunks: readonly string[],
+  startChunkIndex: number,
+  startCharOffset: number,
+  payloadLength: number,
   encoding: MediaEncoding,
   onChunk: (chunk: Uint8Array) => Promise<void> | void,
 ): Promise<{ ok: true; totalBytes: number } | { ok: false; status: 415 | 422; error: string }> {
   const outChunk = new Uint8Array(MAX_OUT_CHUNK_BYTES);
-  let pos = payloadStart;
   let totalBytes = 0;
+  let remainingChars = payloadLength;
 
-  while (pos < payloadEnd) {
-    const chunkEnd = Math.min(pos + STREAM_DECODE_CHUNK_CHARS, payloadEnd);
-    const decoded = decodePayloadChunk(rawBody, pos, chunkEnd, chunkEnd === payloadEnd, encoding, outChunk);
+  const pendingParts: string[] = [];
+  let pendingLen = 0;
+
+  const flushWindow = async (
+    raw: string,
+    pos: number,
+    end: number,
+  ): Promise<{ ok: true } | { ok: false; status: 415 | 422; error: string }> => {
+    const windowLen = end - pos;
+    remainingChars -= windowLen;
+    const isFinal = remainingChars === 0;
+    const decoded = decodePayloadChunk(raw, pos, end, isFinal, encoding, outChunk);
     if (!decoded.ok) return decoded;
     if (decoded.written > 0) {
       await onChunk(outChunk.subarray(0, decoded.written));
       totalBytes += decoded.written;
     }
-    pos = chunkEnd;
+    return { ok: true };
+  };
+
+  for (let ci = startChunkIndex; ci < chunks.length && remainingChars > 0; ci++) {
+    const chunk = chunks[ci];
+    let offset = ci === startChunkIndex ? startCharOffset : 0;
+    const chunkLen = chunk.length;
+
+    while (offset < chunkLen && remainingChars > 0) {
+      const available = Math.min(chunkLen - offset, remainingChars);
+
+      // Zero-copy fast path when no partial window is pending and this chunk
+      // holds a full 65,520-char aligned window (or the entire remaining tail).
+      if (pendingLen === 0 && (available >= STREAM_DECODE_CHUNK_CHARS || available === remainingChars)) {
+        const take = Math.min(available, STREAM_DECODE_CHUNK_CHARS);
+        const flushed = await flushWindow(chunk, offset, offset + take);
+        if (!flushed.ok) return flushed;
+        offset += take;
+        continue;
+      }
+
+      const need = STREAM_DECODE_CHUNK_CHARS - pendingLen;
+      const take = Math.min(available, need);
+      pendingParts.push(offset === 0 && take === chunkLen ? chunk : chunk.slice(offset, offset + take));
+      pendingLen += take;
+      offset += take;
+
+      if (pendingLen === STREAM_DECODE_CHUNK_CHARS) {
+        const windowStr = pendingParts.length === 1 ? pendingParts[0] : pendingParts.join("");
+        pendingParts.length = 0;
+        pendingLen = 0;
+        const flushed = await flushWindow(windowStr, 0, windowStr.length);
+        if (!flushed.ok) return flushed;
+      }
+    }
+  }
+
+  if (pendingLen > 0) {
+    const windowStr = pendingParts.length === 1 ? pendingParts[0] : pendingParts.join("");
+    pendingParts.length = 0;
+    pendingLen = 0;
+    const flushed = await flushWindow(windowStr, 0, windowStr.length);
+    if (!flushed.ok) return flushed;
+  }
+
+  if (remainingChars !== 0) {
+    return { ok: false, status: 422, error: "invalid media encoding" };
   }
 
   return { ok: true, totalBytes };
@@ -419,12 +519,12 @@ export function decodeMediaDataUrl(
   allowedMimes: ReadonlySet<string> = MEDIA_TYPES,
   maxMediaBytes = MAX_MEDIA_BYTES,
 ): { ok: true; mime: string; encoding: MediaEncoding; bytes: Buffer } | MediaEncodingError {
-  const header = parseMediaDataUrlHeader(body, allowedMimes, maxMediaBytes);
+  const header = parseMediaDataUrlChunksHeader([body], allowedMimes, maxMediaBytes);
   if (!header.ok) return header;
   const decoded = decodePayloadToBuffer(
     body,
-    header.payloadStart,
-    header.payloadEnd,
+    body.length - header.payloadLength,
+    body.length,
     header.encoding,
     header.expectedBytes,
   );
@@ -441,7 +541,7 @@ export function decodeCompactDataUrlPayload(data: string): Buffer | null {
   const match = DATA_URL_HEADER_RE.exec(data.slice(0, comma));
   if (!match || match[2] === "base64") return null;
   const encoding = match[2] as "z85" | "base128";
-  const sized = computeExpectedBytes(data, comma + 1, data.length, encoding);
+  const sized = computeExpectedBytesChunks([data], 0, comma + 1, data.length - (comma + 1), encoding);
   if (!sized.ok || sized.expectedBytes > MAX_MEDIA_BYTES) return null;
   const decoded = decodePayloadToBuffer(data, comma + 1, data.length, encoding, sized.expectedBytes);
   return decoded.ok ? decoded.bytes : null;

@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import { lookupDedupEntry, normalizeSha256Hex } from "../cache/dedup-index";
+import { lookupDedupEntries, normalizeSha256Hex, type DedupEntry } from "../cache/dedup-index";
 import { getBlockedContent } from "../cache/moderation";
 
 const BASE_HEADERS = {
@@ -20,8 +20,15 @@ dedupRouter.get("/:sha256", async (c) => {
   }
 
   const network = c.req.query("network")?.trim() || undefined;
-  const entry = await lookupDedupEntry(sha256, network);
-  if (!entry || (await getBlockedContent(entry.txSig))) {
+  const candidates = await lookupDedupEntries(sha256, network);
+  let entry: DedupEntry | null = null;
+  for (const candidate of candidates) {
+    if (!(await getBlockedContent(candidate.txSig))) {
+      entry = candidate;
+      break;
+    }
+  }
+  if (!entry) {
     return c.json(
       { found: false },
       404,
