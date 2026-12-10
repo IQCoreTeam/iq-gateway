@@ -681,7 +681,6 @@ fn execute_r2_backfill(
         .map_err(|e| format!("compute epoch {epoch} scan range: {e}"))?;
 
     let mut request = ScanRequest::bounded(range)
-        .with_instruction_programs_for([IQLABS_PROGRAM_ID_BYTES])
         .with_instruction_data_for([IQLABS_PROGRAM_ID_BYTES])
         .with_selected_primary_signatures();
     request.omit_failed_transaction_details = true;
