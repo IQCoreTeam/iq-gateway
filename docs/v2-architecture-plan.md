@@ -1,10 +1,10 @@
 # IQ Gateway v2 Architecture Plan (`vibestack-rust`, Native Rust + Dafny)
 
-> **Scope:** Single-binary native Rust IQ Gateway v2 (`7.71 MiB`, `8,089,040 B`, `#![forbid(unsafe_code)]`, zero `.unwrap()`/`.expect()`/`.panic`) backed by `221/221` Dafny-proved Vibestack specifications (`spec/` + `gen/`), embedding Solana QUIC TPU fanout (`quinn` + `quinn-udp`) and the unified `TxAllowlistFilter` (`ed25519-dalek` + `rayon`) directly in-process with zero external sidecar.
+> **Scope:** Single-binary native Rust IQ Gateway v2 (`7.75 MiB`, `8,122,560 B`, `#![forbid(unsafe_code)]`, zero `.unwrap()`/`.expect()`/`.panic`) backed by `221/221` Dafny-proved Vibestack specifications (`spec/` + `gen/`), embedding Solana QUIC TPU fanout (`quinn` + `quinn-udp`) and the unified `TxAllowlistFilter` (`ed25519-dalek` + `rayon`) directly in-process with zero external sidecar.
 >
 > **Background:** Extends [IQCoreTeam/iq6900#3](https://github.com/IQCoreTeam/iq6900/issues/3) (Model B browser burner write-path bottleneck), [IQCoreTeam/iq-gateway#39](https://github.com/IQCoreTeam/iq-gateway/issues/39) (zero-trust `/notify` and verified read-back fast path), and `HOW-IT-WORKS.md` (multi-gateway protocol).
 >
-> **Status:** Built, formally verified (`221/221` Dafny obligations), clippy-clean (`0` warnings), release-tested (`35/35`), and staged locally on `vibestack-rust`. Zero pushes and zero deploys until reviewed.
+> **Status:** Built, formally verified (`221/221` Dafny obligations), clippy-clean (`0` warnings), release-tested (`37/37`), and staged locally on `vibestack-rust`. Zero pushes and zero deploys until reviewed.
 
 ---
 
@@ -34,7 +34,7 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    B["Browser / Client"] --> VR["vibestack-rust (7.71 MiB Binary)\n#![forbid(unsafe_code)]\n221/221 Dafny specs + 35/35 Rust tests\nIn-process quinn-udp TPU + TxAllowlistFilter"]
+    B["Browser / Client"] --> VR["vibestack-rust (7.75 MiB Binary)\n#![forbid(unsafe_code)]\n221/221 Dafny specs + 37/37 Rust tests\nIn-process quinn-udp TPU + TxAllowlistFilter"]
     VR -->|"Direct UDP/QUIC\n0 sidecar hop"| TPU["Solana Validator TPU"]
     VR -->|"tokio::fs::File seek/read\n+ 451 write_unless_denied"| DSK["Disk Cache + SQLite Dedup"]
 ```
@@ -43,7 +43,7 @@ flowchart LR
 
 | Property | Track 1: Incremental `main` PRs | Track 2: `vibestack-next` | Track 3: `vibestack-rust` (This Branch) |
 |---|---|---|---|
-| Runtime & artifact | Bun/TS (`867` modules, `4.0 MB`) | Bun/TS (`852` modules, `3.30 MB`) | **Single native Rust binary (`7.71 MiB`, `8,089,040 B`)** |
+| Runtime & artifact | Bun/TS (`867` modules, `4.0 MB`) | Bun/TS (`852` modules, `3.30 MB`) | **Single native Rust binary (`7.75 MiB`, `8,122,560 B`)** |
 | Safety profile | TypeScript strict check | TypeScript + `221/221` Dafny | `#![forbid(unsafe_code)]`, clippy denies `unwrap`/`expect`/`panic`, **`221/221` Dafny** |
 | TPU QUIC sender | External `sol-quic-jet` sidecar | External `sol-quic-jet` sidecar | **Embedded in-process (`quinn-udp`, `0` sidecar hop)** |
 | `base128` / `z85` streaming codecs | Separate PR `#47` | Built in | Built in (`crates/iq-gateway/src/media.rs`) |
@@ -51,7 +51,7 @@ flowchart LR
 | Origin sandbox + Manifest v2 + Prometheus | Not on `main` yet | Built in | Built in (`site.rs` + `metrics.rs`) |
 | Verified Staged Ingest (`gSFA` fast-path) | Yes (`10` gSFA / `0` chunk reads) | Yes (`10` gSFA / `0` chunk reads) | Yes (reuses `TxAllowlistFilter::validate_tx` on `spawn_blocking`) |
 | Stream-to-Disk + RFC 9530 + HLS + Dedup | Yes (`Bun.file().slice()`) | Yes (`Bun.file().slice()`) | Yes (`tokio::fs::File` `seek` + `64 KiB` `ReaderStream`) |
-| Automated test suite | `196/196` Bun (`1,472` expects) | `238/238` Bun (`1,803` expects) | `35/35` Rust release tests (`0` clippy warnings) |
+| Automated test suite | `196/196` Bun (`1,472` expects) | `238/238` Bun (`1,803` expects) | `37/37` Rust release tests (`0` clippy warnings) |
 | Review / ops trade-off | Smallest PR diffs; 2 processes for QUIC | Unified TS + Dafny; 2 processes for QUIC | Single binary, lowest RAM & latency; full Rust review surface |
 
 ---
@@ -157,7 +157,7 @@ Because TPU dispatch runs in-process inside `axum` with zero external sidecar, m
 | `GET /tpu/health` | Mode, leader count, blast/reject/dedup/stage counters | Never exposes private keys or internal tokens |
 | `POST /table/{pda}/notify` | Solana & EVM (`POST /table/{root}/{name}/notify`), `64 KiB` body cap, `body.row` ignored | Driven through `notify_and_index_machine`; schedules bounded async media prewarm (`2` active / `8` pending) + verified staged ingest |
 | `GET /media/{id}` | Streaming `base64`, `z85`, and `base128` decode (`48 KiB` `BufWriter` flush), `IQ_MAX_MEDIA_MIB` up to `1024`, passive HLS (`.m3u8`/`.ts`), `ETag` `304`, `tokio::fs::File` `seek` + `64 KiB` `ReaderStream` | HTTP 451 `write_unless_denied`; RFC 9530 `Repr-Digest` on `200`/`206`/`416`; `Content-Digest` + `X-IQ-Digest: sha256=<hex>` on `200` only; `default-src 'none'; sandbox` CSP; `nosniff` |
-| `GET /dedup/{sha256}` | Optional `?network=<name>` validated against `solana`, `sepolia`, `monad`, `monadTestnet`, `robinhood` | Bundled `rusqlite` `content_dedup` (`INSERT OR IGNORE`); `POST /admin/block-data` atomically runs `DELETE FROM content_dedup WHERE tx_sig = ?1` and `lookup_dedup_entry` excludes blocked rows |
+| `GET /dedup/{sha256}` | Optional `?network=<name>` validated against `solana`, `sepolia`, `monad`, `monadTestnet`, `robinhood` | Bundled `rusqlite` `content_dedup` with composite `PRIMARY KEY (sha256, network)` (`INSERT OR IGNORE`, automatic atomic legacy single-PK migration on DB open); `POST /admin/block-data` atomically runs `DELETE FROM content_dedup WHERE tx_sig = ?1` and `lookup_dedup_entry` double-checks `blocked_content` |
 | `GET /health`, `GET /metrics`, `GET /cache/snapshot` | Health JSON, Prometheus metrics, WAL-safe authenticated snapshot tar.gz | Constant-time SHA-256 `ADMIN_TOKEN` auth via `subtle::ConstantTimeEq` in `auth.rs` |
 
 ---
@@ -172,9 +172,9 @@ Because TPU dispatch runs in-process inside `axum` with zero external sidecar, m
 | `crates/iq-gateway/src/auth.rs` | Sole sender authentication module (`PublicReaderSender`, `AdminOperatorSender`, constant-time SHA-256 bearer verification) |
 | `crates/iq-gateway/src/tpu.rs` | Embedded `quinn` + `quinn-udp` (`fast-apple-datapath`) X25519 TLS 1.3 Solana TPU blaster, leader schedule tracker, `local-mock` validators, fail-closed `mainnet-dry-run` gate |
 | `crates/iq-gateway/src/tx_filter.rs` | Unified `TxAllowlistFilter` (`ed25519-dalek` + `rayon`), `txv1`/`legacy` parser, `v0` ALT rejection, `ChunkStageStore` (bounded files/bytes/TTL), `RecentSigDedup` |
-| `crates/iq-gateway/src/chain.rs` | Solana + EVM RPC pool, `try_read_verified_staged_media()` (reusing `TxAllowlistFilter::validate_tx` + bounded `gSFA` 1000/page + `getSignatureStatuses` fallback), `txv1` & EVM readers |
-| `crates/iq-gateway/src/media.rs` | Constant-memory `base64`/`z85`/`base128` streaming disk decoder (`48 KiB` flush), passive HLS MIME allowlist, bounded background prewarm queue (`2` active / `8` pending) |
-| `crates/iq-gateway/src/cache.rs` | Multi-tier L1/L2 cache backed by bundled `rusqlite` WAL, atomic `.bin` + `.meta.json` storage, HTTP 451 `write_unless_denied`, `content_dedup` index with 451 purge, WAL-safe snapshots |
+| `crates/iq-gateway/src/chain.rs` | Solana + EVM RPC pool, `try_read_verified_staged_media()` (`VerifiedStagedSession` reusing `TxAllowlistFilter::validate_tx` + per-chunk SHA-256 TOCTOU checks + bounded `gSFA` 1000/page + `getSignatureStatuses` fallback, zero full-payload concat), `txv1` & EVM readers |
+| `crates/iq-gateway/src/media.rs` | Constant-memory `StreamingCodecDecoder` (`base64`/`z85`/`base128`, `48 KiB` flush) + `stream_media_chunks_to_disk()` (split-header & JSON-envelope safe), passive HLS MIME allowlist, bounded background prewarm queue (`2` active / `8` pending) |
+| `crates/iq-gateway/src/cache.rs` | Multi-tier L1/L2 cache backed by bundled `rusqlite` WAL, atomic `.bin` + `.meta.json` storage, HTTP 451 `write_unless_denied`, composite `(sha256, network)` `content_dedup` index with automatic legacy DB migration & 451 purge, WAL-safe snapshots |
 | `crates/iq-gateway/src/routes.rs` | Full `axum` router (`/health`, `/metrics`, `/data`, `/media`, `/dedup`, `/tpu/blast`, `/tpu/health`, `/img`, `/view`, `/site`, `/search`, `/table/*/notify`, `/table/*/subscribe`, `/table/*/rows`, `/gate`, `/cache/*`, `/admin/block-data`) |
 | `crates/iq-gateway/src/site.rs` | `.sol.site` host routing, origin sandboxing, Manifest v2 resolution, SVG CSP enforcement |
 | `crates/iq-gateway/src/inflight.rs` | Universal async single-flight deduplicator (`InflightFetches`) preventing thundering-herd RPC bursts |
@@ -191,15 +191,15 @@ Because TPU dispatch runs in-process inside `axum` with zero external sidecar, m
 |---|---|---|
 | Dafny + Quint formal verification | `pnpm check` | **`221/221` obligations proved** (`100` cache + `41` chain + `34` ingest + `46` sites), `all green` |
 | Rust clippy (strict lints) | `cargo clippy --workspace --all-targets -- -D warnings` | `0` warnings (`unsafe_code = "forbid"`, `unwrap`/`expect`/`panic` denied) |
-| Rust release test suite | `cargo test --workspace --release` | **`35/35` tests passed**, `0` failed |
-| Release binary artifact | `target/release/iq-gateway` (`opt-level = 3`, `lto = "thin"`, `strip = "symbols"`) | **`7.71 MiB`** (`8,089,040 B`) standalone binary |
+| Rust release test suite | `cargo test --workspace --release` | **`37/37` tests passed**, `0` failed |
+| Release binary artifact | `target/release/iq-gateway` (`opt-level = 3`, `lto = "thin"`, `strip = "symbols"`) | **`7.75 MiB`** (`8,122,560 B`) standalone binary |
 
 ---
 
 ## 7. Trade-Offs & Open Questions
 
-1. **Deployment track selection (open decision):** `vibestack-rust` delivers the lowest memory footprint, zero sidecar ops, `#![forbid(unsafe_code)]`, and `221/221` Dafny proofs in one `7.71 MiB` binary, but has a larger initial codebase review surface (`~10.8k` LOC Rust) than incremental TypeScript PRs on `main` (Track 1) or unified Bun/TS `vibestack-next` (Track 2).
-2. **Staged-ingest `chunks.concat()` transient allocation (`crates/iq-gateway/src/chain.rs`):** `try_read_verified_staged_media()` concatenates verified chunk strings via `chunks.concat()` before passing the payload to `media.rs` for `48 KiB` streaming disk decode. Streaming chunk slices directly into the decoder would eliminate that transient allocation for `>100 MiB` staged uploads.
-3. **Dedup primary key scope (`crates/iq-gateway/src/cache.rs`):** `content_dedup` currently keys on `sha256 TEXT PRIMARY KEY` rather than `PRIMARY KEY (sha256, network)`. Worth migrating to a composite `(sha256, network)` primary key before multi-chain Solana + EVM deduplication shares one SQLite DB.
+1. **Deployment track selection (open decision):** `vibestack-rust` delivers the lowest memory footprint, zero sidecar ops, `#![forbid(unsafe_code)]`, and `221/221` Dafny proofs in one `7.75 MiB` binary, but has a larger initial codebase review surface (`~11.6k` LOC Rust) than incremental TypeScript PRs on `main` (Track 1) or unified Bun/TS `vibestack-next` (Track 2).
+2. **Staged-ingest incremental streaming (resolved):** `try_read_verified_staged_media()` (`crates/iq-gateway/src/chain.rs`) no longer buffers chunk strings or calls `chunks.concat()`. It retains only per-chunk 32-byte raw SHA-256 digests (`VerifiedStagedSession`, preventing TOCTOU) and streams verified chunks incrementally through `StreamingCodecDecoder` (`stream_media_chunks_to_disk` in `crates/iq-gateway/src/media.rs`) directly into the temp disk file + SHA-256 hasher with split-header parsing, exact `4/5/8`-char remainder buffering, incremental `IQ_MAX_MEDIA_MIB` enforcement, and HTTP 451 `write_unless_denied`.
+3. **Composite `(sha256, network)` dedup primary key (resolved):** `content_dedup` (`crates/iq-gateway/src/cache.rs`) uses `PRIMARY KEY (sha256, network)` with automatic atomic `BEGIN IMMEDIATE` migration (`PRAGMA table_info(content_dedup)` check) on DB open for legacy single-PK SQLite databases, enabling lossless Solana + EVM coexistence for identical `sha256` with per-tx HTTP 451 purge and double-check.
 4. **Mainnet QUIC TPU opt-in & Linux datapath:** `quinn-udp` compiles cross-platform on macOS and Linux with zero `unsafe` code (`fast-apple-datapath` activates Apple datapath optimizations only on Darwin), and mainnet TPU blasting stays fail-closed until operators explicitly set `IQ_TPU_MODE=mainnet` and `IQ_TPU_CONFIRM_MAINNET_SEND=true`.
-5. **Formal spec boundary:** The 4 Dafny specifications (`221/221` proved) formally cover `txv1Read`, `cacheLifecycle`, `notifyAndIndex`, and `siteRouting`. The embedded `tpu.rs` / `tx_filter.rs` / staged-ingest paths compose with `VerifiedControllers` (`write_unless_denied`, `notify_and_index_machine`) and are verified by the `35/35` Rust release test suite rather than separate Dafny state machines.
+5. **Formal spec boundary:** The 4 Dafny specifications (`221/221` proved) formally cover `txv1Read`, `cacheLifecycle`, `notifyAndIndex`, and `siteRouting`. The embedded `tpu.rs` / `tx_filter.rs` / staged-ingest paths compose with `VerifiedControllers` (`write_unless_denied`, `notify_and_index_machine`) and are verified by the `37/37` Rust release test suite rather than separate Dafny state machines.

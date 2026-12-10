@@ -257,6 +257,27 @@ impl TxAllowlistFilter {
     }
 
     pub fn validate_tx(&self, raw: &[u8]) -> Result<ValidatedTx, FilterRejection> {
+        self.parse_tx_internal(raw, true)
+    }
+
+    /// Extracts `post_chunk` from raw transaction bytes whose SHA-256 digest has ALREADY
+    /// matched a transaction validated by `validate_tx`. Crate-internal so external callers
+    /// can never bypass Ed25519 signature verification.
+    pub(crate) fn extract_post_chunk_from_verified_tx(
+        &self,
+        raw: &[u8],
+    ) -> Result<PostChunkPayload, FilterRejection> {
+        let parsed = self.parse_tx_internal(raw, false)?;
+        parsed
+            .post_chunk
+            .ok_or_else(|| FilterRejection::malformed("verified transaction missing post_chunk"))
+    }
+
+    fn parse_tx_internal(
+        &self,
+        raw: &[u8],
+        verify_signatures: bool,
+    ) -> Result<ValidatedTx, FilterRejection> {
         if raw.is_empty() {
             return Err(FilterRejection::malformed("empty transaction"));
         }
@@ -265,14 +286,14 @@ impl TxAllowlistFilter {
         }
         let first = raw[0];
         if first == V1_VERSION_BYTE {
-            return self.validate_v1(raw);
+            return self.validate_v1(raw, verify_signatures);
         }
         if first >= V0_MESSAGE_PREFIX {
             return Err(FilterRejection::malformed(format!(
                 "unsupported leading transaction byte 0x{first:02x}"
             )));
         }
-        self.validate_legacy_or_reject_v0(raw)
+        self.validate_legacy_or_reject_v0(raw, verify_signatures)
     }
 
     pub fn validate_batch(
@@ -302,7 +323,7 @@ impl TxAllowlistFilter {
         Ok(validated)
     }
 
-    fn validate_v1(&self, raw: &[u8]) -> Result<ValidatedTx, FilterRejection> {
+    fn validate_v1(&self, raw: &[u8], verify_signatures: bool) -> Result<ValidatedTx, FilterRejection> {
         if raw.len() < 42 {
             return Err(FilterRejection::malformed("txv1 truncated header"));
         }
@@ -431,10 +452,15 @@ impl TxAllowlistFilter {
             num_sigs,
             &program_indices,
             &ix_views,
+            verify_signatures,
         )
     }
 
-    fn validate_legacy_or_reject_v0(&self, raw: &[u8]) -> Result<ValidatedTx, FilterRejection> {
+    fn validate_legacy_or_reject_v0(
+        &self,
+        raw: &[u8],
+        verify_signatures: bool,
+    ) -> Result<ValidatedTx, FilterRejection> {
         let mut offset = 0usize;
         let sig_count = read_short_u16(raw, &mut offset)
             .ok_or_else(|| FilterRejection::malformed("invalid compact-u16 signature count"))?;
@@ -590,9 +616,11 @@ impl TxAllowlistFilter {
             sig_count,
             &program_indices,
             &ix_views,
+            verify_signatures,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finalize_validated(
         &self,
         accounts_slice: &[u8],
@@ -601,9 +629,12 @@ impl TxAllowlistFilter {
         num_sigs: usize,
         program_indices: &[usize],
         ix_views: &[(usize, &[u8], &[u8])],
+        verify_signatures: bool,
     ) -> Result<ValidatedTx, FilterRejection> {
         self.check_program_allowlist(accounts_slice, program_indices)?;
-        verify_ed25519_signatures(accounts_slice, signatures_slice, num_sigs, message_bytes)?;
+        if verify_signatures {
+            verify_ed25519_signatures(accounts_slice, signatures_slice, num_sigs, message_bytes)?;
+        }
 
         let tx_sig: [u8; SIGNATURE_LEN] = signatures_slice[..SIGNATURE_LEN]
             .try_into()

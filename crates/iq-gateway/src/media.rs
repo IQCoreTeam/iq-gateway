@@ -121,12 +121,8 @@ fn is_valid_name_param(val: &str) -> bool {
     true
 }
 
-/// Parses `data:<mime>[;name=<safe>];(base64|z85|base128),<payload>` scanning ONLY the
-/// short header prefix (`<= 4096` bytes) without allocating or regex backtracking.
-pub fn parse_data_url_header(raw: &str) -> Option<(String, MediaEncoding, &str)> {
-    let probe_end = raw.len().min(MAX_DATA_URL_HEADER_LEN);
-    let comma_idx = raw.as_bytes()[..probe_end].iter().position(|&b| b == b',')?;
-    let header = raw.get(..comma_idx)?;
+/// Parses the prefix `data:<mime>[;name=<safe>];(base64|z85|base128)` (without trailing comma).
+pub fn parse_data_url_header_prefix(header: &str) -> Option<(String, MediaEncoding)> {
     let rest = header.strip_prefix("data:")?;
     let mut parts = rest.split(';');
     let mime_raw = parts.next()?.trim();
@@ -156,8 +152,18 @@ pub fn parse_data_url_header(raw: &str) -> Option<(String, MediaEncoding, &str)>
         "base128" => MediaEncoding::Base128,
         _ => return None,
     };
+    Some((mime_raw.to_ascii_lowercase(), encoding))
+}
+
+/// Parses `data:<mime>[;name=<safe>];(base64|z85|base128),<payload>` scanning ONLY the
+/// short header prefix (`<= 4096` bytes) without allocating or regex backtracking.
+pub fn parse_data_url_header(raw: &str) -> Option<(String, MediaEncoding, &str)> {
+    let probe_end = raw.len().min(MAX_DATA_URL_HEADER_LEN);
+    let comma_idx = raw.as_bytes()[..probe_end].iter().position(|&b| b == b',')?;
+    let header = raw.get(..comma_idx)?;
+    let (mime, encoding) = parse_data_url_header_prefix(header)?;
     let payload = raw.get(comma_idx + 1..)?;
-    Some((mime_raw.to_ascii_lowercase(), encoding, payload))
+    Some((mime, encoding, payload))
 }
 
 /// Unwraps either a direct `data:...` payload or a JSON envelope `{"body": ...}` / `{"data": ...}`.
@@ -173,6 +179,435 @@ pub fn extract_media_data_url(raw: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+enum CodecState {
+    Base64 {
+        rem: [u8; 4],
+        rem_len: usize,
+        saw_pad_quantum: bool,
+        pending_noncanon_pad: bool,
+    },
+    Z85 {
+        rem: [u8; 5],
+        rem_len: usize,
+    },
+    Base128 {
+        bit_buf: u32,
+        bit_count: u8,
+    },
+}
+
+/// Incremental, constant-memory streaming decoder for `base64`, `z85`, and `base128`.
+/// Buffers only the exact `4`-char (`base64`), `5`-char (`z85`), or bit-level (`base128`)
+/// remainder across arbitrary chunk boundaries, flushes decoded bytes in fixed `<= 48 KiB`
+/// blocks directly into `writer`, enforces `max_bytes` incrementally, and computes SHA-256
+/// on the fly (`< 128 KiB` RAM total).
+pub struct StreamingCodecDecoder<W: Write> {
+    state: CodecState,
+    max_bytes: usize,
+    max_mib: u64,
+    writer: W,
+    hasher: Sha256,
+    out_buf: Vec<u8>,
+    out_pos: usize,
+    total_written: usize,
+    total_input_bytes: usize,
+}
+
+impl<W: Write> StreamingCodecDecoder<W> {
+    pub fn new(encoding: MediaEncoding, max_bytes: usize, writer: W) -> Self {
+        let max_mib = u64::try_from((max_bytes / (1024 * 1024)).max(1)).unwrap_or(100);
+        let state = match encoding {
+            MediaEncoding::Base64 => CodecState::Base64 {
+                rem: [0u8; 4],
+                rem_len: 0,
+                saw_pad_quantum: false,
+                pending_noncanon_pad: false,
+            },
+            MediaEncoding::Z85 => CodecState::Z85 {
+                rem: [0u8; 5],
+                rem_len: 0,
+            },
+            MediaEncoding::Base128 => CodecState::Base128 {
+                bit_buf: 0,
+                bit_count: 0,
+            },
+        };
+        Self {
+            state,
+            max_bytes,
+            max_mib,
+            writer,
+            hasher: Sha256::new(),
+            out_buf: vec![0u8; STREAM_FLUSH_BYTES],
+            out_pos: 0,
+            total_written: 0,
+            total_input_bytes: 0,
+        }
+    }
+
+    fn err_too_large(&self) -> MediaError {
+        MediaError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("media exceeds the {} MiB limit", self.max_mib),
+        )
+    }
+
+    fn flush_output(&mut self) -> Result<(), MediaError> {
+        if self.out_pos == 0 {
+            return Ok(());
+        }
+        if self.total_written.saturating_add(self.out_pos) > self.max_bytes {
+            return Err(self.err_too_large());
+        }
+        let slice = &self.out_buf[..self.out_pos];
+        self.hasher.update(slice);
+        self.writer
+            .write_all(slice)
+            .map_err(|e| MediaError::new(StatusCode::BAD_GATEWAY, format!("disk write error: {e}")))?;
+        self.total_written += self.out_pos;
+        self.out_pos = 0;
+        Ok(())
+    }
+
+    fn ensure_out_space(&mut self, needed: usize) -> Result<(), MediaError> {
+        if self
+            .total_written
+            .saturating_add(self.out_pos)
+            .saturating_add(needed)
+            > self.max_bytes
+        {
+            return Err(self.err_too_large());
+        }
+        if self.out_pos + needed > self.out_buf.len() {
+            self.flush_output()?;
+        }
+        Ok(())
+    }
+
+    fn decode_b64_quantum(
+        &mut self,
+        q: [u8; 4],
+    ) -> Result<(bool, bool), MediaError> {
+        let v0 = b64_val(q[0]);
+        let v1 = b64_val(q[1]);
+        let v2 = b64_val(q[2]);
+        let v3 = b64_val(q[3]);
+        if v0 < 0 || v1 < 0 || v2 == -1 || v3 == -1 || (v2 == -2 && v3 != -2) {
+            return Err(MediaError::new(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "unsupported media type",
+            ));
+        }
+        if v2 == -2 && v3 == -2 {
+            let noncanon = (v1 & 0x0f) != 0;
+            self.ensure_out_space(1)?;
+            self.out_buf[self.out_pos] = ((v0 as u8) << 2) | ((v1 as u8) >> 4);
+            self.out_pos += 1;
+            Ok((true, noncanon))
+        } else if v3 == -2 {
+            let noncanon = (v2 & 0x03) != 0;
+            self.ensure_out_space(2)?;
+            self.out_buf[self.out_pos] = ((v0 as u8) << 2) | ((v1 as u8) >> 4);
+            self.out_buf[self.out_pos + 1] = (((v1 as u8) & 0x0f) << 4) | ((v2 as u8) >> 2);
+            self.out_pos += 2;
+            Ok((true, noncanon))
+        } else {
+            self.ensure_out_space(3)?;
+            self.out_buf[self.out_pos] = ((v0 as u8) << 2) | ((v1 as u8) >> 4);
+            self.out_buf[self.out_pos + 1] = (((v1 as u8) & 0x0f) << 4) | ((v2 as u8) >> 2);
+            self.out_buf[self.out_pos + 2] = (((v2 as u8) & 0x03) << 6) | (v3 as u8);
+            self.out_pos += 3;
+            Ok((false, false))
+        }
+    }
+
+    fn decode_z85_group(&mut self, group: [u8; 5]) -> Result<(), MediaError> {
+        let mut acc: u64 = 0;
+        for ch in group {
+            let digit = z85_val(ch);
+            if digit < 0 {
+                return Err(MediaError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid media encoding",
+                ));
+            }
+            acc = acc * 85 + (digit as u64);
+        }
+        if acc > u64::from(u32::MAX) {
+            return Err(MediaError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid media encoding",
+            ));
+        }
+        self.ensure_out_space(4)?;
+        let word = (acc as u32).to_be_bytes();
+        self.out_buf[self.out_pos..self.out_pos + 4].copy_from_slice(&word);
+        self.out_pos += 4;
+        Ok(())
+    }
+
+    pub fn push_bytes(&mut self, input: &[u8]) -> Result<(), MediaError> {
+        if input.is_empty() {
+            return Ok(());
+        }
+        self.total_input_bytes = self.total_input_bytes.saturating_add(input.len());
+
+        match self.state {
+            CodecState::Base64 {
+                mut rem,
+                mut rem_len,
+                mut saw_pad_quantum,
+                mut pending_noncanon_pad,
+            } => {
+                let max_encoded = self.max_bytes.div_ceil(3).saturating_mul(4);
+                if self.total_input_bytes > max_encoded {
+                    return Err(self.err_too_large());
+                }
+                if saw_pad_quantum {
+                    return Err(MediaError::new(
+                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                        "unsupported media type",
+                    ));
+                }
+
+                let mut slice = input;
+                if rem_len > 0 {
+                    let take = (4 - rem_len).min(slice.len());
+                    rem[rem_len..rem_len + take].copy_from_slice(&slice[..take]);
+                    rem_len += take;
+                    slice = &slice[take..];
+                    if rem_len == 4 {
+                        let (padded, noncanon) = self.decode_b64_quantum(rem)?;
+                        rem_len = 0;
+                        saw_pad_quantum = padded;
+                        pending_noncanon_pad = noncanon;
+                        if saw_pad_quantum && !slice.is_empty() {
+                            return Err(MediaError::new(
+                                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                                "unsupported media type",
+                            ));
+                        }
+                    }
+                }
+
+                let chunks = slice.chunks_exact(4);
+                let tail = chunks.remainder();
+                for q in chunks {
+                    if saw_pad_quantum {
+                        return Err(MediaError::new(
+                            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                            "unsupported media type",
+                        ));
+                    }
+                    let (padded, noncanon) = self.decode_b64_quantum([q[0], q[1], q[2], q[3]])?;
+                    saw_pad_quantum = padded;
+                    pending_noncanon_pad = noncanon;
+                }
+
+                if !tail.is_empty() {
+                    if saw_pad_quantum {
+                        return Err(MediaError::new(
+                            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                            "unsupported media type",
+                        ));
+                    }
+                    rem[..tail.len()].copy_from_slice(tail);
+                    rem_len = tail.len();
+                }
+
+                self.state = CodecState::Base64 {
+                    rem,
+                    rem_len,
+                    saw_pad_quantum,
+                    pending_noncanon_pad,
+                };
+            }
+            CodecState::Z85 { mut rem, mut rem_len } => {
+                let min_decoded = (self.total_input_bytes / 5)
+                    .saturating_mul(4)
+                    .saturating_add((self.total_input_bytes % 5).saturating_sub(1));
+                if min_decoded > self.max_bytes {
+                    return Err(self.err_too_large());
+                }
+
+                let mut slice = input;
+                if rem_len > 0 {
+                    let take = (5 - rem_len).min(slice.len());
+                    rem[rem_len..rem_len + take].copy_from_slice(&slice[..take]);
+                    rem_len += take;
+                    slice = &slice[take..];
+                    if rem_len == 5 {
+                        self.decode_z85_group(rem)?;
+                        rem_len = 0;
+                    }
+                }
+
+                let chunks = slice.chunks_exact(5);
+                let tail = chunks.remainder();
+                for g in chunks {
+                    self.decode_z85_group([g[0], g[1], g[2], g[3], g[4]])?;
+                }
+
+                if !tail.is_empty() {
+                    rem[..tail.len()].copy_from_slice(tail);
+                    rem_len = tail.len();
+                }
+
+                self.state = CodecState::Z85 { rem, rem_len };
+            }
+            CodecState::Base128 {
+                mut bit_buf,
+                mut bit_count,
+            } => {
+                let min_decoded = self.total_input_bytes.saturating_mul(7) / 8;
+                if min_decoded > self.max_bytes {
+                    return Err(self.err_too_large());
+                }
+
+                for &b in input {
+                    if b > 0x7f {
+                        return Err(MediaError::new(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "invalid media encoding",
+                        ));
+                    }
+                    bit_buf = (bit_buf << 7) | u32::from(b);
+                    bit_count += 7;
+                    if bit_count >= 8 {
+                        bit_count -= 8;
+                        self.ensure_out_space(1)?;
+                        self.out_buf[self.out_pos] = ((bit_buf >> bit_count) & 0xff) as u8;
+                        self.out_pos += 1;
+                    }
+                }
+
+                self.state = CodecState::Base128 { bit_buf, bit_count };
+            }
+        }
+
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<(u64, String, W), MediaError> {
+        if self.total_input_bytes == 0 {
+            return Err(MediaError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid media encoding",
+            ));
+        }
+
+        match self.state {
+            CodecState::Base64 {
+                rem,
+                rem_len,
+                saw_pad_quantum: _,
+                pending_noncanon_pad,
+            } => {
+                if rem_len != 0 {
+                    let mut pad_count = 0usize;
+                    for &b in &rem[..rem_len] {
+                        let v = b64_val(b);
+                        if v == -1 {
+                            return Err(MediaError::new(
+                                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                                "unsupported media type",
+                            ));
+                        }
+                        if v == -2 {
+                            pad_count += 1;
+                            if pad_count > 2 {
+                                return Err(MediaError::new(
+                                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                                    "unsupported media type",
+                                ));
+                            }
+                        } else if pad_count > 0 {
+                            return Err(MediaError::new(
+                                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                                "unsupported media type",
+                            ));
+                        }
+                    }
+                    return Err(MediaError::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "invalid media encoding",
+                    ));
+                }
+                if pending_noncanon_pad {
+                    return Err(MediaError::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "invalid media encoding",
+                    ));
+                }
+            }
+            CodecState::Z85 { rem, rem_len } => {
+                if rem_len == 1 {
+                    return Err(MediaError::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "invalid media encoding",
+                    ));
+                }
+                if rem_len > 1 {
+                    let rem_bytes = rem_len - 1;
+                    let mut acc: u64 = 0;
+                    for &ch in &rem[..rem_len] {
+                        let digit = z85_val(ch);
+                        if digit < 0 {
+                            return Err(MediaError::new(
+                                StatusCode::UNPROCESSABLE_ENTITY,
+                                "invalid media encoding",
+                            ));
+                        }
+                        acc = acc * 85 + (digit as u64);
+                    }
+                    let max_tail = (1u64 << (rem_bytes * 8)) - 1;
+                    if acc > max_tail {
+                        return Err(MediaError::new(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "invalid media encoding",
+                        ));
+                    }
+                    self.ensure_out_space(rem_bytes)?;
+                    for j in (0..rem_bytes).rev() {
+                        self.out_buf[self.out_pos + j] = (acc & 0xff) as u8;
+                        acc >>= 8;
+                    }
+                    self.out_pos += rem_bytes;
+                }
+            }
+            CodecState::Base128 { bit_buf, bit_count } => {
+                if self.total_input_bytes % 8 == 1 {
+                    return Err(MediaError::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "invalid media encoding",
+                    ));
+                }
+                if bit_count > 0 && (bit_buf & ((1u32 << bit_count) - 1)) != 0 {
+                    return Err(MediaError::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "invalid media encoding",
+                    ));
+                }
+            }
+        }
+
+        self.flush_output()?;
+        if self.total_written == 0 {
+            return Err(MediaError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid media encoding",
+            ));
+        }
+
+        let sha256_hex = hex::encode(self.hasher.finalize());
+        Ok((
+            u64::try_from(self.total_written).unwrap_or(0),
+            sha256_hex,
+            self.writer,
+        ))
+    }
+}
+
 /// Decodes a `base64`, `z85`, or `base128` payload in fixed `<= 48 KiB` output chunks
 /// directly into `writer`, computing SHA-256 incrementally (`< 128 KiB` RAM total).
 pub fn decode_into_writer<W: Write>(
@@ -181,290 +616,10 @@ pub fn decode_into_writer<W: Write>(
     max_bytes: usize,
     writer: &mut W,
 ) -> Result<(u64, String), MediaError> {
-    let max_mib = u64::try_from((max_bytes / (1024 * 1024)).max(1)).unwrap_or(100);
-    let bytes = payload.as_bytes();
-    let mut hasher = Sha256::new();
-    let mut out_buf = vec![0u8; STREAM_FLUSH_BYTES];
-    let mut out_pos = 0usize;
-    let mut total_written = 0usize;
-
-    let flush_chunk = |buf: &[u8],
-                       hasher: &mut Sha256,
-                       writer: &mut W,
-                       total: &mut usize|
-     -> Result<(), MediaError> {
-        if buf.is_empty() {
-            return Ok(());
-        }
-        if total.saturating_add(buf.len()) > max_bytes {
-            return Err(MediaError::new(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                format!("media exceeds the {max_mib} MiB limit"),
-            ));
-        }
-        hasher.update(buf);
-        writer
-            .write_all(buf)
-            .map_err(|e| MediaError::new(StatusCode::BAD_GATEWAY, format!("disk write error: {e}")))?;
-        *total += buf.len();
-        Ok(())
-    };
-
-    match encoding {
-        MediaEncoding::Base64 => {
-            let max_encoded = max_bytes.div_ceil(3).saturating_mul(4);
-            if bytes.len() > max_encoded {
-                return Err(MediaError::new(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    format!("media exceeds the {max_mib} MiB limit"),
-                ));
-            }
-            if bytes.is_empty() {
-                return Err(MediaError::new(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "invalid media encoding",
-                ));
-            }
-            if !bytes.len().is_multiple_of(4) {
-                let mut pad_count = 0usize;
-                for &b in bytes {
-                    let v = b64_val(b);
-                    if v == -1 {
-                        return Err(MediaError::new(
-                            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                            "unsupported media type",
-                        ));
-                    }
-                    if v == -2 {
-                        pad_count += 1;
-                        if pad_count > 2 {
-                            return Err(MediaError::new(
-                                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                                "unsupported media type",
-                            ));
-                        }
-                    } else if pad_count > 0 {
-                        return Err(MediaError::new(
-                            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                            "unsupported media type",
-                        ));
-                    }
-                }
-                return Err(MediaError::new(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "invalid media encoding",
-                ));
-            }
-
-            let pad = usize::from(bytes[bytes.len() - 1] == b'=')
-                + usize::from(bytes[bytes.len() - 1] == b'=' && bytes[bytes.len() - 2] == b'=');
-            let expected = (bytes.len() / 4) * 3 - pad;
-            if expected == 0 {
-                return Err(MediaError::new(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "invalid media encoding",
-                ));
-            }
-            if expected > max_bytes {
-                return Err(MediaError::new(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    format!("media exceeds the {max_mib} MiB limit"),
-                ));
-            }
-
-            let body_end = bytes.len() - 4;
-            let mut i = 0usize;
-            while i < body_end {
-                let v0 = b64_val(bytes[i]);
-                let v1 = b64_val(bytes[i + 1]);
-                let v2 = b64_val(bytes[i + 2]);
-                let v3 = b64_val(bytes[i + 3]);
-                if (v0 | v1 | v2 | v3) < 0 {
-                    return Err(MediaError::new(
-                        StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                        "unsupported media type",
-                    ));
-                }
-                out_buf[out_pos] = ((v0 as u8) << 2) | ((v1 as u8) >> 4);
-                out_buf[out_pos + 1] = (((v1 as u8) & 0x0f) << 4) | ((v2 as u8) >> 2);
-                out_buf[out_pos + 2] = (((v2 as u8) & 0x03) << 6) | (v3 as u8);
-                out_pos += 3;
-                if out_pos + 3 > out_buf.len() {
-                    flush_chunk(&out_buf[..out_pos], &mut hasher, writer, &mut total_written)?;
-                    out_pos = 0;
-                }
-                i += 4;
-            }
-
-            let v0 = b64_val(bytes[body_end]);
-            let v1 = b64_val(bytes[body_end + 1]);
-            let v2 = b64_val(bytes[body_end + 2]);
-            let v3 = b64_val(bytes[body_end + 3]);
-            if v0 < 0 || v1 < 0 || v2 == -1 || v3 == -1 || (v2 == -2 && v3 != -2) {
-                return Err(MediaError::new(
-                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                    "unsupported media type",
-                ));
-            }
-            if v2 == -2 && v3 == -2 {
-                if (v1 & 0x0f) != 0 {
-                    return Err(MediaError::new(
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        "invalid media encoding",
-                    ));
-                }
-                out_buf[out_pos] = ((v0 as u8) << 2) | ((v1 as u8) >> 4);
-                out_pos += 1;
-            } else if v3 == -2 {
-                if (v2 & 0x03) != 0 {
-                    return Err(MediaError::new(
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        "invalid media encoding",
-                    ));
-                }
-                out_buf[out_pos] = ((v0 as u8) << 2) | ((v1 as u8) >> 4);
-                out_buf[out_pos + 1] = (((v1 as u8) & 0x0f) << 4) | ((v2 as u8) >> 2);
-                out_pos += 2;
-            } else {
-                out_buf[out_pos] = ((v0 as u8) << 2) | ((v1 as u8) >> 4);
-                out_buf[out_pos + 1] = (((v1 as u8) & 0x0f) << 4) | ((v2 as u8) >> 2);
-                out_buf[out_pos + 2] = (((v2 as u8) & 0x03) << 6) | (v3 as u8);
-                out_pos += 3;
-            }
-            flush_chunk(&out_buf[..out_pos], &mut hasher, writer, &mut total_written)?;
-        }
-        MediaEncoding::Base128 => {
-            if bytes.is_empty() || bytes.len() % 8 == 1 {
-                return Err(MediaError::new(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "invalid media encoding",
-                ));
-            }
-            let expected = (bytes.len() * 7) / 8;
-            if expected == 0 {
-                return Err(MediaError::new(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "invalid media encoding",
-                ));
-            }
-            if expected > max_bytes {
-                return Err(MediaError::new(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    format!("media exceeds the {max_mib} MiB limit"),
-                ));
-            }
-
-            let mut bit_buf: u32 = 0;
-            let mut bit_count: u8 = 0;
-            for &b in bytes {
-                if b > 0x7f {
-                    return Err(MediaError::new(
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        "invalid media encoding",
-                    ));
-                }
-                bit_buf = (bit_buf << 7) | u32::from(b);
-                bit_count += 7;
-                if bit_count >= 8 {
-                    bit_count -= 8;
-                    out_buf[out_pos] = ((bit_buf >> bit_count) & 0xff) as u8;
-                    out_pos += 1;
-                    if out_pos == out_buf.len() {
-                        flush_chunk(&out_buf[..out_pos], &mut hasher, writer, &mut total_written)?;
-                        out_pos = 0;
-                    }
-                }
-            }
-            if bit_count > 0 && (bit_buf & ((1u32 << bit_count) - 1)) != 0 {
-                return Err(MediaError::new(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "invalid media encoding",
-                ));
-            }
-            flush_chunk(&out_buf[..out_pos], &mut hasher, writer, &mut total_written)?;
-        }
-        MediaEncoding::Z85 => {
-            if bytes.is_empty() || bytes.len() % 5 == 1 {
-                return Err(MediaError::new(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "invalid media encoding",
-                ));
-            }
-            let full = bytes.len() / 5;
-            let rem_chars = bytes.len() % 5;
-            let rem_bytes = rem_chars.saturating_sub(1);
-            let expected = full * 4 + rem_bytes;
-            if expected == 0 {
-                return Err(MediaError::new(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "invalid media encoding",
-                ));
-            }
-            if expected > max_bytes {
-                return Err(MediaError::new(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    format!("media exceeds the {max_mib} MiB limit"),
-                ));
-            }
-
-            for group in bytes[..full * 5].chunks_exact(5) {
-                let mut acc: u64 = 0;
-                for &ch in group {
-                    let digit = z85_val(ch);
-                    if digit < 0 {
-                        return Err(MediaError::new(
-                            StatusCode::UNPROCESSABLE_ENTITY,
-                            "invalid media encoding",
-                        ));
-                    }
-                    acc = acc * 85 + (digit as u64);
-                }
-                if acc > u64::from(u32::MAX) {
-                    return Err(MediaError::new(
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        "invalid media encoding",
-                    ));
-                }
-                let word = (acc as u32).to_be_bytes();
-                out_buf[out_pos..out_pos + 4].copy_from_slice(&word);
-                out_pos += 4;
-                if out_pos + 4 > out_buf.len() {
-                    flush_chunk(&out_buf[..out_pos], &mut hasher, writer, &mut total_written)?;
-                    out_pos = 0;
-                }
-            }
-
-            if rem_chars > 0 {
-                let mut acc: u64 = 0;
-                for &ch in &bytes[full * 5..] {
-                    let digit = z85_val(ch);
-                    if digit < 0 {
-                        return Err(MediaError::new(
-                            StatusCode::UNPROCESSABLE_ENTITY,
-                            "invalid media encoding",
-                        ));
-                    }
-                    acc = acc * 85 + (digit as u64);
-                }
-                let max_tail = (1u64 << (rem_bytes * 8)) - 1;
-                if acc > max_tail {
-                    return Err(MediaError::new(
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        "invalid media encoding",
-                    ));
-                }
-                for j in (0..rem_bytes).rev() {
-                    out_buf[out_pos + j] = (acc & 0xff) as u8;
-                    acc >>= 8;
-                }
-                out_pos += rem_bytes;
-            }
-            flush_chunk(&out_buf[..out_pos], &mut hasher, writer, &mut total_written)?;
-        }
-    }
-
-    let sha256_hex = hex::encode(hasher.finalize());
-    Ok((u64::try_from(total_written).unwrap_or(0), sha256_hex))
+    let mut decoder = StreamingCodecDecoder::new(encoding, max_bytes, writer);
+    decoder.push_bytes(payload.as_bytes())?;
+    let (written, sha256, _writer) = decoder.finish()?;
+    Ok((written, sha256))
 }
 
 #[inline]
@@ -544,6 +699,548 @@ pub fn encode_z85(bytes: &[u8]) -> String {
         }
     }
     String::from_utf8(out).unwrap_or_default()
+}
+
+enum DataUrlPhase<W: Write, F> {
+    Header {
+        buf: Vec<u8>,
+        make_writer: Option<F>,
+    },
+    Decoding {
+        mime: String,
+        codec: StreamingCodecDecoder<W>,
+    },
+}
+
+struct StreamingDataUrlDecoder<W: Write, F> {
+    phase: DataUrlPhase<W, F>,
+    max_media_bytes: usize,
+}
+
+impl<W: Write, F> StreamingDataUrlDecoder<W, F>
+where
+    F: FnOnce() -> Result<W, MediaError>,
+{
+    fn new(max_media_bytes: usize, make_writer: F) -> Self {
+        Self {
+            phase: DataUrlPhase::Header {
+                buf: Vec::new(),
+                make_writer: Some(make_writer),
+            },
+            max_media_bytes,
+        }
+    }
+
+    fn push_bytes(&mut self, input: &[u8]) -> Result<(), MediaError> {
+        if input.is_empty() {
+            return Ok(());
+        }
+        match &mut self.phase {
+            DataUrlPhase::Decoding { codec, .. } => codec.push_bytes(input),
+            DataUrlPhase::Header { buf, make_writer } => {
+                let avail = MAX_DATA_URL_HEADER_LEN.saturating_sub(buf.len());
+                let scan_len = input.len().min(avail);
+                if let Some(rel_comma) = input[..scan_len].iter().position(|&b| b == b',') {
+                    buf.extend_from_slice(&input[..rel_comma]);
+                    let header_str = std::str::from_utf8(buf).map_err(|_| {
+                        MediaError::new(
+                            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                            "unsupported media type",
+                        )
+                    })?;
+                    let Some((mime, encoding)) = parse_data_url_header_prefix(header_str) else {
+                        return Err(MediaError::new(
+                            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                            "unsupported media type",
+                        ));
+                    };
+                    if !ALLOWED_MEDIA_MIMES.contains(&mime.as_str()) {
+                        return Err(MediaError::new(
+                            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                            "unsupported media type",
+                        ));
+                    }
+                    let factory = make_writer.take().ok_or_else(|| {
+                        MediaError::new(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "media writer already initialized",
+                        )
+                    })?;
+                    let writer = factory()?;
+                    let mut codec = StreamingCodecDecoder::new(encoding, self.max_media_bytes, writer);
+                    let remainder = &input[rel_comma + 1..];
+                    if !remainder.is_empty() {
+                        codec.push_bytes(remainder)?;
+                    }
+                    self.phase = DataUrlPhase::Decoding { mime, codec };
+                    Ok(())
+                } else {
+                    if buf.len().saturating_add(input.len()) >= MAX_DATA_URL_HEADER_LEN {
+                        return Err(MediaError::new(
+                            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                            "unsupported media type",
+                        ));
+                    }
+                    buf.extend_from_slice(input);
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    fn finish(self) -> Result<(String, u64, String, W), MediaError> {
+        match self.phase {
+            DataUrlPhase::Header { .. } => Err(MediaError::new(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "unsupported media type",
+            )),
+            DataUrlPhase::Decoding { mime, codec } => {
+                let (byte_length, sha256, writer) = codec.finish()?;
+                Ok((mime, byte_length, sha256, writer))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum JsonEscapeState {
+    None,
+    Slash,
+    Unicode { count: u8, val: u16 },
+}
+
+enum JsonObjPhase {
+    ExpectKeyOrEnd,
+    ReadKey {
+        buf: Vec<u8>,
+        escape: bool,
+        overflow: bool,
+    },
+    ExpectColon {
+        is_target: bool,
+    },
+    ExpectValue {
+        is_target: bool,
+    },
+    StreamTargetString {
+        escape: JsonEscapeState,
+    },
+    SkipString {
+        escape: bool,
+    },
+    SkipComposite {
+        depth: usize,
+        in_string: bool,
+        escape: bool,
+    },
+    SkipPrimitive,
+    ExpectCommaOrEnd,
+    Done,
+}
+
+struct JsonEnvelopeStream<W: Write, F> {
+    phase: JsonObjPhase,
+    decoded_target: bool,
+    inner: StreamingDataUrlDecoder<W, F>,
+}
+
+impl<W: Write, F> JsonEnvelopeStream<W, F>
+where
+    F: FnOnce() -> Result<W, MediaError>,
+{
+    fn new(inner: StreamingDataUrlDecoder<W, F>) -> Self {
+        Self {
+            phase: JsonObjPhase::ExpectKeyOrEnd,
+            decoded_target: false,
+            inner,
+        }
+    }
+
+    fn err_unsupported() -> MediaError {
+        MediaError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported media payload",
+        )
+    }
+
+    fn push_bytes(&mut self, input: &[u8]) -> Result<(), MediaError> {
+        let mut i = 0usize;
+        while i < input.len() {
+            // Fast path when streaming unescaped JSON string bytes directly into the codec.
+            if let JsonObjPhase::StreamTargetString {
+                escape: JsonEscapeState::None,
+            } = self.phase
+            {
+                let start = i;
+                while i < input.len() && input[i] != b'"' && input[i] != b'\\' {
+                    i += 1;
+                }
+                if i > start {
+                    self.inner.push_bytes(&input[start..i])?;
+                }
+                if i == input.len() {
+                    break;
+                }
+            }
+
+            let b = input[i];
+            i += 1;
+            match &mut self.phase {
+                JsonObjPhase::ExpectKeyOrEnd => {
+                    if b.is_ascii_whitespace() {
+                        continue;
+                    }
+                    if b == b'}' {
+                        self.phase = JsonObjPhase::Done;
+                    } else if b == b'"' {
+                        self.phase = JsonObjPhase::ReadKey {
+                            buf: Vec::with_capacity(8),
+                            escape: false,
+                            overflow: false,
+                        };
+                    } else {
+                        return Err(Self::err_unsupported());
+                    }
+                }
+                JsonObjPhase::ReadKey {
+                    buf,
+                    escape,
+                    overflow,
+                } => {
+                    if *escape {
+                        *escape = false;
+                        if buf.len() < 16 {
+                            buf.push(b);
+                        } else {
+                            *overflow = true;
+                        }
+                    } else if b == b'\\' {
+                        *escape = true;
+                    } else if b == b'"' {
+                        let is_target = !*overflow
+                            && !self.decoded_target
+                            && (buf.as_slice() == b"body" || buf.as_slice() == b"data");
+                        self.phase = JsonObjPhase::ExpectColon { is_target };
+                    } else if buf.len() < 16 {
+                        buf.push(b);
+                    } else {
+                        *overflow = true;
+                    }
+                }
+                JsonObjPhase::ExpectColon { is_target } => {
+                    if b.is_ascii_whitespace() {
+                        continue;
+                    }
+                    if b == b':' {
+                        let target = *is_target;
+                        self.phase = JsonObjPhase::ExpectValue { is_target: target };
+                    } else {
+                        return Err(Self::err_unsupported());
+                    }
+                }
+                JsonObjPhase::ExpectValue { is_target } => {
+                    if b.is_ascii_whitespace() {
+                        continue;
+                    }
+                    if b == b'"' {
+                        if *is_target {
+                            self.phase = JsonObjPhase::StreamTargetString {
+                                escape: JsonEscapeState::None,
+                            };
+                        } else {
+                            self.phase = JsonObjPhase::SkipString { escape: false };
+                        }
+                    } else if b == b'{' || b == b'[' {
+                        self.phase = JsonObjPhase::SkipComposite {
+                            depth: 1,
+                            in_string: false,
+                            escape: false,
+                        };
+                    } else {
+                        self.phase = JsonObjPhase::SkipPrimitive;
+                    }
+                }
+                JsonObjPhase::StreamTargetString { escape } => match *escape {
+                    JsonEscapeState::None => {
+                        if b == b'"' {
+                            self.decoded_target = true;
+                            self.phase = JsonObjPhase::ExpectCommaOrEnd;
+                        } else if b == b'\\' {
+                            *escape = JsonEscapeState::Slash;
+                        } else {
+                            self.inner.push_bytes(&[b])?;
+                        }
+                    }
+                    JsonEscapeState::Slash => match b {
+                        b'"' | b'\\' | b'/' => {
+                            *escape = JsonEscapeState::None;
+                            self.inner.push_bytes(&[b])?;
+                        }
+                        b'b' => {
+                            *escape = JsonEscapeState::None;
+                            self.inner.push_bytes(&[0x08])?;
+                        }
+                        b'f' => {
+                            *escape = JsonEscapeState::None;
+                            self.inner.push_bytes(&[0x0c])?;
+                        }
+                        b'n' => {
+                            *escape = JsonEscapeState::None;
+                            self.inner.push_bytes(b"\n")?;
+                        }
+                        b'r' => {
+                            *escape = JsonEscapeState::None;
+                            self.inner.push_bytes(b"\r")?;
+                        }
+                        b't' => {
+                            *escape = JsonEscapeState::None;
+                            self.inner.push_bytes(b"\t")?;
+                        }
+                        b'u' => {
+                            *escape = JsonEscapeState::Unicode { count: 0, val: 0 };
+                        }
+                        _ => return Err(Self::err_unsupported()),
+                    },
+                    JsonEscapeState::Unicode { count, val } => {
+                        let hex_digit = match b {
+                            b'0'..=b'9' => u16::from(b - b'0'),
+                            b'a'..=b'f' => u16::from(b - b'a' + 10),
+                            b'A'..=b'F' => u16::from(b - b'A' + 10),
+                            _ => return Err(Self::err_unsupported()),
+                        };
+                        let next_val = (val << 4) | hex_digit;
+                        let next_count = count + 1;
+                        if next_count == 4 {
+                            *escape = JsonEscapeState::None;
+                            let ch = char::from_u32(u32::from(next_val))
+                                .ok_or_else(Self::err_unsupported)?;
+                            let mut utf8 = [0u8; 4];
+                            let encoded = ch.encode_utf8(&mut utf8);
+                            self.inner.push_bytes(encoded.as_bytes())?;
+                        } else {
+                            *escape = JsonEscapeState::Unicode {
+                                count: next_count,
+                                val: next_val,
+                            };
+                        }
+                    }
+                },
+                JsonObjPhase::SkipString { escape } => {
+                    if *escape {
+                        *escape = false;
+                    } else if b == b'\\' {
+                        *escape = true;
+                    } else if b == b'"' {
+                        self.phase = JsonObjPhase::ExpectCommaOrEnd;
+                    }
+                }
+                JsonObjPhase::SkipComposite {
+                    depth,
+                    in_string,
+                    escape,
+                } => {
+                    if *in_string {
+                        if *escape {
+                            *escape = false;
+                        } else if b == b'\\' {
+                            *escape = true;
+                        } else if b == b'"' {
+                            *in_string = false;
+                        }
+                    } else if b == b'"' {
+                        *in_string = true;
+                    } else if b == b'{' || b == b'[' {
+                        *depth = depth.saturating_add(1);
+                    } else if b == b'}' || b == b']' {
+                        *depth = depth.saturating_sub(1);
+                        if *depth == 0 {
+                            self.phase = JsonObjPhase::ExpectCommaOrEnd;
+                        }
+                    }
+                }
+                JsonObjPhase::SkipPrimitive => {
+                    if b == b',' {
+                        self.phase = JsonObjPhase::ExpectKeyOrEnd;
+                    } else if b == b'}' {
+                        self.phase = JsonObjPhase::Done;
+                    } else if b.is_ascii_whitespace() {
+                        self.phase = JsonObjPhase::ExpectCommaOrEnd;
+                    }
+                }
+                JsonObjPhase::ExpectCommaOrEnd => {
+                    if b.is_ascii_whitespace() {
+                        continue;
+                    }
+                    if b == b',' {
+                        self.phase = JsonObjPhase::ExpectKeyOrEnd;
+                    } else if b == b'}' {
+                        self.phase = JsonObjPhase::Done;
+                    } else {
+                        return Err(Self::err_unsupported());
+                    }
+                }
+                JsonObjPhase::Done => {
+                    if !b.is_ascii_whitespace() {
+                        return Err(Self::err_unsupported());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(String, u64, String, W), MediaError> {
+        if !matches!(self.phase, JsonObjPhase::Done) || !self.decoded_target {
+            return Err(Self::err_unsupported());
+        }
+        self.inner.finish()
+    }
+}
+
+enum ChunkedPayloadMode<W: Write, F> {
+    Detect {
+        seen_leading_ws: bool,
+        inner: Option<StreamingDataUrlDecoder<W, F>>,
+    },
+    Direct(StreamingDataUrlDecoder<W, F>),
+    Json(JsonEnvelopeStream<W, F>),
+}
+
+/// Streams an arbitrary sequence of chunk slices (direct `data:<mime>;(base64|z85|base128),...`
+/// or JSON `{"body": "data:..."}` / `{"data": "data:..."}`, even when headers or codec quantums
+/// are split across chunk boundaries) directly into `writer` in constant RAM (`< 128 KiB`).
+pub fn stream_chunks_into_writer<I, W, F>(
+    chunks: I,
+    max_media_bytes: usize,
+    make_writer: F,
+) -> Result<(String, u64, String, W), MediaError>
+where
+    I: IntoIterator<Item = Result<String, MediaError>>,
+    W: Write,
+    F: FnOnce() -> Result<W, MediaError>,
+{
+    let mut mode = ChunkedPayloadMode::Detect {
+        seen_leading_ws: false,
+        inner: Some(StreamingDataUrlDecoder::new(max_media_bytes, make_writer)),
+    };
+
+    for chunk_res in chunks {
+        let chunk = chunk_res?;
+        let bytes = chunk.as_bytes();
+        if bytes.is_empty() {
+            continue;
+        }
+        match &mut mode {
+            ChunkedPayloadMode::Direct(dec) => dec.push_bytes(bytes)?,
+            ChunkedPayloadMode::Json(json_dec) => json_dec.push_bytes(bytes)?,
+            ChunkedPayloadMode::Detect {
+                seen_leading_ws,
+                inner,
+            } => {
+                if !*seen_leading_ws && bytes[0] == b'd' {
+                    let mut dec = inner.take().ok_or_else(|| {
+                        MediaError::new(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "decoder state unavailable",
+                        )
+                    })?;
+                    dec.push_bytes(bytes)?;
+                    mode = ChunkedPayloadMode::Direct(dec);
+                } else {
+                    let mut idx = 0usize;
+                    while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                        *seen_leading_ws = true;
+                        idx += 1;
+                    }
+                    if idx == bytes.len() {
+                        continue;
+                    }
+                    if bytes[idx] == b'{' {
+                        let dec = inner.take().ok_or_else(|| {
+                            MediaError::new(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "decoder state unavailable",
+                            )
+                        })?;
+                        let mut json_dec = JsonEnvelopeStream::new(dec);
+                        json_dec.push_bytes(&bytes[idx + 1..])?;
+                        mode = ChunkedPayloadMode::Json(json_dec);
+                    } else {
+                        return Err(MediaError::new(
+                            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                            "unsupported media payload",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    match mode {
+        ChunkedPayloadMode::Direct(dec) => dec.finish(),
+        ChunkedPayloadMode::Json(json_dec) => json_dec.finish(),
+        ChunkedPayloadMode::Detect { .. } => Err(MediaError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported media payload",
+        )),
+    }
+}
+
+/// Streams verified chunk strings incrementally through the chunked `base64`/`z85`/`base128`
+/// codec directly into an atomic `.bin` + `.meta.json` disk cache entry (honoring HTTP 451
+/// `write_unless_denied` and updating SQLite `content_dedup`) with ZERO full-payload string concat.
+pub fn stream_media_chunks_to_disk<I>(
+    cache: &CacheStore,
+    network: &str,
+    id: &str,
+    chunks: I,
+    max_media_bytes: usize,
+) -> Result<MediaDiskRecord, MediaError>
+where
+    I: IntoIterator<Item = Result<String, MediaError>>,
+{
+    let target = cache
+        .prepare_media_write(network, id)
+        .map_err(|e| MediaError::new(StatusCode::BAD_GATEWAY, format!("prepare media write: {e}")))?;
+
+    let tmp_path = target.bin_tmp_path.clone();
+    let decode_res = (|| -> Result<(String, u64, String), MediaError> {
+        let (mime, byte_length, sha256, mut writer) =
+            stream_chunks_into_writer(chunks, max_media_bytes, move || {
+                let file = File::create(&tmp_path).map_err(|e| {
+                    MediaError::new(StatusCode::BAD_GATEWAY, format!("create tmp file: {e}"))
+                })?;
+                Ok(BufWriter::with_capacity(64 * 1024, file))
+            })?;
+        writer
+            .flush()
+            .map_err(|e| MediaError::new(StatusCode::BAD_GATEWAY, format!("flush tmp file: {e}")))?;
+        Ok((mime, byte_length, sha256))
+    })();
+
+    let (mime, byte_length, sha256) = match decode_res {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = fs::remove_file(&target.bin_tmp_path);
+            return Err(err);
+        }
+    };
+
+    let meta = MediaDiskMeta {
+        mime,
+        byte_length,
+        sha256,
+    };
+    cache.commit_streamed_media(&target, &meta).map_err(|err| {
+        let _ = fs::remove_file(&target.bin_tmp_path);
+        let _ = fs::remove_file(&target.meta_tmp_path);
+        match err {
+            CacheError::Blocked451(reason) => {
+                MediaError::new(StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS, reason)
+            }
+            other => MediaError::new(StatusCode::BAD_GATEWAY, format!("commit media: {other}")),
+        }
+    })
 }
 
 /// Streams a validated passive media data URL (`base64`, `z85`, or `base128`) directly
