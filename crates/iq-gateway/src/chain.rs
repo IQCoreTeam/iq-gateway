@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::blockzilla::BlockzillaGetBlockClient;
 use crate::cache::ReadOutcome;
 use crate::config::{GatewayConfig, NetworkMode, is_valid_solana_pubkey};
 use crate::media::{MediaError, decode_inline_data_url};
@@ -207,6 +208,8 @@ pub struct ChainClient {
     metrics: Arc<GatewayMetrics>,
     verified: Arc<VerifiedControllers>,
     staged_stats: StagedIngestCounters,
+    blockzilla: Option<BlockzillaGetBlockClient>,
+    hedge_wins_backup: AtomicU64,
 }
 
 impl ChainClient {
@@ -218,6 +221,13 @@ impl ChainClient {
         let http = Client::builder()
             .timeout(Duration::from_secs(RPC_TIMEOUT_SECS))
             .build()?;
+        let blockzilla = match config.blockzilla_getblock_url {
+            Some(ref url) => Some(BlockzillaGetBlockClient::new(
+                url.clone(),
+                config.blockzilla_timeout_ms,
+            )?),
+            None => None,
+        };
         Ok(Self {
             http,
             config,
@@ -225,6 +235,32 @@ impl ChainClient {
             metrics,
             verified,
             staged_stats: StagedIngestCounters::default(),
+            blockzilla,
+            hedge_wins_backup: AtomicU64::new(0),
+        })
+    }
+
+    pub fn blockzilla_getblock_health(&self) -> Value {
+        self.blockzilla.as_ref().map_or_else(
+            || json!({ "enabled": false }),
+            BlockzillaGetBlockClient::health_snapshot,
+        )
+    }
+
+    pub fn hedge_health(&self) -> Value {
+        let enabled = self.config.solana_backup_rpc_url.is_some() && self.config.rpc_hedge_delay_ms > 0;
+        json!({
+            "enabled": enabled,
+            "delayMs": if enabled { self.config.rpc_hedge_delay_ms } else { 0 },
+            "backupWins": self.hedge_wins_backup.load(Ordering::Relaxed),
+        })
+    }
+
+    pub fn rpc_pool_health(&self) -> Value {
+        json!({
+            "solanaEndpoints": self.config.solana_rpc_endpoints.len(),
+            "heliusEnabled": self.config.helius_enabled,
+            "hedge": self.hedge_health(),
         })
     }
 
@@ -257,7 +293,41 @@ impl ChainClient {
         }
     }
 
-    async fn solana_rpc(&self, method: &str, params: Value) -> Result<Value, String> {
+    async fn solana_rpc_single(&self, url: &str, method: &str, params: &Value) -> Result<Value, String> {
+        self.metrics.rpc_calls_total.fetch_add(1, Ordering::Relaxed);
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params,
+        });
+        let resp = self
+            .http
+            .post(url)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| {
+                self.metrics.rpc_errors_total.fetch_add(1, Ordering::Relaxed);
+                format!("solana rpc transport error: {e}")
+            })?;
+        let status = resp.status();
+        if status.as_u16() == 429 || status.is_server_error() {
+            self.metrics.rpc_errors_total.fetch_add(1, Ordering::Relaxed);
+            return Err(format!("solana rpc http {}", status.as_u16()));
+        }
+        let body = resp.json::<Value>().await.map_err(|e| {
+            self.metrics.rpc_errors_total.fetch_add(1, Ordering::Relaxed);
+            format!("solana rpc json decode error: {e}")
+        })?;
+        if let Some(err) = body.get("error") {
+            self.metrics.rpc_errors_total.fetch_add(1, Ordering::Relaxed);
+            return Err(format!("solana rpc error: {err}"));
+        }
+        Ok(body.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    async fn solana_rpc_pool(&self, method: &str, params: &Value) -> Result<Value, String> {
         let endpoints = &self.config.solana_rpc_endpoints;
         if endpoints.is_empty() {
             return Err("no Solana RPC endpoints configured".to_string());
@@ -270,43 +340,64 @@ impl ChainClient {
             let Some(url) = endpoints.get(idx) else {
                 continue;
             };
-            self.metrics.rpc_calls_total.fetch_add(1, Ordering::Relaxed);
-            let payload = json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": method,
-                "params": params,
-            });
-            match self.http.post(url).json(&payload).send().await {
-                Ok(resp) => {
-                    let status = resp.status();
-                    if status.as_u16() == 429 || status.is_server_error() {
-                        self.metrics.rpc_errors_total.fetch_add(1, Ordering::Relaxed);
-                        last_err = format!("solana rpc http {}", status.as_u16());
-                        continue;
-                    }
-                    match resp.json::<Value>().await {
-                        Ok(body) => {
-                            if let Some(err) = body.get("error") {
-                                self.metrics.rpc_errors_total.fetch_add(1, Ordering::Relaxed);
-                                last_err = format!("solana rpc error: {err}");
-                                continue;
-                            }
-                            return Ok(body.get("result").cloned().unwrap_or(Value::Null));
-                        }
-                        Err(e) => {
-                            self.metrics.rpc_errors_total.fetch_add(1, Ordering::Relaxed);
-                            last_err = format!("solana rpc json decode error: {e}");
-                        }
-                    }
-                }
-                Err(e) => {
-                    self.metrics.rpc_errors_total.fetch_add(1, Ordering::Relaxed);
-                    last_err = format!("solana rpc transport error: {e}");
-                }
+            match self.solana_rpc_single(url, method, params).await {
+                Ok(v) => return Ok(v),
+                Err(err) => last_err = err,
             }
         }
         Err(last_err)
+    }
+
+    async fn solana_rpc(&self, method: &str, params: Value) -> Result<Value, String> {
+        let Some(ref backup_url) = self.config.solana_backup_rpc_url else {
+            return self.solana_rpc_pool(method, &params).await;
+        };
+        if self.config.rpc_hedge_delay_ms == 0 {
+            return self.solana_rpc_pool(method, &params).await;
+        }
+        let delay = Duration::from_millis(self.config.rpc_hedge_delay_ms);
+        let primary_fut = self.solana_rpc_pool(method, &params);
+        tokio::pin!(primary_fut);
+
+        tokio::select! {
+            res = &mut primary_fut => {
+                if res.is_ok() {
+                    return res;
+                }
+                match self.solana_rpc_single(backup_url, method, &params).await {
+                    Ok(v) => {
+                        self.hedge_wins_backup.fetch_add(1, Ordering::Relaxed);
+                        Ok(v)
+                    }
+                    Err(_) => res,
+                }
+            }
+            () = tokio::time::sleep(delay) => {
+                let backup_fut = self.solana_rpc_single(backup_url, method, &params);
+                tokio::pin!(backup_fut);
+                tokio::select! {
+                    res = &mut primary_fut => {
+                        if res.is_ok() {
+                            return res;
+                        }
+                        match backup_fut.await {
+                            Ok(v) => {
+                                self.hedge_wins_backup.fetch_add(1, Ordering::Relaxed);
+                                Ok(v)
+                            }
+                            Err(_) => res,
+                        }
+                    }
+                    res = &mut backup_fut => {
+                        if let Ok(v) = res {
+                            self.hedge_wins_backup.fetch_add(1, Ordering::Relaxed);
+                            return Ok(v);
+                        }
+                        primary_fut.await
+                    }
+                }
+            }
+        }
     }
 
     async fn evm_rpc(&self, net: NetworkMode, method: &str, params: Value) -> Result<Value, String> {
@@ -351,14 +442,29 @@ impl ChainClient {
     /// fail-closed `meta.err` / `receipt.status == 1`, ALT lookup safety, and zero
     /// transient-error negative-cache poisoning.
     pub async fn read_asset(&self, net: NetworkMode, id: &str) -> ReadOutcome<ChainAsset> {
+        self.read_asset_with_slot_hint(net, id, None).await
+    }
+
+    pub async fn read_asset_with_slot_hint(
+        &self,
+        net: NetworkMode,
+        id: &str,
+        slot_hint: Option<u64>,
+    ) -> ReadOutcome<ChainAsset> {
         if net.is_evm() {
             self.read_evm_asset(net, id).await
         } else {
-            self.read_solana_asset(id).await
+            self.read_solana_asset(id, slot_hint).await
         }
     }
 
-    async fn read_solana_asset(&self, sig: &str) -> ReadOutcome<ChainAsset> {
+    async fn read_solana_asset(&self, sig: &str, slot_hint: Option<u64>) -> ReadOutcome<ChainAsset> {
+        if let (Some(bz), Some(slot)) = (&self.blockzilla, slot_hint)
+            && let Some(asset) = bz.fetch_asset_at_slot(slot, sig).await
+        {
+            return ReadOutcome::Found(asset);
+        }
+
         let tx = match self
             .solana_rpc(
                 "getTransaction",

@@ -8,8 +8,14 @@ default-run = "iq-gateway"
 [lints]
 workspace = true
 
+[features]
+default = []
+blockzilla-r2 = ["dep:blockzilla-compact-v2-reader", "dep:blockzilla-model"]
+
 [dependencies]
 iq_gateway_rust_gen = { path = "../../gen", features = ["std", "json", "tokio", "axum"] }
+blockzilla-compact-v2-reader = { git = "https://github.com/blockzilla-dev/blockzilla.git", rev = "c826109", features = ["http"], optional = true }
+blockzilla-model = { git = "https://github.com/blockzilla-dev/blockzilla.git", rev = "c826109", optional = true }
 arc-swap = "1.7"
 axum = { version = "0.8" }
 bytes = "1"

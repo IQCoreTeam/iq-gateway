@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+pub mod blockzilla;
 pub mod cache;
 pub mod chain;
 pub mod config;
@@ -9,9 +10,11 @@ pub mod media;
 pub mod metrics;
 pub mod routes;
 pub mod site;
+pub mod site_chunked;
 pub mod sse;
 pub mod tpu;
 pub mod tx_filter;
+pub mod ui;
 pub mod verified;
 
 pub use config::{GatewayConfig, NetworkMode, TpuConfig, TpuMode};

@@ -6,9 +6,9 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
-use axum::middleware;
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -17,11 +17,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
-use tower_http::cors::{Any, CorsLayer};
 
 use crate::auth::authenticate_admin_header;
+use crate::blockzilla::{BackfillRequest, BlockzillaBackfillManager};
 use crate::cache::{
     CacheEntryType, CacheError, CacheStore, DurableRowRecord, MediaDiskRecord, ReadOutcome,
+    RefIndexRecord, RefQueryFilter,
 };
 use crate::chain::{ChainAsset, ChainClient, NotifyVerification, decode_asset_bytes};
 use crate::config::{
@@ -41,8 +42,13 @@ use crate::site::{
     parse_http_range, parse_manifest, rfc9530_sha256_digest, rfc9530_sha256_digest_from_hex,
     sandbox_subdomain_label, sha256_etag, sniff_image_mime, verify_sha256,
 };
+use crate::site_chunked::{
+    SiteChunkError, SitePolicy, SpaFallbackRule, VerifiedObjectDiskCache,
+    apply_site_policy_headers, parse_site_policy, read_chunked_site_range, verified_objects_dir,
+};
 use crate::sse::SseHub;
 use crate::tpu::TpuRelay;
+use crate::ui;
 use crate::verified::{
     SiteRequestDecisionInput, VerifiedControllers, VerifiedHostClass, VerifiedIngestChain,
     VerifiedPathClass, VerifiedRangeOutcome, cache_control_value, csp_header_value,
@@ -66,6 +72,8 @@ pub struct AppState {
     pub prewarm: Arc<MediaPrewarmQueue>,
     pub sse: Arc<SseHub>,
     pub tpu: Option<Arc<TpuRelay>>,
+    pub verified_objects: Arc<VerifiedObjectDiskCache>,
+    pub blockzilla_backfill: Arc<BlockzillaBackfillManager>,
 }
 
 impl AppState {
@@ -101,6 +109,13 @@ impl AppState {
         )
         .await
         .map_err(std::io::Error::other)?;
+        let verified_objects = Arc::new(VerifiedObjectDiskCache::new(
+            verified_objects_dir(&config.cache_dir),
+            config.site_chunk_cache_bytes,
+        ));
+        let blockzilla_backfill = Arc::new(BlockzillaBackfillManager::new(
+            config.blockzilla_archive_url.clone(),
+        ));
 
         Ok(Arc::new(Self {
             config,
@@ -116,19 +131,21 @@ impl AppState {
             prewarm,
             sse,
             tpu,
+            verified_objects,
+            blockzilla_backfill,
         }))
     }
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
-
     let metrics_for_mw = Arc::clone(&state.metrics);
 
     Router::new()
+        .route("/", get(home_handler))
+        .route("/setup", get(setup_handler))
+        .route("/setup/SKILL.md", get(setup_skill_handler))
+        .route("/openapi.json", get(openapi_handler))
+        .route("/docs", get(docs_handler))
         .route("/health", get(health_handler))
         .route("/version", get(version_handler))
         .route("/metrics", get(metrics_handler))
@@ -141,9 +158,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/tpu/health", get(tpu_health_handler))
         .route("/img/{id}", get(img_handler))
         .route("/view/{id}", get(view_handler))
-        .route("/site/{sig}", get(site_root_handler))
-        .route("/site/{sig}/{*path}", get(site_path_handler))
+        .route("/site/{sig}", get(site_root_handler).head(site_root_handler))
+        .route(
+            "/site/{sig}/{*path}",
+            get(site_path_handler).head(site_path_handler),
+        )
         .route("/search", get(search_handler))
+        .route("/v1/query", post(v1_query_handler))
+        .route("/v1/query/stats", get(v1_query_stats_handler))
         .route("/table/{pda}/notify", post(solana_notify_handler))
         .route("/table/{root}/{name}/notify", post(evm_notify_handler))
         .route("/table/{pda}/subscribe", get(solana_subscribe_handler))
@@ -163,12 +185,48 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/admin/block-data/{id}",
             delete(admin_unblock_data_handler),
         )
+        .route(
+            "/admin/backfill/blockzilla",
+            post(admin_blockzilla_backfill_handler),
+        )
+        .route(
+            "/admin/backfill/blockzilla/status",
+            get(admin_blockzilla_backfill_status_handler),
+        )
         .with_state(state)
-        .layer(cors)
+        .layer(middleware::from_fn(cors_preserving_site_policy))
         .layer(middleware::from_fn_with_state(
             metrics_for_mw,
             server_timing_middleware,
         ))
+}
+
+async fn cors_preserving_site_policy(req: Request, next: Next) -> Response {
+    if req.method() == Method::OPTIONS {
+        let mut res = StatusCode::NO_CONTENT.into_response();
+        insert_header(res.headers_mut(), "access-control-allow-origin", "*");
+        insert_header(
+            res.headers_mut(),
+            "access-control-allow-methods",
+            "GET, POST, PUT, DELETE, HEAD, OPTIONS",
+        );
+        insert_header(
+            res.headers_mut(),
+            "access-control-allow-headers",
+            "Authorization, Content-Type, Range, If-None-Match, X-Cache-Snapshot-Token",
+        );
+        return res;
+    }
+    let mut res = next.run(req).await;
+    let has_site_cors_policy = res
+        .headers()
+        .get(header::VARY)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("origin"));
+    if !has_site_cors_policy && !res.headers().contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN) {
+        insert_header(res.headers_mut(), "access-control-allow-origin", "*");
+    }
+    res
 }
 
 fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
@@ -201,6 +259,28 @@ fn insert_header(headers: &mut HeaderMap, name: &'static str, value: &str) {
     }
 }
 
+// ---- /, /setup, /setup/SKILL.md, /openapi.json, /docs ----
+
+async fn home_handler() -> Response {
+    ui::home_response()
+}
+
+async fn setup_handler() -> Response {
+    ui::setup_wizard_response()
+}
+
+async fn setup_skill_handler() -> Response {
+    ui::setup_skill_response()
+}
+
+async fn docs_handler() -> Response {
+    ui::docs_response()
+}
+
+async fn openapi_handler(State(state): State<Arc<AppState>>) -> Response {
+    Json(ui::build_openapi_spec(&state.config.version)).into_response()
+}
+
 // ---- /health, /version, /metrics, /.well-known ----
 
 async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
@@ -214,6 +294,8 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
         || json!({ "enabled": false, "mode": "disabled" }),
         |relay| relay.health(),
     );
+    let (chunk_entries, chunk_bytes, chunk_max_bytes) = state.verified_objects.stats();
+    let query_stats = state.cache.ref_index_stats().ok();
 
     Json(json!({
         "status": "ok",
@@ -221,12 +303,24 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Response {
         "version": state.config.version,
         "uptime": uptime,
         "chains": NetworkMode::all_names(),
+        "rpc": state.chain.rpc_pool_health(),
         "inflight": inflight,
         "inflightMedia": inflight_media,
         "media": {
             "maxMediaMib": state.config.effective_max_media_mib(),
             "prewarm": state.prewarm.stats(),
             "stagedIngest": state.chain.staged_ingest_snapshot(),
+        },
+        "chunkedSite": {
+            "enabled": state.verified_objects.enabled(),
+            "entries": chunk_entries,
+            "bytes": chunk_bytes,
+            "maxBytes": chunk_max_bytes,
+        },
+        "blockzilla": {
+            "getBlock": state.chain.blockzilla_getblock_health(),
+            "backfill": state.blockzilla_backfill.snapshot(),
+            "queryIndex": query_stats,
         },
         "tpu": tpu,
         "sse": {
@@ -352,12 +446,20 @@ async fn load_asset_read_through(
         };
     }
 
+    let slot_hint = if net == NetworkMode::Solana {
+        state.cache.get_sig_slot(id).ok().flatten()
+    } else {
+        None
+    };
+
     let chain = Arc::clone(&state.chain);
     let id_owned = id.to_string();
     let (outcome, _was_waiter) = state
         .inflight_assets
         .run(&cache_key, move || async move {
-            chain.read_asset(net, &id_owned).await
+            chain
+                .read_asset_with_slot_hint(net, &id_owned, slot_hint)
+                .await
         })
         .await;
 
@@ -368,6 +470,20 @@ async fn load_asset_read_through(
                     .cache
                     .write_unless_denied(CacheEntryType::Data, id, &cache_key, &serialized)?;
             }
+            let _ = state.cache.record_ref_index_item(&RefIndexRecord {
+                sig: asset.id.clone(),
+                network: net.as_str().to_string(),
+                writer: asset.signer.clone(),
+                table_pda: None,
+                ref_key: None,
+                instruction: Some("code_in".to_string()),
+                kind: serde_json::from_str::<Value>(&asset.data)
+                    .ok()
+                    .and_then(|v| v.get("kind").and_then(Value::as_str).map(ToOwned::to_owned)),
+                slot: asset.slot,
+                block_time: asset.block_time,
+                metadata_json: (!asset.metadata.is_empty()).then_some(asset.metadata.clone()),
+            });
         }
         ReadOutcome::PermanentMiss => {
             state
@@ -713,15 +829,17 @@ async fn view_handler(
 
 async fn site_root_handler(
     State(state): State<Arc<AppState>>,
+    method: Method,
     headers: HeaderMap,
     Path(sig): Path<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    serve_site_request(&state, &headers, &sig, "", &query).await
+    serve_site_request(&state, &method, &headers, &sig, "", &query).await
 }
 
 async fn site_path_handler(
     State(state): State<Arc<AppState>>,
+    method: Method,
     headers: HeaderMap,
     uri: Uri,
     Path((sig, path)): Path<(String, String)>,
@@ -743,11 +861,12 @@ async fn site_path_handler(
             });
         return json_error(StatusCode::BAD_REQUEST, "unsafe site path");
     }
-    serve_site_request(&state, &headers, &sig, &path, &query).await
+    serve_site_request(&state, &method, &headers, &sig, &path, &query).await
 }
 
 async fn serve_site_request(
     state: &AppState,
+    method: &Method,
     headers: &HeaderMap,
     sig: &str,
     raw_path: &str,
@@ -836,6 +955,8 @@ async fn serve_site_request(
         Ok(m) => m,
         Err((status, msg)) => return json_error(status, msg),
     };
+    let site_policy = load_site_policy(state, net, &manifest).await;
+    let request_origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
 
     let trimmed_path = raw_path.trim_start_matches('/');
     let lookup_path = if trimmed_path.is_empty() {
@@ -847,6 +968,37 @@ async fn serve_site_request(
     let (target_entry, serve_path, direct_found, used_fallback) =
         if let Some(entry) = manifest.files.get(lookup_path) {
             (entry.clone(), lookup_path.to_string(), true, false)
+        } else if let Some(ref policy) = site_policy
+            && let Some(ref spa_rule) = policy.spa_fallback
+        {
+            match spa_rule {
+                SpaFallbackRule::Enabled(false) => {
+                    let mut res = json_error(StatusCode::NOT_FOUND, "site file not found");
+                    res.headers_mut()
+                        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                    return res;
+                }
+                SpaFallbackRule::Enabled(true) => {
+                    if let Some(idx_entry) = manifest.files.get(&manifest.index_path) {
+                        (idx_entry.clone(), manifest.index_path.clone(), false, true)
+                    } else {
+                        let mut res = json_error(StatusCode::NOT_FOUND, "site file not found");
+                        res.headers_mut()
+                            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                        return res;
+                    }
+                }
+                SpaFallbackRule::TargetPath(target_p) => {
+                    if let Some(entry) = manifest.files.get(target_p) {
+                        (entry.clone(), target_p.clone(), false, true)
+                    } else {
+                        let mut res = json_error(StatusCode::NOT_FOUND, "site file not found");
+                        res.headers_mut()
+                            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                        return res;
+                    }
+                }
+            }
         } else if let Some(ref fb) = manifest.fallback {
             let fb_path = manifest
                 .fallback_path
@@ -884,6 +1036,21 @@ async fn serve_site_request(
             .moderation_blocked_451_total
             .fetch_add(1, Ordering::Relaxed);
         return blocked_451_response(&target_entry.id, &blocked.reason);
+    }
+
+    // PR #40 Verified Chunked /site File Streaming (HTTP 200 / 206 / 416 / 422 + HEAD).
+    if let Some(ref chunked) = target_entry.chunked {
+        return serve_chunked_site_file(
+            state,
+            method,
+            headers,
+            net,
+            chunked,
+            &serve_path,
+            site_policy.as_ref(),
+            request_origin,
+        )
+        .await;
     }
 
     let file_asset = match load_asset_read_through(state, net, &target_entry.id, false).await {
@@ -1020,7 +1187,14 @@ async fn serve_site_request(
         return res;
     }
 
-    let mut res = (StatusCode::OK, bytes).into_response();
+    let is_svg = mime == "image/svg+xml" || is_svg_payload(&bytes);
+    let mut res = if *method == Method::HEAD {
+        let mut r = StatusCode::OK.into_response();
+        insert_header(r.headers_mut(), "content-length", &bytes.len().to_string());
+        r
+    } else {
+        (StatusCode::OK, bytes).into_response()
+    };
     insert_header(res.headers_mut(), "content-type", mime);
     insert_header(res.headers_mut(), "accept-ranges", "bytes");
     insert_header(res.headers_mut(), "content-digest", &full_repr_digest);
@@ -1037,8 +1211,150 @@ async fn serve_site_request(
     if let Some(csp) = csp_header_value(decision.csp_header) {
         insert_header(res.headers_mut(), "content-security-policy", csp);
     }
+    if let Some(ref policy) = site_policy {
+        apply_site_policy_headers(res.headers_mut(), policy, request_origin, is_svg);
+    }
     if used_fallback {
         insert_header(res.headers_mut(), "x-iq-fallback", "true");
+    }
+    res
+}
+
+async fn load_site_policy(
+    state: &AppState,
+    net: NetworkMode,
+    manifest: &SiteManifest,
+) -> Option<SitePolicy> {
+    let entry = manifest.files.get("_site.json")?;
+    if entry.chunked.is_some() {
+        return None;
+    }
+    let asset = match load_asset_read_through(state, net, &entry.id, false).await {
+        Ok(ReadOutcome::Found(a)) => a,
+        _ => return None,
+    };
+    let raw = decode_asset_bytes(&asset.data);
+    parse_site_policy(&raw)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_chunked_site_file(
+    state: &AppState,
+    method: &Method,
+    headers: &HeaderMap,
+    net: NetworkMode,
+    chunked: &crate::site_chunked::ChunkedSiteFile,
+    serve_path: &str,
+    site_policy: Option<&SitePolicy>,
+    request_origin: Option<&str>,
+) -> Response {
+    let total_len = usize::try_from(chunked.bytes).unwrap_or(usize::MAX);
+    let range_header = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let parsed_range = parse_http_range(range_header, total_len);
+    if parsed_range == ParsedRange::Unsatisfiable {
+        let mut res = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+        insert_header(
+            res.headers_mut(),
+            "content-range",
+            &format!("bytes */{}", chunked.bytes),
+        );
+        insert_header(res.headers_mut(), "cache-control", "no-store");
+        return res;
+    }
+
+    let mime = mime_type_for_path(serve_path);
+    if *method == Method::HEAD {
+        let mut res = StatusCode::OK.into_response();
+        insert_header(res.headers_mut(), "content-type", mime);
+        insert_header(res.headers_mut(), "content-length", &chunked.bytes.to_string());
+        insert_header(res.headers_mut(), "accept-ranges", "bytes");
+        insert_header(res.headers_mut(), "x-content-type-options", "nosniff");
+        insert_header(res.headers_mut(), "x-iq-verified", "true");
+        insert_header(res.headers_mut(), "x-iq-resolved-id", &chunked.index.id);
+        insert_header(res.headers_mut(), "cache-control", "public, max-age=31536000, immutable");
+        if let Some(policy) = site_policy {
+            apply_site_policy_headers(res.headers_mut(), policy, request_origin, false);
+        }
+        return res;
+    }
+
+    let (start_u64, end_u64, is_partial) = match parsed_range {
+        ParsedRange::Valid { start, end } => (
+            u64::try_from(start).unwrap_or(0),
+            u64::try_from(end).unwrap_or(0),
+            true,
+        ),
+        ParsedRange::None => (0, chunked.bytes.saturating_sub(1), false),
+        ParsedRange::Unsatisfiable => unreachable!(),
+    };
+
+    let fetch_raw = |obj_id: String| async move {
+        if let Ok(Some(blocked)) = state.cache.is_blocked(&obj_id) {
+            return Err(SiteChunkError::new(
+                StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+                blocked.reason,
+            ));
+        }
+        match load_asset_read_through(state, net, &obj_id, false).await {
+            Ok(ReadOutcome::Found(asset)) => Ok(Some(asset.data)),
+            Ok(ReadOutcome::PermanentMiss) => Ok(None),
+            Ok(ReadOutcome::TransientError(err)) => {
+                Err(SiteChunkError::new(StatusCode::BAD_GATEWAY, err))
+            }
+            Err(CacheError::Blocked451(reason)) => Err(SiteChunkError::new(
+                StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+                reason,
+            )),
+            Err(err) => Err(SiteChunkError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                err.to_string(),
+            )),
+        }
+    };
+
+    let payload = match read_chunked_site_range(
+        chunked,
+        start_u64,
+        end_u64,
+        Some(state.verified_objects.as_ref()),
+        fetch_raw,
+    )
+    .await
+    {
+        Ok(bytes) => bytes,
+        Err(err) if err.status == StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS => {
+            return blocked_451_response(&chunked.index.id, &err.message);
+        }
+        Err(err) => return json_error(err.status, err.message),
+    };
+
+    let digest = rfc9530_sha256_digest(&payload);
+    let status = if is_partial {
+        StatusCode::PARTIAL_CONTENT
+    } else {
+        StatusCode::OK
+    };
+    let byte_len = payload.len();
+    let mut res = (status, payload).into_response();
+    insert_header(res.headers_mut(), "content-type", mime);
+    insert_header(res.headers_mut(), "content-length", &byte_len.to_string());
+    insert_header(res.headers_mut(), "accept-ranges", "bytes");
+    insert_header(res.headers_mut(), "content-digest", &digest);
+    if is_partial {
+        insert_header(
+            res.headers_mut(),
+            "content-range",
+            &format!("bytes {start_u64}-{end_u64}/{}", chunked.bytes),
+        );
+    } else {
+        insert_header(res.headers_mut(), "repr-digest", &digest);
+    }
+    insert_header(res.headers_mut(), "x-content-type-options", "nosniff");
+    insert_header(res.headers_mut(), "x-iq-verified", "true");
+    insert_header(res.headers_mut(), "x-iq-resolved-id", &chunked.index.id);
+    insert_header(res.headers_mut(), "cache-control", "public, max-age=31536000, immutable");
+    if let Some(policy) = site_policy {
+        apply_site_policy_headers(res.headers_mut(), policy, request_origin, false);
     }
     res
 }
@@ -1409,6 +1725,7 @@ async fn evm_notify_handler(
 #[derive(Debug, Deserialize)]
 struct RowsQuery {
     network: Option<String>,
+    kind: Option<String>,
     limit: Option<usize>,
 }
 
@@ -1511,7 +1828,16 @@ async fn solana_rows_handler(
         return json_error(StatusCode::BAD_REQUEST, "invalid table PDA");
     }
     let limit = query.limit.unwrap_or(50).clamp(1, 100);
-    let page_key = format!("solana:{pda}:limit={limit}");
+    let kind_filter = query
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let page_key = match &kind_filter {
+        Some(k) => format!("solana:{pda}:kind={k}:limit={limit}"),
+        None => format!("solana:{pda}:limit={limit}"),
+    };
 
     // L1 memory or L2 disk head-page hit: trigger throttled background refresh on BOTH tiers!
     match state.cache.get_blob(CacheEntryType::Rows, &pda, &page_key) {
@@ -1527,7 +1853,9 @@ async fn solana_rows_handler(
                     row_count,
                     row_count == limit,
                 );
-                spawn_solana_head_refresh(Arc::clone(&state), pda, page_key, limit);
+                if kind_filter.is_none() {
+                    spawn_solana_head_refresh(Arc::clone(&state), pda, page_key, limit);
+                }
                 return Json(parsed).into_response();
             }
         }
@@ -1548,7 +1876,10 @@ async fn solana_rows_handler(
         persist_discovered_solana_rows(&state.cache, &pda, discovered);
     }
 
-    match state.cache.list_durable_rows("solana", "", &pda, limit) {
+    match state
+        .cache
+        .list_durable_rows_filtered("solana", "", &pda, kind_filter.as_deref(), limit)
+    {
         Ok(records) => {
             let rows: Vec<Value> = records
                 .iter()
@@ -1562,6 +1893,7 @@ async fn solana_rows_handler(
             );
             let payload = json!({
                 "tablePda": pda,
+                "kind": kind_filter,
                 "count": rows.len(),
                 "limit": limit,
                 "rows": rows,
@@ -1866,6 +2198,156 @@ async fn admin_unblock_data_handler(
         Ok(removed) => Json(json!({ "ok": true, "id": id, "removed": removed })).into_response(),
         Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     }
+}
+
+// ---- Structured Query (`POST /v1/query`, `GET /v1/query/stats`) & Blockzilla Backfill ----
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RangeFilterBody {
+    min: Option<u64>,
+    max: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SignedRangeFilterBody {
+    min: Option<i64>,
+    max: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct V1QueryRequest {
+    writers: Option<Vec<String>>,
+    tables: Option<Vec<String>>,
+    ref_keys: Option<Vec<String>>,
+    instructions: Option<Vec<String>>,
+    kinds: Option<Vec<String>>,
+    slot_range: Option<RangeFilterBody>,
+    block_time_range: Option<SignedRangeFilterBody>,
+    sort: Option<String>,
+    limit: Option<usize>,
+    cursor: Option<String>,
+    include_metadata: Option<bool>,
+}
+
+async fn v1_query_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<V1QueryRequest>,
+) -> Response {
+    let started = Instant::now();
+    if let Some(ref sr) = req.slot_range
+        && let (Some(min), Some(max)) = (sr.min, sr.max)
+        && min > max
+    {
+        return json_error(StatusCode::BAD_REQUEST, "slotRange.min cannot exceed slotRange.max");
+    }
+    if let Some(ref btr) = req.block_time_range
+        && let (Some(min), Some(max)) = (btr.min, btr.max)
+        && min > max
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "blockTimeRange.min cannot exceed blockTimeRange.max",
+        );
+    }
+    let sort_asc = match req.sort.as_deref() {
+        None | Some("slot_desc") => false,
+        Some("slot_asc") => true,
+        Some(_) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "sort must be \"slot_desc\" or \"slot_asc\"",
+            );
+        }
+    };
+    let offset = match req.cursor.as_deref() {
+        None | Some("") => 0,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(v) => v,
+            Err(_) => return json_error(StatusCode::BAD_REQUEST, "invalid cursor"),
+        },
+    };
+    let clean_vec = |v: Option<Vec<String>>| -> Vec<String> {
+        v.unwrap_or_default()
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .take(64)
+            .collect()
+    };
+    let filter = RefQueryFilter {
+        writers: clean_vec(req.writers),
+        tables: clean_vec(req.tables),
+        ref_keys: clean_vec(req.ref_keys),
+        instructions: clean_vec(req.instructions),
+        kinds: clean_vec(req.kinds),
+        slot_min: req.slot_range.as_ref().and_then(|r| r.min),
+        slot_max: req.slot_range.as_ref().and_then(|r| r.max),
+        block_time_min: req.block_time_range.as_ref().and_then(|r| r.min),
+        block_time_max: req.block_time_range.as_ref().and_then(|r| r.max),
+        sort_asc,
+        limit: req.limit.unwrap_or(50).clamp(1, 200),
+        offset,
+        include_metadata: req.include_metadata.unwrap_or(false),
+    };
+
+    match state.cache.query_ref_index(&filter) {
+        Ok((items, next_cursor)) => Json(json!({
+            "items": items,
+            "count": items.len(),
+            "nextCursor": next_cursor,
+            "tookMs": u64::try_from(started.elapsed().as_millis()).unwrap_or(0),
+        }))
+        .into_response(),
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+async fn v1_query_stats_handler(State(state): State<Arc<AppState>>) -> Response {
+    match state.cache.ref_index_stats() {
+        Ok(stats) => Json(stats).into_response(),
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+async fn admin_blockzilla_backfill_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<BackfillRequest>,
+) -> Response {
+    if authenticate_admin_header(state.config.admin_token.as_deref(), &headers).is_none() {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if req.max_blocks == 0 || req.max_blocks > 500_000 {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "maxBlocks must be between 1 and 500000",
+        );
+    }
+    let mgr = Arc::clone(&state.blockzilla_backfill);
+    let cache = Arc::clone(&state.cache);
+    let result = tokio::task::spawn_blocking(move || mgr.run_epoch_backfill(&cache, &req)).await;
+    match result {
+        Ok(Ok(report)) => Json(json!({ "ok": true, "report": report })).into_response(),
+        Ok(Err(msg)) if msg.contains("already running") => json_error(StatusCode::CONFLICT, msg),
+        Ok(Err(msg)) if msg.contains("requires building") => {
+            json_error(StatusCode::NOT_IMPLEMENTED, msg)
+        }
+        Ok(Err(msg)) => json_error(StatusCode::BAD_GATEWAY, msg),
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+async fn admin_blockzilla_backfill_status_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if authenticate_admin_header(state.config.admin_token.as_deref(), &headers).is_none() {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    Json(state.blockzilla_backfill.snapshot()).into_response()
 }
 
 // ---- Stream-to-Disk Media (`GET /media/{id}`), Pre-Warm, Dedup (`GET /dedup/{sha256}`), and In-Process TPU ----

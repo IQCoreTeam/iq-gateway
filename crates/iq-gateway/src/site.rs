@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::site_chunked::{ChunkedSiteFile, parse_chunked_site_file};
 use crate::verified::VerifiedContentKind;
 
 pub const RESERVED_GATEWAY_PATHS: &[&str] = &[
@@ -21,6 +22,7 @@ pub const RESERVED_GATEWAY_PATHS: &[&str] = &[
     "/gate",
     "/openapi.json",
     "/docs",
+    "/setup",
     "/health",
     "/version",
     "/metrics",
@@ -29,6 +31,7 @@ pub const RESERVED_GATEWAY_PATHS: &[&str] = &[
     "/cache",
     "/dedup",
     "/tpu",
+    "/v1",
     "/search",
     "/admin",
 ];
@@ -37,6 +40,8 @@ pub const RESERVED_GATEWAY_PATHS: &[&str] = &[
 pub struct ManifestFileEntry {
     pub id: String,
     pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunked: Option<ChunkedSiteFile>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,6 +81,20 @@ pub fn parse_manifest(raw: &Value) -> Result<SiteManifest, &'static str> {
         for (path_key, entry_val) in paths_map {
             let norm_key = path_key.trim_start_matches('/').to_string();
             if let Some(entry_obj) = entry_val.as_object() {
+                if let Some(chunked_val) = entry_obj.get("chunked")
+                    && let Some(chunked) = parse_chunked_site_file(chunked_val)
+                {
+                    let root_id = chunked.index.id.clone();
+                    files.insert(
+                        norm_key,
+                        ManifestFileEntry {
+                            id: root_id,
+                            sha256: None,
+                            chunked: Some(chunked),
+                        },
+                    );
+                    continue;
+                }
                 let id = entry_obj
                     .get("id")
                     .or_else(|| entry_obj.get("txId"))
@@ -94,6 +113,7 @@ pub fn parse_manifest(raw: &Value) -> Result<SiteManifest, &'static str> {
                         ManifestFileEntry {
                             id: id_str.to_string(),
                             sha256,
+                            chunked: None,
                         },
                     );
                 }
@@ -105,6 +125,7 @@ pub fn parse_manifest(raw: &Value) -> Result<SiteManifest, &'static str> {
                     ManifestFileEntry {
                         id: id_str.to_string(),
                         sha256: None,
+                        chunked: None,
                     },
                 );
             }
@@ -132,6 +153,7 @@ pub fn parse_manifest(raw: &Value) -> Result<SiteManifest, &'static str> {
                     ManifestFileEntry {
                         id: id_str.to_string(),
                         sha256,
+                        chunked: None,
                     },
                 );
             }
@@ -160,6 +182,7 @@ pub fn parse_manifest(raw: &Value) -> Result<SiteManifest, &'static str> {
                 Some(ManifestFileEntry {
                     id: id.to_string(),
                     sha256: fb_sha,
+                    chunked: None,
                 }),
                 fb_path,
             ),
