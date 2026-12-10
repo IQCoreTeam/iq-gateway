@@ -207,6 +207,47 @@ pub struct DurableRowRecord {
     pub row_json: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefIndexRecord {
+    pub sig: String,
+    pub network: String,
+    pub writer: Option<String>,
+    pub table_pda: Option<String>,
+    pub ref_key: Option<String>,
+    pub instruction: Option<String>,
+    pub kind: Option<String>,
+    pub slot: Option<u64>,
+    pub block_time: Option<i64>,
+    pub metadata_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RefQueryFilter {
+    pub writers: Vec<String>,
+    pub tables: Vec<String>,
+    pub ref_keys: Vec<String>,
+    pub instructions: Vec<String>,
+    pub kinds: Vec<String>,
+    pub slot_min: Option<u64>,
+    pub slot_max: Option<u64>,
+    pub block_time_min: Option<i64>,
+    pub block_time_max: Option<i64>,
+    pub sort_asc: bool,
+    pub limit: usize,
+    pub offset: usize,
+    pub include_metadata: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RefQueryStats {
+    pub total_items: u64,
+    pub sig_slots_count: u64,
+    pub distinct_writers: u64,
+    pub distinct_tables: u64,
+}
+
 #[derive(Debug, Error)]
 pub enum CacheError {
     #[error("content blocked under HTTP 451: {0}")]
@@ -315,6 +356,38 @@ impl CacheStore {
                 ON content_dedup(network);
             CREATE INDEX IF NOT EXISTS idx_content_dedup_tx_sig
                 ON content_dedup(tx_sig);
+
+            CREATE TABLE IF NOT EXISTS sig_slots (
+                sig TEXT PRIMARY KEY,
+                slot INTEGER NOT NULL,
+                block_time INTEGER,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_sig_slots_slot
+                ON sig_slots(slot DESC);
+
+            CREATE TABLE IF NOT EXISTS ref_index (
+                sig TEXT NOT NULL,
+                network TEXT NOT NULL,
+                writer TEXT,
+                table_pda TEXT,
+                ref_key TEXT,
+                instruction TEXT,
+                kind TEXT,
+                slot INTEGER,
+                block_time INTEGER,
+                metadata_json TEXT,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (sig, network)
+            );
+            CREATE INDEX IF NOT EXISTS idx_ref_index_slot
+                ON ref_index(slot DESC, sig DESC);
+            CREATE INDEX IF NOT EXISTS idx_ref_index_writer
+                ON ref_index(writer);
+            CREATE INDEX IF NOT EXISTS idx_ref_index_table
+                ON ref_index(table_pda);
+            CREATE INDEX IF NOT EXISTS idx_ref_index_kind
+                ON ref_index(kind);
 
             CREATE TABLE IF NOT EXISTS catalog_entries (
                 rowid INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -478,6 +551,10 @@ impl CacheStore {
             )?;
             conn.execute(
                 "DELETE FROM content_dedup WHERE tx_sig = ?1",
+                params![target_id],
+            )?;
+            conn.execute(
+                "DELETE FROM ref_index WHERE sig = ?1",
                 params![target_id],
             )?;
         }
@@ -1121,31 +1198,265 @@ impl CacheStore {
         table_name: &str,
         limit: usize,
     ) -> Result<Vec<DurableRowRecord>, CacheError> {
+        self.list_durable_rows_filtered(network, dbroot, table_name, None, limit)
+    }
+
+    pub fn list_durable_rows_filtered(
+        &self,
+        network: &str,
+        dbroot: &str,
+        table_name: &str,
+        kind: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<DurableRowRecord>, CacheError> {
         let conn = self.conn.lock().map_err(|_| CacheError::LockPoisoned)?;
-        let mut stmt = conn.prepare(
-            "SELECT network, dbroot, table_name, tx_id, signer, block_time, row_json
-             FROM durable_row_index
-             WHERE network = ?1 AND dbroot = ?2 AND table_name = ?3
-             ORDER BY COALESCE(block_time, 0) DESC, tx_id DESC
-             LIMIT ?4",
-        )?;
         let limit_i64 = i64::try_from(limit.min(500)).unwrap_or(100);
-        let rows = stmt.query_map(params![network, dbroot, table_name, limit_i64], |r| {
-            Ok(DurableRowRecord {
-                network: r.get(0)?,
-                dbroot: r.get(1)?,
-                table_name: r.get(2)?,
-                tx_id: r.get(3)?,
-                signer: r.get(4)?,
-                block_time: r.get(5)?,
-                row_json: r.get(6)?,
-            })
-        })?;
         let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
+        if let Some(kind_filter) = kind.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut stmt = conn.prepare(
+                "SELECT network, dbroot, table_name, tx_id, signer, block_time, row_json
+                 FROM durable_row_index
+                 WHERE network = ?1 AND dbroot = ?2 AND table_name = ?3
+                   AND json_extract(row_json, '$.kind') = ?4
+                 ORDER BY COALESCE(block_time, 0) DESC, tx_id DESC
+                 LIMIT ?5",
+            )?;
+            let rows = stmt.query_map(
+                params![network, dbroot, table_name, kind_filter, limit_i64],
+                |r| {
+                    Ok(DurableRowRecord {
+                        network: r.get(0)?,
+                        dbroot: r.get(1)?,
+                        table_name: r.get(2)?,
+                        tx_id: r.get(3)?,
+                        signer: r.get(4)?,
+                        block_time: r.get(5)?,
+                        row_json: r.get(6)?,
+                    })
+                },
+            )?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT network, dbroot, table_name, tx_id, signer, block_time, row_json
+                 FROM durable_row_index
+                 WHERE network = ?1 AND dbroot = ?2 AND table_name = ?3
+                 ORDER BY COALESCE(block_time, 0) DESC, tx_id DESC
+                 LIMIT ?4",
+            )?;
+            let rows = stmt.query_map(params![network, dbroot, table_name, limit_i64], |r| {
+                Ok(DurableRowRecord {
+                    network: r.get(0)?,
+                    dbroot: r.get(1)?,
+                    table_name: r.get(2)?,
+                    tx_id: r.get(3)?,
+                    signer: r.get(4)?,
+                    block_time: r.get(5)?,
+                    row_json: r.get(6)?,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
         }
         Ok(out)
+    }
+
+    pub fn record_sig_slot(&self, sig: &str, slot: u64, block_time: Option<i64>) -> Result<(), CacheError> {
+        let now = now_unix_secs();
+        let slot_i64 = i64::try_from(slot).unwrap_or(i64::MAX);
+        let conn = self.conn.lock().map_err(|_| CacheError::LockPoisoned)?;
+        conn.execute(
+            "INSERT INTO sig_slots(sig, slot, block_time, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(sig) DO UPDATE SET
+               slot = excluded.slot,
+               block_time = COALESCE(excluded.block_time, sig_slots.block_time),
+               updated_at = excluded.updated_at",
+            params![sig, slot_i64, block_time, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_sig_slot(&self, sig: &str) -> Result<Option<u64>, CacheError> {
+        let conn = self.conn.lock().map_err(|_| CacheError::LockPoisoned)?;
+        let slot: Option<i64> = conn
+            .query_row(
+                "SELECT slot FROM sig_slots WHERE sig = ?1",
+                params![sig],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(slot.and_then(|s| u64::try_from(s).ok()))
+    }
+
+    pub fn record_ref_index_item(&self, item: &RefIndexRecord) -> Result<(), CacheError> {
+        if self.is_blocked(&item.sig)?.is_some() {
+            return Ok(());
+        }
+        let now = now_unix_secs();
+        let slot_i64 = item.slot.map(|s| i64::try_from(s).unwrap_or(i64::MAX));
+        let conn = self.conn.lock().map_err(|_| CacheError::LockPoisoned)?;
+        if let Some(s) = slot_i64 {
+            let _ = conn.execute(
+                "INSERT INTO sig_slots(sig, slot, block_time, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(sig) DO UPDATE SET
+                   slot = excluded.slot,
+                   block_time = COALESCE(excluded.block_time, sig_slots.block_time),
+                   updated_at = excluded.updated_at",
+                params![item.sig, s, item.block_time, now],
+            );
+        }
+        conn.execute(
+            "INSERT INTO ref_index(sig, network, writer, table_pda, ref_key, instruction, kind, slot, block_time, metadata_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(sig, network) DO UPDATE SET
+               writer = COALESCE(excluded.writer, ref_index.writer),
+               table_pda = COALESCE(excluded.table_pda, ref_index.table_pda),
+               ref_key = COALESCE(excluded.ref_key, ref_index.ref_key),
+               instruction = COALESCE(excluded.instruction, ref_index.instruction),
+               kind = COALESCE(excluded.kind, ref_index.kind),
+               slot = COALESCE(excluded.slot, ref_index.slot),
+               block_time = COALESCE(excluded.block_time, ref_index.block_time),
+               metadata_json = COALESCE(excluded.metadata_json, ref_index.metadata_json),
+               updated_at = excluded.updated_at",
+            params![
+                item.sig,
+                item.network,
+                item.writer,
+                item.table_pda,
+                item.ref_key,
+                item.instruction,
+                item.kind,
+                slot_i64,
+                item.block_time,
+                item.metadata_json,
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn query_ref_index(&self, filter: &RefQueryFilter) -> Result<(Vec<RefIndexRecord>, Option<String>), CacheError> {
+        let mut clauses: Vec<String> = vec![
+            "NOT EXISTS (SELECT 1 FROM blocked_content b WHERE b.target_id = r.sig)".to_string(),
+        ];
+        let mut bound: Vec<rusqlite::types::Value> = Vec::new();
+
+        let mut add_in_clause = |col: &str, vals: &[String]| {
+            if vals.is_empty() {
+                return;
+            }
+            let mut placeholders = Vec::with_capacity(vals.len());
+            for v in vals {
+                bound.push(rusqlite::types::Value::Text(v.clone()));
+                placeholders.push(format!("?{}", bound.len()));
+            }
+            clauses.push(format!("r.{col} IN ({})", placeholders.join(",")));
+        };
+
+        add_in_clause("writer", &filter.writers);
+        add_in_clause("table_pda", &filter.tables);
+        add_in_clause("ref_key", &filter.ref_keys);
+        add_in_clause("instruction", &filter.instructions);
+        add_in_clause("kind", &filter.kinds);
+
+        if let Some(min_slot) = filter.slot_min {
+            bound.push(rusqlite::types::Value::Integer(i64::try_from(min_slot).unwrap_or(i64::MAX)));
+            clauses.push(format!("r.slot >= ?{}", bound.len()));
+        }
+        if let Some(max_slot) = filter.slot_max {
+            bound.push(rusqlite::types::Value::Integer(i64::try_from(max_slot).unwrap_or(i64::MAX)));
+            clauses.push(format!("r.slot <= ?{}", bound.len()));
+        }
+        if let Some(min_bt) = filter.block_time_min {
+            bound.push(rusqlite::types::Value::Integer(min_bt));
+            clauses.push(format!("r.block_time >= ?{}", bound.len()));
+        }
+        if let Some(max_bt) = filter.block_time_max {
+            bound.push(rusqlite::types::Value::Integer(max_bt));
+            clauses.push(format!("r.block_time <= ?{}", bound.len()));
+        }
+
+        let order = if filter.sort_asc {
+            "ORDER BY COALESCE(r.slot, 0) ASC, r.sig ASC"
+        } else {
+            "ORDER BY COALESCE(r.slot, 0) DESC, r.sig DESC"
+        };
+        let limit = filter.limit.clamp(1, 200);
+        let fetch_limit = i64::try_from(limit + 1).unwrap_or(201);
+        let offset_i64 = i64::try_from(filter.offset).unwrap_or(0);
+        bound.push(rusqlite::types::Value::Integer(fetch_limit));
+        let limit_idx = bound.len();
+        bound.push(rusqlite::types::Value::Integer(offset_i64));
+        let offset_idx = bound.len();
+
+        let sql = format!(
+            "SELECT r.sig, r.network, r.writer, r.table_pda, r.ref_key, r.instruction, r.kind, r.slot, r.block_time, r.metadata_json
+             FROM ref_index r
+             WHERE {}
+             {order}
+             LIMIT ?{limit_idx} OFFSET ?{offset_idx}",
+            clauses.join(" AND ")
+        );
+
+        let conn = self.conn.lock().map_err(|_| CacheError::LockPoisoned)?;
+        let mut stmt = conn.prepare(&sql)?;
+        let params_refs: Vec<&dyn rusqlite::ToSql> =
+            bound.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        let rows = stmt.query_map(params_refs.as_slice(), |r| {
+            let slot_raw: Option<i64> = r.get(7)?;
+            let metadata_raw: Option<String> = r.get(9)?;
+            Ok(RefIndexRecord {
+                sig: r.get(0)?,
+                network: r.get(1)?,
+                writer: r.get(2)?,
+                table_pda: r.get(3)?,
+                ref_key: r.get(4)?,
+                instruction: r.get(5)?,
+                kind: r.get(6)?,
+                slot: slot_raw.and_then(|s| u64::try_from(s).ok()),
+                block_time: r.get(8)?,
+                metadata_json: if filter.include_metadata { metadata_raw } else { None },
+            })
+        })?;
+
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row?);
+        }
+        let next_cursor = if items.len() > limit {
+            items.truncate(limit);
+            Some((filter.offset + limit).to_string())
+        } else {
+            None
+        };
+        Ok((items, next_cursor))
+    }
+
+    pub fn ref_index_stats(&self) -> Result<RefQueryStats, CacheError> {
+        let conn = self.conn.lock().map_err(|_| CacheError::LockPoisoned)?;
+        let total_items: i64 = conn.query_row("SELECT COUNT(*) FROM ref_index", [], |r| r.get(0))?;
+        let sig_slots_count: i64 = conn.query_row("SELECT COUNT(*) FROM sig_slots", [], |r| r.get(0))?;
+        let distinct_writers: i64 = conn.query_row(
+            "SELECT COUNT(DISTINCT writer) FROM ref_index WHERE writer IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        let distinct_tables: i64 = conn.query_row(
+            "SELECT COUNT(DISTINCT table_pda) FROM ref_index WHERE table_pda IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(RefQueryStats {
+            total_items: u64::try_from(total_items).unwrap_or(0),
+            sig_slots_count: u64::try_from(sig_slots_count).unwrap_or(0),
+            distinct_writers: u64::try_from(distinct_writers).unwrap_or(0),
+            distinct_tables: u64::try_from(distinct_tables).unwrap_or(0),
+        })
     }
 
     pub fn index_catalog_entry(

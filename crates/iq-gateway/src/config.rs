@@ -24,6 +24,10 @@ pub const DEFAULT_STAGE_MAX_FILES: usize = 20_000;
 pub const DEFAULT_STAGE_MAX_BYTES: u64 = 128 * 1024 * 1024;
 pub const DEFAULT_TPU_DEDUP_TTL_SECS: u64 = 2;
 pub const DEFAULT_TPU_DEDUP_MAX_ENTRIES: usize = 65_536;
+pub const DEFAULT_SITE_CHUNK_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+pub const DEFAULT_BLOCKZILLA_TIMEOUT_MS: u64 = 2_500;
+pub const DEFAULT_BLOCKZILLA_ARCHIVE_URL: &str =
+    "https://pub-97348740d6ef467aa2f1b4b62daa98dc.r2.dev/compact-v2/blockzilla-20261004";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum NetworkMode {
@@ -253,12 +257,19 @@ pub struct GatewayConfig {
     pub port: u16,
     pub cache_dir: PathBuf,
     pub max_cache_bytes: u64,
+    pub site_chunk_cache_bytes: u64,
     pub max_media_mib: u64,
     pub staged_chunk_dir: Option<PathBuf>,
     pub tpu: TpuConfig,
     pub admin_token: Option<String>,
     pub site_sandbox_domain: Option<String>,
     pub solana_rpc_endpoints: Vec<String>,
+    pub solana_backup_rpc_url: Option<String>,
+    pub rpc_hedge_delay_ms: u64,
+    pub helius_enabled: bool,
+    pub blockzilla_getblock_url: Option<String>,
+    pub blockzilla_timeout_ms: u64,
+    pub blockzilla_archive_url: String,
     pub evm_rpc_endpoints: BTreeMap<NetworkMode, String>,
     pub evm_contract_overrides: BTreeMap<NetworkMode, String>,
     pub default_evm_network: NetworkMode,
@@ -280,12 +291,19 @@ impl Default for GatewayConfig {
             port: DEFAULT_PORT,
             cache_dir: PathBuf::from(DEFAULT_CACHE_DIR),
             max_cache_bytes: DEFAULT_MAX_CACHE_BYTES,
+            site_chunk_cache_bytes: DEFAULT_SITE_CHUNK_CACHE_BYTES,
             max_media_mib: DEFAULT_MAX_MEDIA_MIB,
             staged_chunk_dir: None,
             tpu: TpuConfig::default(),
             admin_token: None,
             site_sandbox_domain: None,
             solana_rpc_endpoints: vec![DEFAULT_SOLANA_RPC.to_string()],
+            solana_backup_rpc_url: None,
+            rpc_hedge_delay_ms: 0,
+            helius_enabled: false,
+            blockzilla_getblock_url: None,
+            blockzilla_timeout_ms: DEFAULT_BLOCKZILLA_TIMEOUT_MS,
+            blockzilla_archive_url: DEFAULT_BLOCKZILLA_ARCHIVE_URL.to_string(),
             evm_rpc_endpoints,
             evm_contract_overrides: BTreeMap::new(),
             default_evm_network: NetworkMode::Sepolia,
@@ -319,6 +337,11 @@ impl GatewayConfig {
             && let Some(bytes) = parse_size_bytes(&size_str)
         {
             cfg.max_cache_bytes = bytes;
+        }
+        if let Ok(raw) = std::env::var("SITE_CHUNK_CACHE_BYTES")
+            && let Ok(bytes) = raw.trim().parse::<u64>()
+        {
+            cfg.site_chunk_cache_bytes = bytes;
         }
         if let Ok(mib_str) = std::env::var("IQ_MAX_MEDIA_MIB")
             && let Some(mib) = parse_media_mib(&mib_str)
@@ -389,20 +412,77 @@ impl GatewayConfig {
                 cfg.site_sandbox_domain = Some(normalized);
             }
         }
+        let cluster = std::env::var("SOLANA_CLUSTER")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_else(|| "mainnet-beta".to_string());
+        let helius_base = match cluster.as_str() {
+            "mainnet-beta" | "mainnet" => Some("https://mainnet.helius-rpc.com"),
+            "devnet" => Some("https://devnet.helius-rpc.com"),
+            _ => None,
+        };
+        let mut solana_urls: Vec<String> = Vec::new();
+        let mut push_unique = |url: String| {
+            let trimmed = url.trim().to_string();
+            if !trimmed.is_empty() && !solana_urls.contains(&trimmed) {
+                solana_urls.push(trimmed);
+            }
+        };
+        if let Some(base) = helius_base {
+            let raw_keys = std::env::var("HELIUS_API_KEYS")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    std::env::var("HELIUS_API_KEY")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                });
+            if let Some(keys_str) = raw_keys {
+                for key in keys_str.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    push_unique(format!("{base}/?api-key={key}"));
+                    cfg.helius_enabled = true;
+                }
+            }
+        }
         if let Ok(list) = std::env::var("SOLANA_RPC_ENDPOINTS") {
-            let endpoints: Vec<String> = list
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .collect();
-            if !endpoints.is_empty() {
-                cfg.solana_rpc_endpoints = endpoints;
+            for url in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                push_unique(url.to_string());
             }
         } else if let Ok(single) = std::env::var("SOLANA_RPC_ENDPOINT")
             && !single.trim().is_empty()
         {
-            cfg.solana_rpc_endpoints = vec![single.trim().to_string()];
+            push_unique(single);
+        }
+        if !solana_urls.is_empty() {
+            cfg.solana_rpc_endpoints = solana_urls;
+        }
+        if let Ok(backup) = std::env::var("SOLANA_BACKUP_RPC_URL")
+            && !backup.trim().is_empty()
+        {
+            cfg.solana_backup_rpc_url = Some(backup.trim().to_string());
+        }
+        if let Ok(delay_str) = std::env::var("RPC_HEDGE_DELAY_MS")
+            && let Ok(ms) = delay_str.trim().parse::<u64>()
+        {
+            cfg.rpc_hedge_delay_ms = ms;
+        }
+        if let Ok(url) = std::env::var("BLOCKZILLA_GETBLOCK_URL") {
+            let trimmed = url.trim().trim_end_matches('/');
+            if !trimmed.is_empty() {
+                cfg.blockzilla_getblock_url = Some(trimmed.to_string());
+            }
+        }
+        if let Ok(raw) = std::env::var("BLOCKZILLA_TIMEOUT_MS")
+            && let Ok(ms) = raw.trim().parse::<u64>()
+            && ms >= 100
+        {
+            cfg.blockzilla_timeout_ms = ms;
+        }
+        if let Ok(url) = std::env::var("BLOCKZILLA_ARCHIVE_URL") {
+            let trimmed = url.trim().trim_end_matches('/');
+            if !trimmed.is_empty() {
+                cfg.blockzilla_archive_url = trimmed.to_string();
+            }
         }
 
         let fallback_evm = std::env::var("IQETH_RPC_ENDPOINT")
