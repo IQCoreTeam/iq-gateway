@@ -2,25 +2,30 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::http::StatusCode;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use futures_util::stream::{self, StreamExt};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::blockzilla::BlockzillaGetBlockClient;
-use crate::cache::ReadOutcome;
-use crate::config::{GatewayConfig, NetworkMode, is_valid_solana_pubkey};
+use crate::cache::{CacheStore, ReadOutcome, SessionChunkRecord};
+use crate::config::{
+    GatewayConfig, NetworkMode, is_valid_solana_pubkey, is_valid_solana_signature,
+};
 use crate::media::{MediaError, decode_inline_data_url};
 use crate::metrics::GatewayMetrics;
 use crate::tx_filter::{
-    FilterRejectReason, IQLABS_PROGRAM_ID_STR, MAX_STAGED_CHUNK_INDEX, MAX_TX_V1_SIZE,
-    TxAllowlistFilter, decode_code_in_instruction,
+    DecodedCodeInArgs, DecodedPostChunkArgs, DecodedSendCodeArgs, FilterRejectReason,
+    IQLABS_PROGRAM_ID_STR, MAX_TX_V1_SIZE, TxAllowlistFilter, decode_code_in_instruction,
+    decode_post_chunk_instruction, decode_send_code_instruction,
+    decode_session_account_total_chunks,
 };
 use crate::verified::{
     VerifiedCacheWriteDisposition, VerifiedControllers, VerifiedEvmCallKind,
@@ -33,6 +38,11 @@ const MIN_SOL_FOR_POST_LAMPORTS: u64 = 5_000_000;
 const SIGS_FOR_ADDRESS_PAGE_SIZE: usize = 1000;
 const SIGS_FOR_ADDRESS_EXTRA_PAGES: usize = 2;
 const STATUS_BATCH_SIZE: usize = 200;
+const MAX_SEND_CODE_HOPS: usize = 4096;
+const CHUNK_RPC_MAX_RETRIES: usize = 3;
+const SESSION_FETCH_CONCURRENCY_PUBLIC: usize = 6;
+const SESSION_FETCH_CONCURRENCY_HELIUS: usize = 16;
+const SESSION_RPC_BATCH_FLUSH: usize = 64;
 
 #[derive(Debug, Default)]
 pub struct StagedIngestCounters {
@@ -201,9 +211,36 @@ impl EvmTableGateMeta {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct VerifiedSessionMedia {
+    pub session_pda: String,
+    pub writer_pubkey: String,
+    pub total_chunks: usize,
+}
+
+pub enum SolanaMediaSource {
+    Session(VerifiedSessionMedia),
+    InlineOrAssembled(ChainAsset),
+}
+
+struct DecodedSolanaCodeInTx {
+    decoded: DecodedCodeInArgs,
+    writer_pubkey: String,
+    ix_accounts: Vec<String>,
+}
+
+struct SolanaTxHeader {
+    tx: Value,
+    code_in: Option<DecodedSolanaCodeInTx>,
+    signer: Option<String>,
+    block_time: Option<i64>,
+    slot: Option<u64>,
+}
+
 pub struct ChainClient {
     http: Client,
     config: GatewayConfig,
+    cache: Arc<CacheStore>,
     solana_rr: AtomicUsize,
     metrics: Arc<GatewayMetrics>,
     verified: Arc<VerifiedControllers>,
@@ -215,6 +252,7 @@ pub struct ChainClient {
 impl ChainClient {
     pub fn new(
         config: GatewayConfig,
+        cache: Arc<CacheStore>,
         metrics: Arc<GatewayMetrics>,
         verified: Arc<VerifiedControllers>,
     ) -> Result<Self, reqwest::Error> {
@@ -231,6 +269,7 @@ impl ChainClient {
         Ok(Self {
             http,
             config,
+            cache,
             solana_rr: AtomicUsize::new(0),
             metrics,
             verified,
@@ -438,14 +477,31 @@ impl ChainClient {
         Ok(body.get("result").cloned().unwrap_or(Value::Null))
     }
 
+    async fn solana_rpc_chunk_retry(&self, method: &str, params: Value) -> Result<Value, String> {
+        let mut last_err = String::new();
+        for attempt in 0..=CHUNK_RPC_MAX_RETRIES {
+            match self.solana_rpc(method, params.clone()).await {
+                Ok(v) => return Ok(v),
+                Err(err) => {
+                    let retryable = err.contains("http 429")
+                        || err.contains("http 5")
+                        || err.contains("transport error");
+                    last_err = err;
+                    if !retryable || attempt == CHUNK_RPC_MAX_RETRIES {
+                        break;
+                    }
+                    let delay_ms = 250u64.saturating_mul(1u64 << attempt);
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+            }
+        }
+        Err(last_err)
+    }
+
     /// Reads an asset payload on Solana or EVM, driving `txv1_read_machine` to enforce
     /// fail-closed `meta.err` / `receipt.status == 1`, ALT lookup safety, and zero
     /// transient-error negative-cache poisoning.
-    pub async fn read_asset(&self, net: NetworkMode, id: &str) -> ReadOutcome<ChainAsset> {
-        self.read_asset_with_slot_hint(net, id, None).await
-    }
-
-    pub async fn read_asset_with_slot_hint(
+    pub async fn read_asset(
         &self,
         net: NetworkMode,
         id: &str,
@@ -458,13 +514,78 @@ impl ChainClient {
         }
     }
 
-    async fn read_solana_asset(&self, sig: &str, slot_hint: Option<u64>) -> ReadOutcome<ChainAsset> {
-        if let (Some(bz), Some(slot)) = (&self.blockzilla, slot_hint)
-            && let Some(asset) = bz.fetch_asset_at_slot(slot, sig).await
+    /// Reads only the single `code_in` header transaction to return cleaned JSON metadata
+    /// with 1 RPC call (never downloading multi-chunk session payloads).
+    pub async fn read_solana_metadata(&self, sig: &str) -> ReadOutcome<String> {
+        let header = match self.fetch_solana_tx_header(sig).await {
+            ReadOutcome::Found(h) => h,
+            ReadOutcome::PermanentMiss => return ReadOutcome::PermanentMiss,
+            ReadOutcome::TransientError(e) => return ReadOutcome::TransientError(e),
+        };
+        if let Some(ci) = header.code_in {
+            let (_inline, cleaned_meta) = ci.decoded.extract_inline_payload();
+            if !cleaned_meta.is_empty() {
+                return ReadOutcome::Found(cleaned_meta);
+            }
+            return ReadOutcome::PermanentMiss;
+        }
+        let (_data, legacy_meta) = extract_legacy_solana_tx_payload(&header.tx);
+        if !legacy_meta.is_empty() {
+            ReadOutcome::Found(legacy_meta)
+        } else {
+            ReadOutcome::PermanentMiss
+        }
+    }
+
+    /// Resolves a Solana media source for `/media/:id`:
+    /// - Multi-chunk `session_pda` sessions are ensured in SQLite `session_chunks` (0 RPC calls
+    ///   when already backfilled via Blockzilla R2, or bounded concurrent RPC otherwise) and
+    ///   returned as `SolanaMediaSource::Session` so `/media/:id` streams chunks in O(1) RAM.
+    /// - Inline `code_in`, `send_code` linked lists, and legacy payloads return `InlineOrAssembled`.
+    pub async fn prepare_solana_media_source(&self, sig: &str) -> ReadOutcome<SolanaMediaSource> {
+        let header = match self.fetch_solana_tx_header(sig).await {
+            ReadOutcome::Found(h) => h,
+            ReadOutcome::PermanentMiss => return ReadOutcome::PermanentMiss,
+            ReadOutcome::TransientError(e) => return ReadOutcome::TransientError(e),
+        };
+
+        if let Some(ref ci) = header.code_in
+            && is_valid_solana_pubkey(&ci.decoded.on_chain_path)
         {
-            return ReadOutcome::Found(asset);
+            if !validate_code_in_session_accounts(ci) {
+                return ReadOutcome::PermanentMiss;
+            }
+            let expected_total = ci.decoded.parse_total_chunks();
+            if ci.decoded.session_total_chunks.is_some() && expected_total.is_none() {
+                return ReadOutcome::PermanentMiss;
+            }
+            let total_chunks = match self
+                .ensure_session_chunks_in_cache(
+                    &ci.decoded.on_chain_path,
+                    &ci.writer_pubkey,
+                    expected_total,
+                )
+                .await
+            {
+                ReadOutcome::Found(n) => n,
+                ReadOutcome::PermanentMiss => return ReadOutcome::PermanentMiss,
+                ReadOutcome::TransientError(e) => return ReadOutcome::TransientError(e),
+            };
+            return ReadOutcome::Found(SolanaMediaSource::Session(VerifiedSessionMedia {
+                session_pda: ci.decoded.on_chain_path.clone(),
+                writer_pubkey: ci.writer_pubkey.clone(),
+                total_chunks,
+            }));
         }
 
+        match self.resolve_solana_header_to_asset(sig, header).await {
+            ReadOutcome::Found(asset) => ReadOutcome::Found(SolanaMediaSource::InlineOrAssembled(asset)),
+            ReadOutcome::PermanentMiss => ReadOutcome::PermanentMiss,
+            ReadOutcome::TransientError(e) => ReadOutcome::TransientError(e),
+        }
+    }
+
+    async fn fetch_solana_tx_header(&self, sig: &str) -> ReadOutcome<SolanaTxHeader> {
         let tx = match self
             .solana_rpc(
                 "getTransaction",
@@ -534,23 +655,553 @@ impl ChainClient {
             _ => return ReadOutcome::TransientError("txv1 verification did not reach reassembled".to_string()),
         }
 
-        let (data, metadata) = extract_solana_tx_payload(&tx);
-        let Some(data) = data else {
-            return ReadOutcome::PermanentMiss;
-        };
+        let code_in = extract_solana_code_in_tx(&tx);
         let signer = extract_solana_signer(&tx);
         let block_time = tx.get("blockTime").and_then(Value::as_i64);
         let slot = tx.get("slot").and_then(Value::as_u64);
 
+        ReadOutcome::Found(SolanaTxHeader {
+            tx,
+            code_in,
+            signer,
+            block_time,
+            slot,
+        })
+    }
+
+    async fn read_solana_asset(&self, sig: &str, slot_hint: Option<u64>) -> ReadOutcome<ChainAsset> {
+        if let (Some(bz), Some(slot)) = (&self.blockzilla, slot_hint)
+            && let Some(asset) = bz.fetch_asset_at_slot(slot, sig).await
+        {
+            return ReadOutcome::Found(asset);
+        }
+
+        let header = match self.fetch_solana_tx_header(sig).await {
+            ReadOutcome::Found(h) => h,
+            ReadOutcome::PermanentMiss => return ReadOutcome::PermanentMiss,
+            ReadOutcome::TransientError(e) => return ReadOutcome::TransientError(e),
+        };
+        self.resolve_solana_header_to_asset(sig, header).await
+    }
+
+    async fn resolve_solana_header_to_asset(
+        &self,
+        sig: &str,
+        header: SolanaTxHeader,
+    ) -> ReadOutcome<ChainAsset> {
+        let max_assembly_bytes = self.config.max_media_bytes().saturating_mul(2);
+
+        if let Some(ci) = header.code_in {
+            let (inline_data, cleaned_meta) = ci.decoded.extract_inline_payload();
+            if let Some(data) = inline_data {
+                return ReadOutcome::Found(ChainAsset {
+                    id: sig.to_string(),
+                    chain: NetworkMode::Solana.as_str().to_string(),
+                    data,
+                    metadata: cleaned_meta,
+                    signer: header.signer,
+                    block_time: header.block_time,
+                    slot: header.slot,
+                });
+            }
+
+            if is_valid_solana_pubkey(&ci.decoded.on_chain_path) {
+                if !validate_code_in_session_accounts(&ci) {
+                    return ReadOutcome::PermanentMiss;
+                }
+                let expected_total = ci.decoded.parse_total_chunks();
+                if ci.decoded.session_total_chunks.is_some() && expected_total.is_none() {
+                    return ReadOutcome::PermanentMiss;
+                }
+                let total_chunks = match self
+                    .ensure_session_chunks_in_cache(
+                        &ci.decoded.on_chain_path,
+                        &ci.writer_pubkey,
+                        expected_total,
+                    )
+                    .await
+                {
+                    ReadOutcome::Found(n) => n,
+                    ReadOutcome::PermanentMiss => return ReadOutcome::PermanentMiss,
+                    ReadOutcome::TransientError(e) => return ReadOutcome::TransientError(e),
+                };
+
+                let mut assembled = String::new();
+                for idx in 0..total_chunks {
+                    let Ok(idx_u32) = u32::try_from(idx) else {
+                        return ReadOutcome::PermanentMiss;
+                    };
+                    let Ok(Some(chunk)) = self.cache.read_session_chunk(
+                        &ci.decoded.on_chain_path,
+                        &ci.writer_pubkey,
+                        idx_u32,
+                    ) else {
+                        return ReadOutcome::TransientError(format!(
+                            "missing cached session chunk {idx} for {}",
+                            ci.decoded.on_chain_path
+                        ));
+                    };
+                    if assembled.len().saturating_add(chunk.len()) > max_assembly_bytes {
+                        return ReadOutcome::TransientError(
+                            "assembled session payload exceeds configured max size".to_string(),
+                        );
+                    }
+                    assembled.push_str(&chunk);
+                }
+
+                return ReadOutcome::Found(ChainAsset {
+                    id: sig.to_string(),
+                    chain: NetworkMode::Solana.as_str().to_string(),
+                    data: assembled,
+                    metadata: ci.decoded.metadata,
+                    signer: header.signer,
+                    block_time: header.block_time,
+                    slot: header.slot,
+                });
+            }
+
+            if is_valid_solana_signature(&ci.decoded.on_chain_path) {
+                let assembled = match self
+                    .read_solana_send_code_chain(&ci.decoded.on_chain_path, max_assembly_bytes)
+                    .await
+                {
+                    ReadOutcome::Found(s) => s,
+                    ReadOutcome::PermanentMiss => return ReadOutcome::PermanentMiss,
+                    ReadOutcome::TransientError(e) => return ReadOutcome::TransientError(e),
+                };
+                return ReadOutcome::Found(ChainAsset {
+                    id: sig.to_string(),
+                    chain: NetworkMode::Solana.as_str().to_string(),
+                    data: assembled,
+                    metadata: ci.decoded.metadata,
+                    signer: header.signer,
+                    block_time: header.block_time,
+                    slot: header.slot,
+                });
+            }
+
+            if !cleaned_meta.is_empty() {
+                return ReadOutcome::Found(ChainAsset {
+                    id: sig.to_string(),
+                    chain: NetworkMode::Solana.as_str().to_string(),
+                    data: String::new(),
+                    metadata: cleaned_meta,
+                    signer: header.signer,
+                    block_time: header.block_time,
+                    slot: header.slot,
+                });
+            }
+            return ReadOutcome::PermanentMiss;
+        }
+
+        let (data, metadata) = extract_legacy_solana_tx_payload(&header.tx);
+        let Some(data) = data else {
+            return ReadOutcome::PermanentMiss;
+        };
         ReadOutcome::Found(ChainAsset {
             id: sig.to_string(),
             chain: NetworkMode::Solana.as_str().to_string(),
             data,
             metadata,
-            signer,
-            block_time,
-            slot,
+            signer: header.signer,
+            block_time: header.block_time,
+            slot: header.slot,
         })
+    }
+
+    async fn fetch_session_account_total_chunks(
+        &self,
+        session_pda: &str,
+    ) -> Result<Option<usize>, String> {
+        let res = self
+            .solana_rpc_chunk_retry(
+                "getAccountInfo",
+                json!([session_pda, { "encoding": "base64" }]),
+            )
+            .await?;
+        let Some(value) = res.get("value").filter(|v| !v.is_null()) else {
+            return Ok(None);
+        };
+        if value.get("owner").and_then(Value::as_str) != Some(IQLABS_PROGRAM_ID_STR) {
+            return Ok(None);
+        }
+        let Some(b64) = value
+            .get("data")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(Value::as_str)
+        else {
+            return Ok(None);
+        };
+        let Ok(raw) = BASE64_STD.decode(b64) else {
+            return Ok(None);
+        };
+        Ok(decode_session_account_total_chunks(&raw))
+    }
+
+    async fn ensure_session_chunks_in_cache(
+        &self,
+        session_pda: &str,
+        writer_pubkey: &str,
+        expected_total: Option<usize>,
+    ) -> ReadOutcome<usize> {
+        let resolved_total = match expected_total {
+            Some(n) => Some(n),
+            None => match self.fetch_session_account_total_chunks(session_pda).await {
+                Ok(v) => v,
+                Err(e) => return ReadOutcome::TransientError(e),
+            },
+        };
+
+        let mut present = self
+            .cache
+            .present_session_chunk_indices(session_pda, writer_pubkey, resolved_total)
+            .unwrap_or_default();
+
+        if let Some(total) = resolved_total
+            && present.len() == total
+        {
+            return ReadOutcome::Found(total);
+        }
+
+        // Helius fast path: bulk `getTransactionsForAddress` fetches 100 full txs per RPC call.
+        if self.config.helius_enabled {
+            self.try_fetch_session_via_helius_gtfa(
+                session_pda,
+                writer_pubkey,
+                resolved_total,
+                &mut present,
+            )
+            .await;
+            if let Some(total) = resolved_total
+                && present.len() == total
+            {
+                return ReadOutcome::Found(total);
+            }
+        }
+
+        // Standard Solana RPC fallback: paginate confirmed signatures for `session_pda`,
+        // then fetch missing `post_chunk` txs with bounded concurrency and retry.
+        let max_pages = resolved_total.map_or(120, |t| {
+            t.div_ceil(SIGS_FOR_ADDRESS_PAGE_SIZE) + SIGS_FOR_ADDRESS_EXTRA_PAGES + 2
+        });
+        let mut sigs: Vec<String> = Vec::new();
+        let mut before: Option<String> = None;
+        for _ in 0..max_pages {
+            let opts = match &before {
+                Some(b) => json!({ "limit": SIGS_FOR_ADDRESS_PAGE_SIZE, "before": b }),
+                None => json!({ "limit": SIGS_FOR_ADDRESS_PAGE_SIZE }),
+            };
+            let res = match self
+                .solana_rpc_chunk_retry("getSignaturesForAddress", json!([session_pda, opts]))
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => return ReadOutcome::TransientError(e),
+            };
+            let Some(entries) = res.as_array() else {
+                break;
+            };
+            if entries.is_empty() {
+                break;
+            }
+            for entry in entries {
+                if entry.get("err").is_some_and(|e| !e.is_null()) {
+                    continue;
+                }
+                if let Some(sig) = entry.get("signature").and_then(Value::as_str) {
+                    sigs.push(sig.to_string());
+                }
+            }
+            if entries.len() < SIGS_FOR_ADDRESS_PAGE_SIZE {
+                break;
+            }
+            let last_sig = entries
+                .last()
+                .and_then(|e| e.get("signature"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            if last_sig.is_none() || last_sig == before {
+                break;
+            }
+            before = last_sig;
+        }
+
+        let concurrency = if self.config.helius_enabled {
+            SESSION_FETCH_CONCURRENCY_HELIUS
+        } else {
+            SESSION_FETCH_CONCURRENCY_PUBLIC
+        };
+        let found_indices = Arc::new(std::sync::Mutex::new(present));
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let had_rpc_error = Arc::new(AtomicBool::new(false));
+        let pending_batch = Arc::new(std::sync::Mutex::new(Vec::<SessionChunkRecord>::with_capacity(
+            SESSION_RPC_BATCH_FLUSH,
+        )));
+
+        stream::iter(sigs)
+            .map(|sig| {
+                let found_ref = Arc::clone(&found_indices);
+                let done_ref = Arc::clone(&done_flag);
+                let err_ref = Arc::clone(&had_rpc_error);
+                let batch_ref = Arc::clone(&pending_batch);
+                let pda = session_pda.to_string();
+                let writer = writer_pubkey.to_string();
+                async move {
+                    if done_ref.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let tx = match self
+                        .solana_rpc_chunk_retry(
+                            "getTransaction",
+                            json!([sig, { "encoding": "jsonParsed", "maxSupportedTransactionVersion": 1 }]),
+                        )
+                        .await
+                    {
+                        Ok(v) => v,
+                        Err(_) => {
+                            err_ref.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                    };
+                    if tx.is_null() {
+                        return;
+                    }
+                    let slot = tx.get("slot").and_then(Value::as_u64);
+                    let chunks = extract_post_chunks_from_rpc_tx(&tx, &writer, &pda);
+                    if chunks.is_empty() {
+                        return;
+                    }
+
+                    let mut newly_added = Vec::new();
+                    {
+                        let mut guard = found_ref
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        for chunk in chunks {
+                            if let Some(total) = resolved_total
+                                && usize::try_from(chunk.index).unwrap_or(usize::MAX) >= total
+                            {
+                                continue;
+                            }
+                            if guard.insert(chunk.index) {
+                                newly_added.push(SessionChunkRecord {
+                                    session_pda: pda.clone(),
+                                    writer: writer.clone(),
+                                    chunk_index: chunk.index,
+                                    chunk_text: chunk.chunk,
+                                    tx_sig: sig.clone(),
+                                    slot,
+                                });
+                            }
+                        }
+                        if let Some(total) = resolved_total
+                            && guard.len() >= total
+                        {
+                            done_ref.store(true, Ordering::Relaxed);
+                        }
+                    }
+
+                    if !newly_added.is_empty() {
+                        let to_flush = {
+                            let mut bg = batch_ref
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            bg.extend(newly_added);
+                            if bg.len() >= SESSION_RPC_BATCH_FLUSH {
+                                Some(std::mem::take(&mut *bg))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(records) = to_flush {
+                            let _ = self.cache.record_session_chunks_batch(&records, false);
+                        }
+                    }
+                }
+            })
+            .buffer_unordered(concurrency)
+            .for_each(|()| async {})
+            .await;
+
+        let remaining = {
+            let mut bg = pending_batch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *bg)
+        };
+        if !remaining.is_empty() {
+            let _ = self.cache.record_session_chunks_batch(&remaining, false);
+        }
+
+        let final_present = self
+            .cache
+            .present_session_chunk_indices(session_pda, writer_pubkey, resolved_total)
+            .unwrap_or_default();
+
+        if let Some(total) = resolved_total {
+            if final_present.len() == total {
+                return ReadOutcome::Found(total);
+            }
+            if had_rpc_error.load(Ordering::Relaxed) {
+                return ReadOutcome::TransientError(format!(
+                    "incomplete session {session_pda}: fetched {}/{total} chunks",
+                    final_present.len()
+                ));
+            }
+            return ReadOutcome::PermanentMiss;
+        }
+
+        let count = final_present.len();
+        if count > 0
+            && (0..count).all(|i| u32::try_from(i).is_ok_and(|idx| final_present.contains(&idx)))
+        {
+            return ReadOutcome::Found(count);
+        }
+        if had_rpc_error.load(Ordering::Relaxed) {
+            return ReadOutcome::TransientError(format!(
+                "incomplete unfinalized session {session_pda}: fetched {count} chunks"
+            ));
+        }
+        ReadOutcome::PermanentMiss
+    }
+
+    async fn try_fetch_session_via_helius_gtfa(
+        &self,
+        session_pda: &str,
+        writer_pubkey: &str,
+        resolved_total: Option<usize>,
+        present: &mut HashSet<u32>,
+    ) {
+        let Some(helius_url) = self
+            .config
+            .solana_rpc_endpoints
+            .iter()
+            .find(|u| u.contains("helius-rpc.com") || u.contains("helius.dev"))
+        else {
+            return;
+        };
+
+        let mut pagination_token: Option<String> = None;
+        let max_pages = resolved_total.map_or(1000, |t| t.div_ceil(100) + 10);
+        for _ in 0..max_pages {
+            let mut opts = json!({
+                "limit": 100,
+                "transactionDetails": "full",
+                "maxSupportedTransactionVersion": 1,
+            });
+            if let Some(ref tok) = pagination_token {
+                opts["paginationToken"] = Value::String(tok.clone());
+            }
+            let Ok(res) = self
+                .solana_rpc_single(helius_url, "getTransactionsForAddress", &json!([session_pda, opts]))
+                .await
+            else {
+                return;
+            };
+            let Some(data) = res.get("data").and_then(Value::as_array) else {
+                return;
+            };
+            if data.is_empty() {
+                break;
+            }
+            let mut batch = Vec::new();
+            for tx in data {
+                let slot = tx.get("slot").and_then(Value::as_u64);
+                let tx_sig = tx
+                    .pointer("/transaction/signatures/0")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                for chunk in extract_post_chunks_from_rpc_tx(tx, writer_pubkey, session_pda) {
+                    if let Some(total) = resolved_total
+                        && usize::try_from(chunk.index).unwrap_or(usize::MAX) >= total
+                    {
+                        continue;
+                    }
+                    if present.insert(chunk.index) {
+                        batch.push(SessionChunkRecord {
+                            session_pda: session_pda.to_string(),
+                            writer: writer_pubkey.to_string(),
+                            chunk_index: chunk.index,
+                            chunk_text: chunk.chunk,
+                            tx_sig: tx_sig.clone(),
+                            slot,
+                        });
+                    }
+                }
+            }
+            if !batch.is_empty() {
+                let _ = self.cache.record_session_chunks_batch(&batch, false);
+            }
+            if let Some(total) = resolved_total
+                && present.len() >= total
+            {
+                break;
+            }
+            pagination_token = res
+                .get("paginationToken")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            if pagination_token.is_none() || data.len() < 100 {
+                break;
+            }
+        }
+    }
+
+    async fn read_solana_send_code_chain(
+        &self,
+        tail_tx: &str,
+        max_bytes: usize,
+    ) -> ReadOutcome<String> {
+        let mut chunks: Vec<String> = Vec::new();
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut cursor = tail_tx.to_string();
+        let mut total_bytes = 0usize;
+
+        while !cursor.is_empty() && cursor != "Genesis" {
+            if chunks.len() >= MAX_SEND_CODE_HOPS
+                || !visited.insert(cursor.clone())
+                || !is_valid_solana_signature(&cursor)
+            {
+                return ReadOutcome::PermanentMiss;
+            }
+
+            let tx = match self
+                .solana_rpc_chunk_retry(
+                    "getTransaction",
+                    json!([cursor, { "encoding": "jsonParsed", "maxSupportedTransactionVersion": 1 }]),
+                )
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => return ReadOutcome::TransientError(e),
+            };
+            if tx.is_null() || tx.pointer("/meta/err").is_some_and(|e| !e.is_null()) {
+                return ReadOutcome::PermanentMiss;
+            }
+            let Some(sc) = extract_send_code_from_rpc_tx(&tx) else {
+                return ReadOutcome::PermanentMiss;
+            };
+            total_bytes = total_bytes.saturating_add(sc.code.len());
+            if total_bytes > max_bytes {
+                return ReadOutcome::TransientError(
+                    "send_code linked-list payload exceeds configured max size".to_string(),
+                );
+            }
+            chunks.push(sc.code);
+            cursor = sc.before_tx;
+        }
+
+        if chunks.is_empty() {
+            return ReadOutcome::PermanentMiss;
+        }
+        chunks.reverse();
+        let mut assembled = String::with_capacity(total_bytes);
+        for chunk in chunks {
+            assembled.push_str(&chunk);
+        }
+        ReadOutcome::Found(assembled)
     }
 
     async fn read_evm_asset(&self, net: NetworkMode, tx_hash: &str) -> ReadOutcome<ChainAsset> {
@@ -674,12 +1325,24 @@ impl ChainClient {
             ));
         }
 
-        let (payload, _meta) = extract_solana_tx_payload(&tx);
-        let Some(payload_str) = payload else {
-            return NotifyVerification::FailedOnChain("transaction contains no decodable IQ row".to_string());
+        let header = SolanaTxHeader {
+            code_in: extract_solana_code_in_tx(&tx),
+            signer: extract_solana_signer(&tx),
+            block_time: tx.get("blockTime").and_then(Value::as_i64),
+            slot: tx.get("slot").and_then(Value::as_u64),
+            tx,
         };
-        let signer = extract_solana_signer(&tx);
-        let block_time = tx.get("blockTime").and_then(Value::as_i64);
+        let (payload_str, signer, block_time) = match self.resolve_solana_header_to_asset(tx_sig, header).await {
+            ReadOutcome::Found(asset) if !asset.data.is_empty() => {
+                (asset.data, asset.signer, asset.block_time)
+            }
+            ReadOutcome::TransientError(err) => return NotifyVerification::TransientRpcError(err),
+            _ => {
+                return NotifyVerification::FailedOnChain(
+                    "transaction contains no decodable IQ row".to_string(),
+                );
+            }
+        };
 
         let mut row = match serde_json::from_str::<Value>(&payload_str) {
             Ok(Value::Object(map)) => Value::Object(map),
@@ -1280,9 +1943,69 @@ fn is_confirmed_rpc_status(entry: &Value) -> bool {
     )
 }
 
-/// Extracts canonical `(session_pda, total_chunks, writer_pubkey, metadata)` from a confirmed
-/// on-chain `code_in` transaction (supporting Anchor Borsh instructions in Solana RPC JSON).
-pub fn extract_finalized_session_pointer(tx: &Value) -> Option<FinalizedSessionPointer> {
+fn resolve_ix_program_id<'a>(ix: &'a Value, keys: &'a [String]) -> Option<&'a str> {
+    ix.get("programId")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            ix.get("programIdIndex")
+                .and_then(Value::as_u64)
+                .and_then(|idx| keys.get(usize::try_from(idx).ok()?).map(String::as_str))
+        })
+}
+
+fn resolve_ix_accounts(ix: &Value, keys: &[String]) -> Vec<String> {
+    ix.get("accounts")
+        .or_else(|| ix.get("accountKeyIndexes"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    v.as_str().map(ToOwned::to_owned).or_else(|| {
+                        v.as_u64()
+                            .and_then(|idx| keys.get(usize::try_from(idx).ok()?).cloned())
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+}
+
+fn extract_solana_tx_instructions(tx: &Value) -> Option<&Vec<Value>> {
+    tx.pointer("/transaction/message/instructions")
+        .or_else(|| tx.pointer("/transaction/message/compiledInstructions"))
+        .and_then(Value::as_array)
+}
+
+fn extract_solana_signers(tx: &Value, keys: &[String]) -> HashSet<String> {
+    let mut signers = HashSet::new();
+    if let Some(arr) = tx.pointer("/transaction/message/accountKeys").and_then(Value::as_array) {
+        let mut saw_obj = false;
+        for item in arr {
+            if item.is_object() {
+                saw_obj = true;
+                if item.get("signer").and_then(Value::as_bool) == Some(true)
+                    && let Some(pk) = item.get("pubkey").and_then(Value::as_str)
+                {
+                    signers.insert(pk.to_string());
+                }
+            }
+        }
+        if saw_obj {
+            return signers;
+        }
+    }
+    let num_req = tx
+        .pointer("/transaction/message/header/numRequiredSignatures")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(1);
+    for pk in keys.iter().take(num_req) {
+        signers.insert(pk.clone());
+    }
+    signers
+}
+
+fn extract_solana_code_in_tx(tx: &Value) -> Option<DecodedSolanaCodeInTx> {
     if tx.is_null() || tx.pointer("/meta/err").is_some_and(|e| !e.is_null()) {
         return None;
     }
@@ -1291,82 +2014,116 @@ pub fn extract_finalized_session_pointer(tx: &Value) -> Option<FinalizedSessionP
     if !is_valid_solana_pubkey(&writer_pubkey) {
         return None;
     }
-
-    if let Some(ixs) = tx
-        .pointer("/transaction/message/instructions")
-        .and_then(Value::as_array)
-    {
-        for ix in ixs {
-            let program_id = ix
-                .get("programId")
-                .and_then(Value::as_str)
-                .or_else(|| {
-                    ix.get("programIdIndex")
-                        .and_then(Value::as_u64)
-                        .and_then(|idx| keys.get(usize::try_from(idx).ok()?).map(String::as_str))
-                });
-            if program_id != Some(IQLABS_PROGRAM_ID_STR) {
-                continue;
-            }
-            let raw_b58 = ix.get("data").and_then(Value::as_str)?;
-            let raw_bytes = bs58::decode(raw_b58).into_vec().ok()?;
-            let Some(decoded) = decode_code_in_instruction(&raw_bytes) else {
-                continue;
-            };
-            if !is_valid_solana_pubkey(&decoded.on_chain_path) {
-                return None;
-            }
-
-            let ix_accts = ix
-                .get("accounts")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| {
-                            v.as_str().map(ToOwned::to_owned).or_else(|| {
-                                v.as_u64()
-                                    .and_then(|idx| keys.get(usize::try_from(idx).ok()?).cloned())
-                            })
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-
-            if ix_accts.first().map(String::as_str) != Some(writer_pubkey.as_str()) {
-                return None;
-            }
-            if let Some(session_acct) = ix_accts.get(4)
-                && session_acct != IQLABS_PROGRAM_ID_STR
-                && session_acct != &decoded.on_chain_path
-            {
-                return None;
-            }
-
-            let session_total = decoded.session_total_chunks.filter(|&n| n > 0);
-            let meta_total = serde_json::from_str::<Value>(&decoded.metadata)
-                .ok()
-                .and_then(|v| v.get("total_chunks").and_then(Value::as_u64))
-                .and_then(|n| u32::try_from(n).ok())
-                .filter(|&n| n > 0);
-
-            if let (Some(a), Some(b)) = (session_total, meta_total)
-                && a != b
-            {
-                return None;
-            }
-            let total = session_total.or(meta_total)?;
-            if total > MAX_STAGED_CHUNK_INDEX {
-                return None;
-            }
-            return Some(FinalizedSessionPointer {
-                session_pda: decoded.on_chain_path,
-                total_chunks: usize::try_from(total).ok()?,
+    for ix in extract_solana_tx_instructions(tx)? {
+        if resolve_ix_program_id(ix, &keys) != Some(IQLABS_PROGRAM_ID_STR) {
+            continue;
+        }
+        let Some(raw_b58) = ix.get("data").and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(raw_bytes) = bs58::decode(raw_b58).into_vec() else {
+            continue;
+        };
+        if let Some(decoded) = decode_code_in_instruction(&raw_bytes) {
+            let ix_accounts = resolve_ix_accounts(ix, &keys);
+            return Some(DecodedSolanaCodeInTx {
+                decoded,
                 writer_pubkey,
+                ix_accounts,
             });
         }
     }
-
     None
+}
+
+fn validate_code_in_session_accounts(ci: &DecodedSolanaCodeInTx) -> bool {
+    if ci.ix_accounts.first().map(String::as_str) != Some(ci.writer_pubkey.as_str()) {
+        return false;
+    }
+    if let Some(session_acct) = ci.ix_accounts.get(4)
+        && session_acct != IQLABS_PROGRAM_ID_STR
+        && session_acct != &ci.decoded.on_chain_path
+    {
+        return false;
+    }
+    true
+}
+
+fn extract_post_chunks_from_rpc_tx(
+    tx: &Value,
+    expected_writer: &str,
+    expected_session_pda: &str,
+) -> Vec<DecodedPostChunkArgs> {
+    if tx.is_null() || tx.pointer("/meta/err").is_some_and(|e| !e.is_null()) {
+        return Vec::new();
+    }
+    let keys = collect_solana_account_keys(tx);
+    if !extract_solana_signers(tx, &keys).contains(expected_writer) {
+        return Vec::new();
+    }
+    let Some(ixs) = extract_solana_tx_instructions(tx) else {
+        return Vec::new();
+    };
+    let mut chunks = Vec::new();
+    for ix in ixs {
+        if resolve_ix_program_id(ix, &keys) != Some(IQLABS_PROGRAM_ID_STR) {
+            continue;
+        }
+        let Some(raw_b58) = ix.get("data").and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(raw_bytes) = bs58::decode(raw_b58).into_vec() else {
+            continue;
+        };
+        let Some(decoded) = decode_post_chunk_instruction(&raw_bytes) else {
+            continue;
+        };
+        let ix_accounts = resolve_ix_accounts(ix, &keys);
+        if ix_accounts.first().map(String::as_str) != Some(expected_writer)
+            || ix_accounts.get(1).map(String::as_str) != Some(expected_session_pda)
+        {
+            continue;
+        }
+        chunks.push(decoded);
+    }
+    chunks
+}
+
+fn extract_send_code_from_rpc_tx(tx: &Value) -> Option<DecodedSendCodeArgs> {
+    if tx.is_null() || tx.pointer("/meta/err").is_some_and(|e| !e.is_null()) {
+        return None;
+    }
+    let keys = collect_solana_account_keys(tx);
+    for ix in extract_solana_tx_instructions(tx)? {
+        if resolve_ix_program_id(ix, &keys) != Some(IQLABS_PROGRAM_ID_STR) {
+            continue;
+        }
+        let Some(raw_b58) = ix.get("data").and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(raw_bytes) = bs58::decode(raw_b58).into_vec() else {
+            continue;
+        };
+        if let Some(decoded) = decode_send_code_instruction(&raw_bytes) {
+            return Some(decoded);
+        }
+    }
+    None
+}
+
+/// Extracts canonical `(session_pda, total_chunks, writer_pubkey)` from a confirmed
+/// on-chain `code_in` transaction (supporting Anchor Borsh instructions in Solana RPC JSON).
+pub fn extract_finalized_session_pointer(tx: &Value) -> Option<FinalizedSessionPointer> {
+    let ci = extract_solana_code_in_tx(tx)?;
+    if !is_valid_solana_pubkey(&ci.decoded.on_chain_path) || !validate_code_in_session_accounts(&ci) {
+        return None;
+    }
+    let total_chunks = ci.decoded.parse_total_chunks()?;
+    Some(FinalizedSessionPointer {
+        session_pda: ci.decoded.on_chain_path,
+        total_chunks,
+        writer_pubkey: ci.writer_pubkey,
+    })
 }
 
 pub fn parse_u128_decimal_or_hex(raw: &str) -> Option<u128> {
@@ -1426,7 +2183,7 @@ fn extract_solana_signer(tx: &Value) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn extract_solana_tx_payload(tx: &Value) -> (Option<String>, String) {
+fn extract_legacy_solana_tx_payload(tx: &Value) -> (Option<String>, String) {
     if let Some(iq) = tx.get("iq") {
         let data = iq.get("data").and_then(Value::as_str).map(ToOwned::to_owned);
         let metadata = iq

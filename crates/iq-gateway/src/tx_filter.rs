@@ -9,8 +9,9 @@ use bytes::Bytes;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use rayon::prelude::*;
 use serde::Serialize;
+use serde_json::Value;
 
-use crate::config::is_valid_solana_pubkey;
+use crate::config::{is_valid_solana_pubkey, is_valid_solana_signature};
 
 /// Official IQLabs Code-In on-chain program ID.
 pub const IQLABS_PROGRAM_ID_STR: &str = "9KLLchQVJpGkw4jPuUmnvqESdR7mtNCYr3qS4iQLabs";
@@ -30,6 +31,12 @@ pub const COMPUTE_BUDGET_PROGRAM_ID_BYTES: [u8; 32] = [
 
 /// Anchor 8-byte discriminator for `code_in::post_chunk`.
 pub const POST_CHUNK_DISCRIMINATOR: [u8; 8] = [209, 8, 101, 123, 165, 205, 108, 54];
+
+/// Anchor 8-byte discriminator for `code_in::send_code`.
+pub const SEND_CODE_DISCRIMINATOR: [u8; 8] = [239, 129, 35, 208, 62, 168, 110, 201];
+
+/// Anchor 8-byte account discriminator for `SessionAccount`.
+pub const SESSION_ACCOUNT_DISCRIMINATOR: [u8; 8] = [74, 34, 65, 133, 96, 163, 80, 69];
 
 /// Anchor 8-byte discriminators for the 5 session-finalizing `code_in` instructions.
 const DISC_USER_INVENTORY_CODE_IN: [u8; 8] = [81, 177, 5, 122, 213, 125, 21, 238];
@@ -149,12 +156,93 @@ pub struct ValidatedTx {
     pub post_chunk: Option<PostChunkPayload>,
 }
 
-/// Decoded Anchor Borsh arguments for a session-finalizing `code_in` instruction.
+/// Decoded Anchor Borsh arguments for any of the 5 `code_in` instructions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedCodeInArgs {
+    pub instruction_name: &'static str,
     pub on_chain_path: String,
     pub metadata: String,
     pub session_total_chunks: Option<u32>,
+}
+
+impl DecodedCodeInArgs {
+    /// Extracts inline payload data and cleaned metadata following canonical IQLabs rules:
+    /// - When `on_chain_path` is empty, parses `metadata` JSON and extracts/strips `metadata.data`.
+    /// - When `on_chain_path` is a valid Solana pubkey (session PDA) or signature (`send_code` tail),
+    ///   returns `(None, metadata)` so callers resolve the multi-chunk payload.
+    /// - Otherwise returns `on_chain_path` directly as legacy inline data.
+    pub fn extract_inline_payload(&self) -> (Option<String>, String) {
+        if self.on_chain_path.is_empty() {
+            if let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(&self.metadata)
+                && let Some(data_val) = map.remove("data")
+            {
+                let cleaned_meta =
+                    serde_json::to_string(&map).unwrap_or_else(|_| self.metadata.clone());
+                let data = match data_val {
+                    Value::String(s) => Some(s),
+                    Value::Null => None,
+                    other => Some(other.to_string()),
+                };
+                return (data, cleaned_meta);
+            }
+            return (None, self.metadata.clone());
+        }
+
+        if is_valid_solana_pubkey(&self.on_chain_path)
+            || is_valid_solana_signature(&self.on_chain_path)
+        {
+            return (None, self.metadata.clone());
+        }
+
+        (Some(self.on_chain_path.clone()), self.metadata.clone())
+    }
+
+    /// Parses and cross-checks `total_chunks` from `SessionFinalize` and JSON `metadata`,
+    /// failing closed when both are present and disagree or exceed `MAX_STAGED_CHUNK_INDEX`.
+    pub fn parse_total_chunks(&self) -> Option<usize> {
+        let session_total = self.session_total_chunks.filter(|&n| n > 0);
+        let meta_total = serde_json::from_str::<Value>(&self.metadata)
+            .ok()
+            .and_then(|v| {
+                let raw = v.get("total_chunks")?;
+                raw.as_u64()
+                    .or_else(|| raw.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            })
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n > 0);
+
+        if let (Some(a), Some(b)) = (session_total, meta_total)
+            && a != b
+        {
+            return None;
+        }
+        let total = session_total.or(meta_total)?;
+        if total > MAX_STAGED_CHUNK_INDEX {
+            return None;
+        }
+        usize::try_from(total).ok()
+    }
+
+    pub fn is_db_instruction(&self) -> bool {
+        matches!(
+            self.instruction_name,
+            "db_code_in" | "db_instruction_code_in" | "wallet_connection_code_in"
+        )
+    }
+}
+
+/// Decoded Anchor Borsh arguments for `code_in::post_chunk`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedPostChunkArgs {
+    pub index: u32,
+    pub chunk: String,
+}
+
+/// Decoded Anchor Borsh arguments for `code_in::send_code`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedSendCodeArgs {
+    pub code: String,
+    pub before_tx: String,
 }
 
 /// Decodes any of the 5 IQLabs `code_in` Anchor instructions from raw instruction bytes.
@@ -163,9 +251,12 @@ pub fn decode_code_in_instruction(data: &[u8]) -> Option<DecodedCodeInArgs> {
         return None;
     }
     let disc: [u8; 8] = data[..8].try_into().ok()?;
-    let leading_byte_fields = match disc {
-        DISC_USER_INVENTORY_CODE_IN | DISC_USER_INVENTORY_CODE_IN_FREE => 0,
-        DISC_DB_CODE_IN | DISC_DB_INSTRUCTION_CODE_IN | DISC_WALLET_CONNECTION_CODE_IN => 2,
+    let (instruction_name, leading_byte_fields) = match disc {
+        DISC_USER_INVENTORY_CODE_IN => ("user_inventory_code_in", 0usize),
+        DISC_USER_INVENTORY_CODE_IN_FREE => ("user_inventory_code_in_for_free", 0usize),
+        DISC_DB_CODE_IN => ("db_code_in", 2usize),
+        DISC_DB_INSTRUCTION_CODE_IN => ("db_instruction_code_in", 2usize),
+        DISC_WALLET_CONNECTION_CODE_IN => ("wallet_connection_code_in", 2usize),
         _ => return None,
     };
 
@@ -181,27 +272,72 @@ pub fn decode_code_in_instruction(data: &[u8]) -> Option<DecodedCodeInArgs> {
     let on_chain_path = read_borsh_string(data, &mut offset)?;
     let metadata = read_borsh_string(data, &mut offset)?;
 
-    let session_tag = *data.get(offset)?;
-    offset += 1;
-    let session_total_chunks = match session_tag {
-        0 => None,
-        1 => {
-            // SessionFinalize { seq: u64, total_chunks: u32 }
-            let seq_end = offset.checked_add(8)?;
-            if seq_end > data.len() {
-                return None;
+    let session_total_chunks = if offset == data.len() {
+        None
+    } else {
+        let session_tag = *data.get(offset)?;
+        offset += 1;
+        match session_tag {
+            0 => None,
+            1 => {
+                // SessionFinalize { seq: u64, total_chunks: u32 }
+                let seq_end = offset.checked_add(8)?;
+                if seq_end > data.len() {
+                    return None;
+                }
+                offset = seq_end;
+                Some(read_u32_le(data, &mut offset)?)
             }
-            offset = seq_end;
-            Some(read_u32_le(data, &mut offset)?)
+            _ => return None,
         }
-        _ => return None,
     };
 
     Some(DecodedCodeInArgs {
+        instruction_name,
         on_chain_path,
         metadata,
         session_total_chunks,
     })
+}
+
+/// Decodes an IQLabs `post_chunk` Anchor instruction from raw instruction bytes.
+pub fn decode_post_chunk_instruction(data: &[u8]) -> Option<DecodedPostChunkArgs> {
+    if data.len() < 18 || data[..8] != POST_CHUNK_DISCRIMINATOR {
+        return None;
+    }
+    let mut offset = 8usize;
+    let index = read_u32_le(data, &mut offset)?;
+    let chunk = read_borsh_string(data, &mut offset)?;
+    if offset.checked_add(2)? != data.len() {
+        return None;
+    }
+    Some(DecodedPostChunkArgs { index, chunk })
+}
+
+/// Decodes an IQLabs `send_code` Anchor instruction from raw instruction bytes.
+pub fn decode_send_code_instruction(data: &[u8]) -> Option<DecodedSendCodeArgs> {
+    if data.len() < 18 || data[..8] != SEND_CODE_DISCRIMINATOR {
+        return None;
+    }
+    let mut offset = 8usize;
+    let code = read_borsh_string(data, &mut offset)?;
+    let before_tx = read_borsh_string(data, &mut offset)?;
+    if offset.checked_add(2)? != data.len() {
+        return None;
+    }
+    Some(DecodedSendCodeArgs { code, before_tx })
+}
+
+/// Decodes `total_chunks` from a finalized on-chain `SessionAccount` (`status == 1`).
+pub fn decode_session_account_total_chunks(data: &[u8]) -> Option<usize> {
+    if data.len() < 14 || data[..8] != SESSION_ACCOUNT_DISCRIMINATOR || data[13] != 1 {
+        return None;
+    }
+    let total = u32::from_le_bytes([data[9], data[10], data[11], data[12]]);
+    if total == 0 || total > MAX_STAGED_CHUNK_INDEX {
+        return None;
+    }
+    usize::try_from(total).ok()
 }
 
 fn read_u32_le(bytes: &[u8], offset: &mut usize) -> Option<u32> {
@@ -687,7 +823,7 @@ impl TxAllowlistFilter {
             if &accounts_slice[p_start..p_start + 32] != self.iqlabs_program_id.as_slice() {
                 continue;
             }
-            if ix_data.len() < 18 || ix_data[..8] != POST_CHUNK_DISCRIMINATOR {
+            if !ix_data.starts_with(&POST_CHUNK_DISCRIMINATOR) {
                 continue;
             }
             if ix_accts.len() < 2 {
@@ -698,17 +834,7 @@ impl TxAllowlistFilter {
             if user_idx >= num_sigs {
                 return None;
             }
-
-            let index = u32::from_le_bytes([ix_data[8], ix_data[9], ix_data[10], ix_data[11]]);
-            let chunk_len =
-                u32::from_le_bytes([ix_data[12], ix_data[13], ix_data[14], ix_data[15]]) as usize;
-            let expected_len = 16usize.checked_add(chunk_len)?.checked_add(2)?;
-            if expected_len != ix_data.len() {
-                return None;
-            }
-            let chunk = std::str::from_utf8(&ix_data[16..16 + chunk_len])
-                .ok()?
-                .to_string();
+            let decoded = decode_post_chunk_instruction(ix_data)?;
 
             let user_bs58 =
                 bs58::encode(&accounts_slice[user_idx * 32..(user_idx + 1) * 32]).into_string();
@@ -722,8 +848,8 @@ impl TxAllowlistFilter {
             found = Some(PostChunkPayload {
                 user_bs58,
                 session_pda_bs58,
-                index,
-                chunk,
+                index: decoded.index,
+                chunk: decoded.chunk,
             });
         }
         found
