@@ -20,6 +20,8 @@ export const RESERVED_GATEWAY_PATHS = [
   "/version",
   "/sns",
   "/cache",
+  "/tpu",
+  "/dedup",
 ] as const;
 
 export function isReservedGatewayPath(path: string): boolean {

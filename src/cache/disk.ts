@@ -9,24 +9,27 @@ const CACHE_DIR = process.env.CACHE_DIR || "./cache";
 // multichain cache (all Solana) keeps resolving with zero re-fetch and no file
 // moves. Every other network is namespaced, which is what stops 0xABC-on-sepolia
 // from colliding with 0xABC-on-monad. See store.ts migration note.
-const DEFAULT_NETWORK = "solana";
+export const DEFAULT_NETWORK = "solana";
 
 type Network = string;
 
-async function ensureCacheDir(network: Network, subdir: string): Promise<string> {
-  const base = network === DEFAULT_NETWORK ? CACHE_DIR : join(CACHE_DIR, network);
-  const dir = join(base, subdir);
+export function cacheBaseDir(network: Network): string {
+  return network === DEFAULT_NETWORK ? CACHE_DIR : join(CACHE_DIR, network);
+}
+
+export async function ensureCacheDir(network: Network, subdir: string): Promise<string> {
+  const dir = join(cacheBaseDir(network), subdir);
   await mkdir(dir, { recursive: true });
   return dir;
 }
 
-function hashKey(key: string): string {
+export function hashKey(key: string): string {
   return createHash("sha256").update(key).digest("hex").slice(0, 16);
 }
 
 // The SQLite key. Default network is unprefixed (back-compat); others carry the
 // network so the same (type,key) on two chains are distinct rows.
-function storeKey(network: Network, type: string, key: string): string {
+export function storeKey(network: Network, type: string, key: string): string {
   return network === DEFAULT_NETWORK ? `${type}:${key}` : `${network}:${type}:${key}`;
 }
 
@@ -36,8 +39,7 @@ function storeKey(network: Network, type: string, key: string): string {
 // directly under CACHE_DIR (back-compat); others under CACHE_DIR/{network}/.
 function pathFor(network: Network, type: string, key: string): string {
   const ext = type === "img" ? ".bin" : ".json";
-  const base = network === DEFAULT_NETWORK ? CACHE_DIR : join(CACHE_DIR, network);
-  return join(base, type, hashKey(key) + ext);
+  return join(cacheBaseDir(network), type, hashKey(key) + ext);
 }
 
 // Disk cache is permanent for immutable on-chain data (rows, meta, img).
@@ -59,8 +61,12 @@ export async function getDiskCache(
   // Try the stored path first (fast path for entries written this
   // process); fall back to the canonical pathFor() so caches imported
   // from a peer (where the stored path may be relative to a different
-  // CACHE_DIR) still resolve.
-  for (const path of [entry.path, pathFor(network, type, key)]) {
+  // CACHE_DIR) still resolve. For media, also check the raw .bin path.
+  const candidates = [entry.path, pathFor(network, type, key)];
+  if (type === "media") {
+    candidates.push(join(cacheBaseDir(network), "media", hashKey(key) + ".bin"));
+  }
+  for (const path of candidates) {
     try { return await readFile(path); } catch {}
   }
   await removeEntry(sk);
@@ -76,7 +82,7 @@ let writeSeq = 0;
 // order the apply order, for deletes as well as writes.
 const writeTails = new Map<string, Promise<void>>();
 
-async function chainOnKey(sk: string, op: () => Promise<void>): Promise<void> {
+export async function chainOnKey(sk: string, op: () => Promise<void>): Promise<void> {
   const tail = (writeTails.get(sk) ?? Promise.resolve()).then(op);
   writeTails.set(sk, tail);
   try {

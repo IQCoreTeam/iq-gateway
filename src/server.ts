@@ -88,6 +88,7 @@ if (MODE === "evm") {
 
   const r = await import("./routes/evm/index");
   const { searchRouter } = await import("./routes/search");
+  const { dedupRouter } = await import("./routes/dedup");
   const { adminRouter, isAdminEnabled } = await import("./routes/admin");
   const { openapiSpec } = await import("./openapi.evm");
   const { homeHandler } = await import("./routes/home");
@@ -111,6 +112,7 @@ if (MODE === "evm") {
   app.route("/gate", r.gateRouter);
   app.route("/dbroots", r.dbrootsRouter);
   app.route("/search", searchRouter);
+  app.route("/dedup", dedupRouter);
   if (isAdminEnabled()) {
     app.route("/admin", adminRouter);
     console.log("[admin] /admin routes enabled (ADMIN_TOKEN set)");
@@ -189,10 +191,12 @@ if (MODE === "evm") {
   // Shared / chain-agnostic routes on the top app (matched before the catch-all).
   const { cacheRouter } = await import("./routes/cache-snapshot");
   const { searchRouter } = await import("./routes/search");
+  const { dedupRouter } = await import("./routes/dedup");
   const { adminRouter, isAdminEnabled } = await import("./routes/admin");
   const { openapiSpec } = await import("./openapi");
   app.route("/cache", cacheRouter);
   app.route("/search", searchRouter);
+  app.route("/dedup", dedupRouter);
   if (isAdminEnabled()) {
     app.route("/admin", adminRouter);
     console.log("[admin] /admin routes enabled (ADMIN_TOKEN set)");
@@ -220,7 +224,7 @@ if (MODE === "evm") {
 
   // Chain-specific route prefixes route by PATH, not id shape — their path
   // segment is a name/domain, not a chain id (e.g. /sns/nubs, /ens/vitalik.eth).
-  const SOLANA_ONLY = ["/sns", "/site"];
+  const SOLANA_ONLY = ["/sns", "/site", "/tpu"];
   const EVM_ONLY = ["/ens"];
   const startsWithAny = (p: string, prefixes: string[]) =>
     prefixes.some((x) => p === x || p.startsWith(x + "/"));
@@ -327,6 +331,8 @@ async function bootSolana(target: Hono<any>): Promise<void> {
   target.route("/skill", r.skillRouter);
   target.route("/collection", r.collectionRouter);
   target.route("/dbroots", r.dbrootsRouter);
+  target.route("/tpu", r.tpuRouter);
+  target.route("/dedup", r.dedupRouter);
 
   if (MODE === "solana") {
     const { openapiSpec } = await import("./openapi");
