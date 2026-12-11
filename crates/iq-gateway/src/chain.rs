@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -36,8 +36,9 @@ const RPC_TIMEOUT_SECS: u64 = 15;
 const LAMPORTS_PER_SOL: f64 = 1_000_000_000.0;
 const MIN_SOL_FOR_POST_LAMPORTS: u64 = 5_000_000;
 const SIGS_FOR_ADDRESS_PAGE_SIZE: usize = 1000;
-const SIGS_FOR_ADDRESS_EXTRA_PAGES: usize = 2;
+const SIGS_FOR_ADDRESS_EXTRA_PAGES: usize = 20;
 const STATUS_BATCH_SIZE: usize = 200;
+const MAX_STAGED_SELECTIVE_FALLBACK_CHUNKS: usize = 5_000;
 const MAX_SEND_CODE_HOPS: usize = 4096;
 const CHUNK_RPC_MAX_RETRIES: usize = 3;
 const SESSION_FETCH_CONCURRENCY_PUBLIC: usize = 6;
@@ -56,6 +57,7 @@ pub struct StagedIngestCounters {
     pub total_chunks_verified: AtomicU64,
     pub total_sig_address_pages: AtomicU64,
     pub total_status_batches: AtomicU64,
+    pub get_transaction_chunk_reads: AtomicU64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -86,20 +88,30 @@ pub struct FinalizedSessionPointer {
 pub struct VerifiedStagedSession {
     pub session_dir: PathBuf,
     pub total_chunks: usize,
-    pub chunk_sha256s: Vec<[u8; 32]>,
+    pub chunk_sha256s: Vec<Option<[u8; 32]>>,
+    pub rpc_fallback_chunks: HashMap<usize, String>,
 }
 
 impl VerifiedStagedSession {
     /// Reads a single staged chunk file from disk, verifies its raw bytes match the SHA-256
     /// digest captured during Ed25519 allowlist verification (preventing TOCTOU), and returns
     /// ONLY that single chunk string (`<= 4 KiB`) for incremental streaming decode.
+    /// Falls back to selectively fetched on-chain chunks for the small subset of indices
+    /// whose staged file was missing or held an unlanded resigned signature.
     pub fn read_verified_chunk(&self, index: usize) -> Result<String, MediaError> {
-        let expected_hash = self.chunk_sha256s.get(index).ok_or_else(|| {
-            MediaError::new(
-                StatusCode::BAD_GATEWAY,
-                "staged chunk index out of range",
-            )
-        })?;
+        if let Some(chunk) = self.rpc_fallback_chunks.get(&index) {
+            return Ok(chunk.clone());
+        }
+        let expected_hash = self
+            .chunk_sha256s
+            .get(index)
+            .and_then(|opt| opt.as_ref())
+            .ok_or_else(|| {
+                MediaError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "staged chunk index out of range",
+                )
+            })?;
         let path = self.session_dir.join(format!("{index}.tx"));
         let meta = fs::symlink_metadata(&path).map_err(|_| {
             MediaError::new(StatusCode::BAD_GATEWAY, "staged chunk missing during stream")
@@ -328,7 +340,10 @@ impl ChainClient {
                 .staged_stats
                 .total_status_batches
                 .load(Ordering::Relaxed),
-            get_transaction_chunk_reads: 0,
+            get_transaction_chunk_reads: self
+                .staged_stats
+                .get_transaction_chunk_reads
+                .load(Ordering::Relaxed),
         }
     }
 
@@ -1717,7 +1732,7 @@ impl ChainClient {
         })
         .await;
 
-        let (tx_sigs, chunk_sha256s) = match verified_chunks {
+        let (tx_sigs, mut chunk_sha256s) = match verified_chunks {
             Ok(Ok(pair)) => pair,
             Ok(Err(StagedDiskReject::Missing)) => {
                 self.staged_stats
@@ -1740,9 +1755,15 @@ impl ChainClient {
             }
         };
 
-        // Confirm all chunk signatures landed via bounded getSignaturesForAddress(session_pda),
-        // with automatic fallback to batched getSignatureStatuses (200/batch).
-        let mut remaining: HashSet<String> = tx_sigs.iter().cloned().collect();
+        // Confirm all staged chunk signatures landed via bounded getSignaturesForAddress(session_pda),
+        // with automatic getSignatureStatuses confirmation and selective getTransaction fallback
+        // ONLY for the small subset of indices whose staged file was missing or held an unlanded
+        // resigned duplicate signature while another signature for that chunk landed on-chain.
+        let has_missing_on_disk = tx_sigs.iter().any(Option::is_none);
+        let mut remaining_staged: HashSet<String> =
+            tx_sigs.iter().filter_map(|s| s.clone()).collect();
+        let mut landed_sigs: HashSet<String> = HashSet::with_capacity(pointer.total_chunks + 64);
+        let mut landed_sigs_order: Vec<String> = Vec::with_capacity(pointer.total_chunks + 64);
         let mut sig_address_pages = 0usize;
         let mut status_batches = 0usize;
 
@@ -1750,7 +1771,7 @@ impl ChainClient {
             pointer.total_chunks.div_ceil(SIGS_FOR_ADDRESS_PAGE_SIZE) + SIGS_FOR_ADDRESS_EXTRA_PAGES;
         let mut before: Option<String> = None;
         for _ in 0..max_pages {
-            if remaining.is_empty() {
+            if remaining_staged.is_empty() && !has_missing_on_disk {
                 break;
             }
             let opts = match &before {
@@ -1774,18 +1795,19 @@ impl ChainClient {
                 let Some(sig) = entry.get("signature").and_then(Value::as_str) else {
                     continue;
                 };
-                if !remaining.contains(sig) {
+                if entry.get("err").is_some_and(|e| !e.is_null()) {
                     continue;
                 }
-                if entry.get("err").is_some_and(|e| !e.is_null()) {
-                    self.reject_staged(&self.staged_stats.rejected_unlanded);
-                    return None;
-                }
                 if is_confirmed_rpc_status(entry) {
-                    remaining.remove(sig);
+                    if landed_sigs.insert(sig.to_string()) {
+                        landed_sigs_order.push(sig.to_string());
+                    }
+                    remaining_staged.remove(sig);
                 }
             }
-            if remaining.is_empty() || entries.len() < SIGS_FOR_ADDRESS_PAGE_SIZE {
+            if (remaining_staged.is_empty() && !has_missing_on_disk)
+                || entries.len() < SIGS_FOR_ADDRESS_PAGE_SIZE
+            {
                 break;
             }
             let last_sig = entries
@@ -1799,13 +1821,14 @@ impl ChainClient {
             before = last_sig;
         }
 
-        if !remaining.is_empty() {
-            let missing_sigs: Vec<String> = tx_sigs
+        if !remaining_staged.is_empty() {
+            let unconfirmed_sigs: Vec<String> = tx_sigs
                 .iter()
-                .filter(|s| remaining.contains(*s))
+                .filter_map(|s| s.as_ref())
+                .filter(|s| remaining_staged.contains(*s))
                 .cloned()
                 .collect();
-            for batch in missing_sigs.chunks(STATUS_BATCH_SIZE) {
+            for batch in unconfirmed_sigs.chunks(STATUS_BATCH_SIZE) {
                 let Ok(res) = self
                     .solana_rpc(
                         "getSignatureStatuses",
@@ -1813,8 +1836,7 @@ impl ChainClient {
                     )
                     .await
                 else {
-                    self.reject_staged(&self.staged_stats.rejected_unlanded);
-                    return None;
+                    break;
                 };
                 status_batches += 1;
                 let statuses = res
@@ -1822,15 +1844,101 @@ impl ChainClient {
                     .and_then(Value::as_array)
                     .or_else(|| res.as_array());
                 let Some(statuses) = statuses else {
-                    self.reject_staged(&self.staged_stats.rejected_unlanded);
-                    return None;
+                    break;
                 };
-                if statuses.len() != batch.len()
-                    || !statuses.iter().all(is_confirmed_rpc_status)
-                {
-                    self.reject_staged(&self.staged_stats.rejected_unlanded);
-                    return None;
+                for (sig, status) in batch.iter().zip(statuses.iter()) {
+                    if is_confirmed_rpc_status(status) {
+                        if landed_sigs.insert(sig.clone()) {
+                            landed_sigs_order.push(sig.clone());
+                        }
+                        remaining_staged.remove(sig);
+                    }
                 }
+            }
+        }
+
+        let mut needed_indices: HashSet<usize> = HashSet::new();
+        let mut matched_staged_sigs: HashSet<String> =
+            HashSet::with_capacity(pointer.total_chunks);
+        for (idx, maybe_sig) in tx_sigs.iter().enumerate() {
+            match maybe_sig {
+                Some(sig) if landed_sigs.contains(sig) => {
+                    matched_staged_sigs.insert(sig.clone());
+                }
+                _ => {
+                    needed_indices.insert(idx);
+                }
+            }
+        }
+
+        let mut rpc_fallback_chunks: HashMap<usize, String> = HashMap::new();
+        let mut selective_rpc_reads = 0u64;
+        if !needed_indices.is_empty() {
+            if needed_indices.len() > MAX_STAGED_SELECTIVE_FALLBACK_CHUNKS {
+                self.reject_staged(&self.staged_stats.rejected_unlanded);
+                return None;
+            }
+            let unmatched_landed_sigs: Vec<String> = landed_sigs_order
+                .into_iter()
+                .filter(|sig| sig != src_sig && !matched_staged_sigs.contains(sig))
+                .collect();
+            if unmatched_landed_sigs.is_empty()
+                || unmatched_landed_sigs.len() > MAX_STAGED_SELECTIVE_FALLBACK_CHUNKS * 2
+            {
+                self.reject_staged(&self.staged_stats.rejected_unlanded);
+                return None;
+            }
+            let concurrency = if self.config.helius_enabled {
+                SESSION_FETCH_CONCURRENCY_HELIUS
+            } else {
+                SESSION_FETCH_CONCURRENCY_PUBLIC
+            };
+            selective_rpc_reads = u64::try_from(unmatched_landed_sigs.len()).unwrap_or(0);
+            let fetched_txs: Vec<Option<Value>> = stream::iter(unmatched_landed_sigs.into_iter())
+                .map(|sig| async move {
+                    for attempt in 0..CHUNK_RPC_MAX_RETRIES {
+                        match self
+                            .solana_rpc(
+                                "getTransaction",
+                                json!([sig, { "encoding": "jsonParsed", "maxSupportedTransactionVersion": 1 }]),
+                            )
+                            .await
+                        {
+                            Ok(tx) if !tx.is_null() => return Some(tx),
+                            _ if attempt + 1 < CHUNK_RPC_MAX_RETRIES => {
+                                tokio::time::sleep(Duration::from_millis(150 * (attempt as u64 + 1)))
+                                    .await;
+                            }
+                            _ => return None,
+                        }
+                    }
+                    None
+                })
+                .buffer_unordered(concurrency)
+                .collect()
+                .await;
+
+            for tx in fetched_txs.into_iter().flatten() {
+                for decoded in extract_post_chunks_from_rpc_tx(
+                    &tx,
+                    &pointer.writer_pubkey,
+                    &pointer.session_pda,
+                ) {
+                    let Ok(idx) = usize::try_from(decoded.index) else {
+                        continue;
+                    };
+                    if needed_indices.remove(&idx) {
+                        rpc_fallback_chunks.insert(idx, decoded.chunk);
+                        if let Some(slot) = chunk_sha256s.get_mut(idx) {
+                            *slot = None;
+                        }
+                    }
+                }
+            }
+
+            if !needed_indices.is_empty() {
+                self.reject_staged(&self.staged_stats.rejected_unlanded);
+                return None;
             }
         }
 
@@ -1844,6 +1952,9 @@ impl ChainClient {
         self.staged_stats
             .total_status_batches
             .fetch_add(u64::try_from(status_batches).unwrap_or(0), Ordering::Relaxed);
+        self.staged_stats
+            .get_transaction_chunk_reads
+            .fetch_add(selective_rpc_reads, Ordering::Relaxed);
         self.metrics
             .staged_ingest_verified_total
             .fetch_add(1, Ordering::Relaxed);
@@ -1852,6 +1963,7 @@ impl ChainClient {
             session_dir,
             total_chunks: pointer.total_chunks,
             chunk_sha256s,
+            rpc_fallback_chunks,
         })
     }
 
@@ -1884,26 +1996,50 @@ enum StagedDiskReject {
 fn verify_staged_chunks_on_disk(
     session_dir: &std::path::Path,
     pointer: &FinalizedSessionPointer,
-) -> Result<(Vec<String>, Vec<[u8; 32]>), StagedDiskReject> {
+) -> Result<(Vec<Option<String>>, Vec<Option<[u8; 32]>>), StagedDiskReject> {
     let dir_meta = fs::symlink_metadata(session_dir).map_err(|_| StagedDiskReject::Missing)?;
     if !dir_meta.file_type().is_dir() || dir_meta.file_type().is_symlink() {
         return Err(StagedDiskReject::Mismatch);
     }
 
     let filter = TxAllowlistFilter::default_iqlabs();
-    let mut tx_sigs = Vec::with_capacity(pointer.total_chunks);
-    let mut chunk_sha256s = Vec::with_capacity(pointer.total_chunks);
+    let mut tx_sigs: Vec<Option<String>> = Vec::with_capacity(pointer.total_chunks);
+    let mut chunk_sha256s: Vec<Option<[u8; 32]>> = Vec::with_capacity(pointer.total_chunks);
+    let mut missing_count = 0usize;
+    let mut present_count = 0usize;
     for i in 0..pointer.total_chunks {
         let path = session_dir.join(format!("{i}.tx"));
-        let meta = fs::symlink_metadata(&path).map_err(|_| StagedDiskReject::Missing)?;
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            missing_count += 1;
+            if missing_count > MAX_STAGED_SELECTIVE_FALLBACK_CHUNKS {
+                return Err(StagedDiskReject::Missing);
+            }
+            tx_sigs.push(None);
+            chunk_sha256s.push(None);
+            continue;
+        };
         let len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
         if meta.file_type().is_symlink() {
             return Err(StagedDiskReject::Mismatch);
         }
         if !meta.file_type().is_file() || len == 0 || len > MAX_TX_V1_SIZE {
-            return Err(StagedDiskReject::Missing);
+            missing_count += 1;
+            if missing_count > MAX_STAGED_SELECTIVE_FALLBACK_CHUNKS {
+                return Err(StagedDiskReject::Missing);
+            }
+            tx_sigs.push(None);
+            chunk_sha256s.push(None);
+            continue;
         }
-        let raw = fs::read(&path).map_err(|_| StagedDiskReject::Missing)?;
+        let Ok(raw) = fs::read(&path) else {
+            missing_count += 1;
+            if missing_count > MAX_STAGED_SELECTIVE_FALLBACK_CHUNKS {
+                return Err(StagedDiskReject::Missing);
+            }
+            tx_sigs.push(None);
+            chunk_sha256s.push(None);
+            continue;
+        };
         let raw_hash: [u8; 32] = Sha256::digest(&raw).into();
         let validated = filter.validate_tx(&raw).map_err(|rej| {
             if matches!(
@@ -1926,8 +2062,12 @@ fn verify_staged_chunks_on_disk(
         {
             return Err(StagedDiskReject::Mismatch);
         }
-        tx_sigs.push(validated.tx_sig_bs58);
-        chunk_sha256s.push(raw_hash);
+        present_count += 1;
+        tx_sigs.push(Some(validated.tx_sig_bs58));
+        chunk_sha256s.push(Some(raw_hash));
+    }
+    if present_count == 0 {
+        return Err(StagedDiskReject::Missing);
     }
     Ok((tx_sigs, chunk_sha256s))
 }

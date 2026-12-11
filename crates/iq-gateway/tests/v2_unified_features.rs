@@ -1807,3 +1807,168 @@ async fn test_content_dedup_composite_pk_solana_evm_coexistence_legacy_migration
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn resigned_unlanded_chunk_selective_rpc_fallback() -> TestResult {
+    let h = spawn_unified(TpuMode::LocalMock { validators: 2 }, true, 100, None).await?;
+    let signer = SigningKey::from_bytes(&[91u8; 32]);
+    let writer_bytes = signer.verifying_key().to_bytes();
+    let writer_bs58 = bs58::encode(writer_bytes).into_string();
+    let session_bytes = [92u8; 32];
+    let session_pda = bs58::encode(session_bytes).into_string();
+
+    let mut payload = Vec::with_capacity(2048);
+    payload.extend_from_slice(b"GGUF\x03\x00\x00\x00");
+    for i in 0..2040u32 {
+        payload.push((i % 251) as u8);
+    }
+    let data_url = format!(
+        "data:application/octet-stream;name=model.gguf;base64,{}",
+        BASE64_STD.encode(&payload)
+    );
+    let part_size = data_url.len().div_ceil(4);
+    let mut chunk_pieces = Vec::new();
+    let mut chunk_txs = Vec::new();
+    let mut chunk_sigs = Vec::new();
+    let mut chunk_ix_datas = Vec::new();
+    for i in 0..4usize {
+        let start = i * part_size;
+        let end = ((i + 1) * part_size).min(data_url.len());
+        let piece = data_url[start..end].to_string();
+        let ix_data = build_post_chunk_data(u32::try_from(i).unwrap_or(0), &piece);
+        let (raw, sig) = build_signed_v1_tx(
+            &signer,
+            &[writer_bytes, session_bytes, IQLABS_PROGRAM_ID_BYTES],
+            1,
+            &[(2, &[0, 1], &ix_data)],
+        );
+        chunk_pieces.push(piece);
+        chunk_txs.push(raw);
+        chunk_sigs.push(sig);
+        chunk_ix_datas.push(ix_data);
+    }
+
+    // Build a resigned-but-unlanded duplicate for chunk index 2 (different blockhash -> different sig)
+    // and stage it instead of chunk_sigs[2], simulating a blaster resign overwriting 2.tx while the
+    // original chunk_sigs[2] landed on-chain.
+    let (resigned_raw_2, resigned_sig_2) = build_signed_legacy_tx(
+        &signer,
+        &[writer_bytes, session_bytes, IQLABS_PROGRAM_ID_BYTES],
+        1,
+        &[(2, &[0, 1], &chunk_ix_datas[2])],
+    );
+    assert_ne!(resigned_sig_2, chunk_sigs[2]);
+    let mut staged_txs = chunk_txs.clone();
+    staged_txs[2] = resigned_raw_2;
+
+    let refs: Vec<&[u8]> = staged_txs.iter().map(Vec::as_slice).collect();
+    let blast_resp = h
+        .client
+        .post(format!("{}/tpu/blast", h.base_url))
+        .header("content-type", "application/octet-stream")
+        .body(encode_binary_bundle(&refs))
+        .send()
+        .await?;
+    assert_eq!(blast_resp.status(), StatusCode::OK);
+
+    let src_sig = make_sol_sig(211);
+    h.mock.txs.lock().await.insert(
+        src_sig.clone(),
+        build_code_in_finalized_tx_json(&writer_bs58, &session_pda, 4),
+    );
+    // All 4 original chunk_sigs landed on-chain (resigned_sig_2 did NOT land).
+    h.mock.sigs_for_addr.lock().await.insert(
+        session_pda.clone(),
+        chunk_sigs
+            .iter()
+            .map(|s| json!({ "signature": s, "err": Value::Null, "confirmationStatus": "finalized" }))
+            .collect(),
+    );
+    // Register ONLY chunk 2's canonical post_chunk tx JSON on mock RPC (chunks 0, 1, 3 are NOT on mock RPC,
+    // proving they are read strictly from NVMe staged files with 0 getTransaction calls!).
+    let chunk2_rpc_tx = json!({
+        "slot": 420_002,
+        "blockTime": 1_760_000_002i64,
+        "meta": { "err": Value::Null },
+        "transaction": {
+            "message": {
+                "accountKeys": [
+                    { "pubkey": writer_bs58, "signer": true, "writable": true },
+                    { "pubkey": session_pda, "signer": false, "writable": true },
+                    { "pubkey": IQLABS_PROGRAM_ID_STR, "signer": false, "writable": false }
+                ],
+                "instructions": [{
+                    "programId": IQLABS_PROGRAM_ID_STR,
+                    "accounts": [writer_bs58, session_pda],
+                    "data": bs58::encode(&chunk_ix_datas[2]).into_string()
+                }]
+            }
+        }
+    });
+    h.mock
+        .txs
+        .lock()
+        .await
+        .insert(chunk_sigs[2].clone(), chunk2_rpc_tx);
+
+    let r206 = h
+        .client
+        .get(format!("{}/media/{src_sig}", h.base_url))
+        .header("range", "bytes=0-15")
+        .send()
+        .await?;
+    assert_eq!(r206.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        r206.headers().get("content-range").and_then(|v| v.to_str().ok()),
+        Some(format!("bytes 0-15/{}", payload.len()).as_str())
+    );
+    assert_eq!(r206.bytes().await?.as_ref(), &payload[..16]);
+
+    // Exactly 2 getTransaction calls total: 1 for src_sig + 1 selective fallback for chunk 2!
+    assert_eq!(h.mock.get_tx_calls.load(Ordering::SeqCst), 2);
+    let snap = h.state.chain.staged_ingest_snapshot();
+    assert_eq!(snap.verified, 1);
+    assert_eq!(snap.fallbacks, 0);
+    assert_eq!(snap.rejected_unlanded, 0);
+    assert_eq!(snap.total_chunks_verified, 4);
+    assert_eq!(snap.get_transaction_chunk_reads, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn inflight_client_drop_does_not_wedge() -> TestResult {
+    let metrics = Arc::new(iq_gateway::metrics::GatewayMetrics::new());
+    let inflight = Arc::new(iq_gateway::inflight::InflightFetches::<u64>::new(metrics));
+    let completed = Arc::new(AtomicUsize::new(0));
+    let completed_bg = Arc::clone(&completed);
+
+    // Simulate a Cloudflare 60s timeout dropping the leader's HTTP handler future mid-flight.
+    let timed_out = tokio::time::timeout(
+        Duration::from_millis(30),
+        inflight.run("media:qwen", move || async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            completed_bg.fetch_add(1, Ordering::SeqCst);
+            42u64
+        }),
+    )
+    .await;
+    assert!(timed_out.is_err(), "caller future should time out and drop");
+    assert_eq!(inflight.active_count().await, 1, "detached leader still running");
+
+    // Wait for detached leader to finish; slot must clear cleanly and never stay wedged.
+    for _ in 0..50 {
+        if inflight.active_count().await == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(completed.load(Ordering::SeqCst), 1);
+    assert_eq!(inflight.active_count().await, 0);
+
+    // Subsequent request for the same key must execute cleanly (not hang on a dead slot).
+    let (val, was_coalesced) = inflight.run("media:qwen", || async { 99u64 }).await;
+    assert_eq!(val, 99);
+    assert!(!was_coalesced);
+    assert_eq!(inflight.active_count().await, 0);
+    Ok(())
+}
