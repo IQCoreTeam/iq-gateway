@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod blockzilla;
+pub mod bt_peer;
 pub mod cache;
 pub mod chain;
 pub mod config;

@@ -275,6 +275,10 @@ pub struct GatewayConfig {
     pub default_evm_network: NetworkMode,
     pub sse_max_per_table: usize,
     pub sse_max_global: usize,
+    pub bt_peer_bind: Option<String>,
+    pub bt_public_addr: Option<String>,
+    pub bt_upstream_gateway: Option<String>,
+    pub bt_peer_only: bool,
     pub version: String,
 }
 
@@ -309,6 +313,10 @@ impl Default for GatewayConfig {
             default_evm_network: NetworkMode::Sepolia,
             sse_max_per_table: DEFAULT_SSE_MAX_PER_TABLE,
             sse_max_global: DEFAULT_SSE_MAX_GLOBAL,
+            bt_peer_bind: None,
+            bt_public_addr: None,
+            bt_upstream_gateway: None,
+            bt_peer_only: false,
             version: env!("CARGO_PKG_VERSION").to_string(),
         }
     }
@@ -540,6 +548,27 @@ impl GatewayConfig {
         {
             cfg.sse_max_global = n;
         }
+        if let Ok(v) = std::env::var("IQ_BT_PEER_BIND")
+            && !v.trim().is_empty()
+        {
+            cfg.bt_peer_bind = Some(v.trim().to_string());
+        }
+        if let Ok(v) = std::env::var("IQ_BT_PUBLIC_ADDR")
+            && !v.trim().is_empty()
+        {
+            cfg.bt_public_addr = Some(v.trim().to_string());
+        }
+        if let Ok(v) = std::env::var("IQ_BT_UPSTREAM_GATEWAY") {
+            let trimmed = v.trim().trim_end_matches('/');
+            if !trimmed.is_empty() {
+                cfg.bt_upstream_gateway = Some(trimmed.to_string());
+            }
+        }
+        if let Ok(v) = std::env::var("IQ_BT_PEER_ONLY")
+            && matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES")
+        {
+            cfg.bt_peer_only = true;
+        }
         if let Ok(v) = std::env::var("VERSION")
             && !v.trim().is_empty()
         {
@@ -637,6 +666,30 @@ impl GatewayConfig {
                 }
                 "--confirm-mainnet-send" => {
                     confirm_flag = true;
+                }
+                "--bt-peer-bind" => {
+                    let val = iter
+                        .next()
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| "--bt-peer-bind requires host:port".to_string())?;
+                    self.bt_peer_bind = Some(val.trim().to_string());
+                }
+                "--bt-public-addr" => {
+                    let val = iter
+                        .next()
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| "--bt-public-addr requires host:port".to_string())?;
+                    self.bt_public_addr = Some(val.trim().to_string());
+                }
+                "--bt-upstream-gateway" => {
+                    let val = iter
+                        .next()
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| "--bt-upstream-gateway requires a base URL".to_string())?;
+                    self.bt_upstream_gateway = Some(val.trim().trim_end_matches('/').to_string());
+                }
+                "--bt-peer-only" => {
+                    self.bt_peer_only = true;
                 }
                 _ => {}
             }
