@@ -248,20 +248,22 @@ pub fn extract_sns_host_label(raw_host: Option<&str>) -> Option<String> {
     Some(label.to_string())
 }
 
-/// Extracts an SNS site label from `Host` or `X-Forwarded-Host` (first entry when comma-separated).
+/// Extracts an SNS site label from `Host`, `X-IQ-Host`, or `X-Forwarded-Host`
+/// (first entry when comma-separated). `X-IQ-Host` is checked so reverse proxies
+/// behind Kubernetes NGINX ingress (which overwrites `X-Forwarded-Host`) can forward
+/// arbitrary `*.sol.site` hostnames cleanly.
 pub fn extract_request_sns_host_label(headers: &HeaderMap) -> Option<String> {
     if let Some(label) =
         extract_sns_host_label(headers.get(header::HOST).and_then(|v| v.to_str().ok()))
     {
         return Some(label);
     }
-    if let Some(xfh) = headers
-        .get("x-forwarded-host")
-        .and_then(|v| v.to_str().ok())
-    {
-        let first = xfh.split(',').next().map(str::trim);
-        if let Some(label) = extract_sns_host_label(first) {
-            return Some(label);
+    for header_name in ["x-iq-host", "x-forwarded-host"] {
+        if let Some(raw) = headers.get(header_name).and_then(|v| v.to_str().ok()) {
+            let first = raw.split(',').next().map(str::trim);
+            if let Some(label) = extract_sns_host_label(first) {
+                return Some(label);
+            }
         }
     }
     None
