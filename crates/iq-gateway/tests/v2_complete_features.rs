@@ -2163,3 +2163,190 @@ async fn table_index_returns_signatures_total_cached_and_rows() {
         .unwrap();
     assert_eq!(res_bad.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn og_parity_data_table_rows_and_sns_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = GatewayConfig {
+        cache_dir: dir.path().to_path_buf(),
+        ..Default::default()
+    };
+    let state = AppState::new(cfg).await.unwrap();
+    let app = build_router(Arc::clone(&state));
+
+    // 1. GET /data/{id} returns both OG (signature, blockTime) and Rust (id, block_time, chain) fields
+    let sig = fake_sig(221);
+    let signer = fake_pubkey(222);
+    let asset = ChainAsset {
+        id: sig.clone(),
+        chain: "solana".to_string(),
+        data: "{\"hello\":\"world\"}".to_string(),
+        metadata: "{\"mime\":\"application/json\"}".to_string(),
+        signer: Some(signer.clone()),
+        block_time: Some(1_796_123_456),
+        slot: Some(401_234_567),
+    };
+    let blob = serde_json::to_vec(&asset).unwrap();
+    state
+        .cache
+        .write_unless_denied(CacheEntryType::Data, &sig, &format!("solana:{sig}"), &blob)
+        .unwrap();
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/data/{sig}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let data_body: Value = serde_json::from_slice(&read_body_bytes(res).await).unwrap();
+    assert_eq!(data_body["signature"], sig);
+    assert_eq!(data_body["id"], sig);
+    assert_eq!(data_body["blockTime"], 1_796_123_456);
+    assert_eq!(data_body["block_time"], 1_796_123_456);
+    assert_eq!(data_body["chain"], "solana");
+    assert_eq!(data_body["data"], "{\"hello\":\"world\"}");
+    assert_eq!(data_body["metadata"], "{\"mime\":\"application/json\"}");
+    assert_eq!(data_body["signer"], signer);
+    assert_eq!(data_body["slot"], 401_234_567);
+
+    // 2. GET /table/{pda}/rows includes cached, before, nextCursor alongside existing fields
+    let table_pda = fake_pubkey(223);
+    let rsig1 = fake_sig(224);
+    let rsig2 = fake_sig(225);
+    let rsig3 = fake_sig(226);
+    for (tx_id, block_time, seq) in [
+        (rsig1.clone(), 1_796_001_000i64, 1u8),
+        (rsig2.clone(), 1_796_002_000i64, 2u8),
+        (rsig3.clone(), 1_796_003_000i64, 3u8),
+    ] {
+        let row_json = json!({
+            "__txSignature": tx_id,
+            "__blockTime": block_time,
+            "kind": "media",
+            "seq": seq,
+        })
+        .to_string();
+        state
+            .cache
+            .record_durable_row(
+                &DurableRowRecord {
+                    network: "solana".to_string(),
+                    dbroot: String::new(),
+                    table_name: table_pda.clone(),
+                    tx_id,
+                    signer: None,
+                    block_time: Some(block_time),
+                    row_json: row_json.clone(),
+                },
+                &table_pda,
+                &row_json,
+            )
+            .unwrap();
+    }
+
+    // Seed a legacy cached page blob without cached/before/nextCursor to confirm upgrade on read
+    let legacy_page = serde_json::to_vec(&json!({
+        "tablePda": table_pda,
+        "kind": Value::Null,
+        "count": 2,
+        "limit": 2,
+        "rows": []
+    }))
+    .unwrap();
+    state
+        .cache
+        .write_unless_denied(
+            CacheEntryType::Rows,
+            &table_pda,
+            &format!("solana:{table_pda}:limit=2"),
+            &legacy_page,
+        )
+        .unwrap();
+
+    // Full page (limit=2 of 3 rows): nextCursor = last row's __txSignature (rsig2)
+    let res_full = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/table/{table_pda}/rows?limit=2"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_full.status(), StatusCode::OK);
+    let full_body: Value = serde_json::from_slice(&read_body_bytes(res_full).await).unwrap();
+    assert_eq!(full_body["tablePda"], table_pda);
+    assert_eq!(full_body["cached"], true);
+    assert!(full_body["before"].is_null());
+    assert_eq!(full_body["nextCursor"], rsig2);
+    assert_eq!(full_body["count"], 2);
+    assert_eq!(full_body["limit"], 2);
+    assert_eq!(full_body["rows"].as_array().unwrap().len(), 2);
+
+    // Partial page (limit=5 of 3 rows) with before param: before echoed, nextCursor is null
+    let res_partial = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/table/{table_pda}/rows?limit=5&before={rsig3}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_partial.status(), StatusCode::OK);
+    let partial_body: Value = serde_json::from_slice(&read_body_bytes(res_partial).await).unwrap();
+    assert_eq!(partial_body["tablePda"], table_pda);
+    assert_eq!(partial_body["cached"], true);
+    assert_eq!(partial_body["before"], rsig3);
+    assert!(partial_body["nextCursor"].is_null());
+    assert_eq!(partial_body["count"], 3);
+    assert_eq!(partial_body["limit"], 5);
+    assert_eq!(partial_body["rows"].as_array().unwrap().len(), 3);
+
+    // 3. GET /sns/{domain}/record works for both bare label and .sol suffix
+    let tree_sig = fake_sig(227);
+    state
+        .cache
+        .write_unless_denied(
+            CacheEntryType::Sns,
+            "forevermagnet",
+            "solana:sns:txt:forevermagnet",
+            tree_sig.as_bytes(),
+        )
+        .unwrap();
+
+    for path in ["/sns/forevermagnet/record", "/sns/forevermagnet.sol/record"] {
+        let res_sns = app
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res_sns.status(), StatusCode::OK);
+        let sns_body: Value = serde_json::from_slice(&read_body_bytes(res_sns).await).unwrap();
+        assert_eq!(sns_body["domain"], "forevermagnet.sol");
+        assert_eq!(sns_body["pointer"], tree_sig);
+        assert_eq!(sns_body["treeSig"], tree_sig);
+        assert_eq!(sns_body["txt"], tree_sig);
+        assert_eq!(sns_body["cached"], true);
+        assert_eq!(sns_body["source"], "cache");
+    }
+
+    // Invalid SNS domain label returns 400
+    let res_sns_bad = app
+        .oneshot(
+            Request::builder()
+                .uri("/sns/bad..domain/record")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_sns_bad.status(), StatusCode::BAD_REQUEST);
+}

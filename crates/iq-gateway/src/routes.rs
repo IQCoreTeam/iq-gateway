@@ -176,6 +176,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/.well-known/{*path}", get(well_known_path_handler))
         .route("/sns/tls-check", get(sns_tls_check_handler))
         .route("/sns/{name}/pointer", get(sns_pointer_handler))
+        .route("/sns/{domain}/record", get(sns_record_handler))
         .route("/data/{id}", get(data_handler))
         .route("/meta/{id}", get(meta_handler))
         .route("/media/{id}", get(media_handler))
@@ -341,10 +342,10 @@ fn parse_query_map(uri: &Uri) -> HashMap<String, String> {
     map
 }
 
-async fn resolve_sns_pointer_cached(
+async fn resolve_sns_pointer_with_cache_flag(
     state: &AppState,
     raw_name: &str,
-) -> Result<String, (StatusCode, String)> {
+) -> Result<(String, bool), (StatusCode, String)> {
     let label = raw_name
         .trim()
         .to_ascii_lowercase()
@@ -370,7 +371,7 @@ async fn resolve_sns_pointer_cached(
                 if let Ok(sig) = String::from_utf8(bytes)
                     && is_valid_solana_signature(&sig)
                 {
-                    return Ok(sig);
+                    return Ok((sig, true));
                 }
             }
             ReadOutcome::PermanentMiss => {
@@ -388,7 +389,7 @@ async fn resolve_sns_pointer_cached(
                 &cache_key,
                 sig.as_bytes(),
             );
-            Ok(sig)
+            Ok((sig, false))
         }
         ReadOutcome::PermanentMiss => {
             state.cache.record_permanent_miss(CacheEntryType::Sns, &cache_key);
@@ -401,6 +402,15 @@ async fn resolve_sns_pointer_cached(
             Err((StatusCode::BAD_GATEWAY, format!("upstream rpc error: {err}")))
         }
     }
+}
+
+async fn resolve_sns_pointer_cached(
+    state: &AppState,
+    raw_name: &str,
+) -> Result<String, (StatusCode, String)> {
+    resolve_sns_pointer_with_cache_flag(state, raw_name)
+        .await
+        .map(|(sig, _)| sig)
 }
 
 async fn sns_tls_check_handler(
@@ -497,6 +507,37 @@ async fn sns_pointer_handler(
                     "domain": format!("{label}.sol"),
                     "txt": sig,
                     "treeSig": sig,
+                })),
+            )
+                .into_response();
+            insert_header(res.headers_mut(), "cache-control", "public, max-age=300");
+            res
+        }
+        Err((status, msg)) => json_error(status, msg),
+    }
+}
+
+async fn sns_record_handler(
+    State(state): State<Arc<AppState>>,
+    Path(domain): Path<String>,
+) -> Response {
+    let label = domain
+        .trim()
+        .to_ascii_lowercase()
+        .strip_suffix(".sol")
+        .unwrap_or(&domain.trim().to_ascii_lowercase())
+        .to_string();
+    match resolve_sns_pointer_with_cache_flag(&state, &label).await {
+        Ok((sig, cached)) => {
+            let mut res = (
+                StatusCode::OK,
+                Json(json!({
+                    "domain": format!("{label}.sol"),
+                    "pointer": sig,
+                    "treeSig": sig,
+                    "txt": sig,
+                    "cached": cached,
+                    "source": if cached { "cache" } else { "chain" },
                 })),
             )
                 .into_response();
@@ -861,6 +902,20 @@ fn resolve_validated_tx_network(
     Ok(net)
 }
 
+#[derive(Serialize)]
+struct DataAssetResponse<'a> {
+    id: &'a str,
+    signature: &'a str,
+    chain: &'a str,
+    data: &'a str,
+    metadata: &'a str,
+    signer: Option<&'a str>,
+    block_time: Option<i64>,
+    #[serde(rename = "blockTime")]
+    block_time_camel: Option<i64>,
+    slot: Option<u64>,
+}
+
 async fn data_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -881,7 +936,18 @@ async fn data_handler(
 
     match outcome {
         ReadOutcome::Found(asset) => {
-            let body_bytes = match serde_json::to_vec(&asset) {
+            let response_payload = DataAssetResponse {
+                id: &asset.id,
+                signature: &asset.id,
+                chain: &asset.chain,
+                data: &asset.data,
+                metadata: &asset.metadata,
+                signer: asset.signer.as_deref(),
+                block_time: asset.block_time,
+                block_time_camel: asset.block_time,
+                slot: asset.slot,
+            };
+            let body_bytes = match serde_json::to_vec(&response_payload) {
                 Ok(b) => b,
                 Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
             };
@@ -2751,6 +2817,7 @@ async fn evm_notify_handler(
 struct RowsQuery {
     network: Option<String>,
     kind: Option<String>,
+    before: Option<String>,
     limit: Option<usize>,
     fresh: Option<String>,
 }
@@ -2793,6 +2860,7 @@ fn persist_discovered_solana_rows(
 fn build_solana_table_payload(
     pda: &str,
     kind_filter: Option<&str>,
+    before_cursor: Option<&str>,
     limit: usize,
     records: &[DurableRowRecord],
     include_index_fields: bool,
@@ -2826,12 +2894,32 @@ fn build_solana_table_payload(
     }
 
     let row_count = rows.len();
+    let next_cursor: Option<String> = if row_count >= limit {
+        rows.last()
+            .and_then(|v| v.get("__txSignature"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                records
+                    .last()
+                    .map(|r| r.tx_id.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+    } else {
+        None
+    };
+
     let payload = if include_index_fields {
         json!({
             "tablePda": pda,
             "signatures": signatures,
             "total": signatures.len(),
             "cached": true,
+            "before": before_cursor,
+            "nextCursor": next_cursor,
             "kind": kind_filter,
             "count": row_count,
             "limit": limit,
@@ -2840,6 +2928,9 @@ fn build_solana_table_payload(
     } else {
         json!({
             "tablePda": pda,
+            "cached": true,
+            "before": before_cursor,
+            "nextCursor": next_cursor,
             "kind": kind_filter,
             "count": row_count,
             "limit": limit,
@@ -2889,6 +2980,7 @@ fn spawn_solana_head_refresh(
                     let (payload, _) = build_solana_table_payload(
                         &pda_ref,
                         None,
+                        None,
                         limit,
                         &records,
                         include_index_fields,
@@ -2923,16 +3015,28 @@ async fn solana_rows_handler(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
-    let page_key = match &kind_filter {
-        Some(k) => format!("solana:{pda}:kind={k}:limit={limit}"),
-        None => format!("solana:{pda}:limit={limit}"),
+    let before_cursor = query
+        .before
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let page_key = match (&kind_filter, &before_cursor) {
+        (Some(k), Some(b)) => format!("solana:{pda}:kind={k}:before={b}:limit={limit}"),
+        (Some(k), None) => format!("solana:{pda}:kind={k}:limit={limit}"),
+        (None, Some(b)) => format!("solana:{pda}:before={b}:limit={limit}"),
+        (None, None) => format!("solana:{pda}:limit={limit}"),
     };
 
     // L1 memory or L2 disk head-page hit: trigger throttled background refresh on BOTH tiers!
     if !fresh {
         match state.cache.get_blob(CacheEntryType::Rows, &pda, &page_key) {
             Ok(Some(ReadOutcome::Found(bytes))) => {
-                if let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) {
+                if let Ok(parsed) = serde_json::from_slice::<Value>(&bytes)
+                    && parsed.get("cached").is_some()
+                    && parsed.get("before").is_some()
+                    && parsed.get("nextCursor").is_some()
+                {
                     let row_count = parsed
                         .get("rows")
                         .and_then(Value::as_array)
@@ -2943,7 +3047,7 @@ async fn solana_rows_handler(
                         row_count,
                         row_count == limit,
                     );
-                    if kind_filter.is_none() {
+                    if kind_filter.is_none() && before_cursor.is_none() {
                         spawn_solana_head_refresh(
                             Arc::clone(&state),
                             pda,
@@ -2978,8 +3082,14 @@ async fn solana_rows_handler(
         .list_durable_rows_filtered("solana", "", &pda, kind_filter.as_deref(), limit)
     {
         Ok(records) => {
-            let (payload, row_count) =
-                build_solana_table_payload(&pda, kind_filter.as_deref(), limit, &records, false);
+            let (payload, row_count) = build_solana_table_payload(
+                &pda,
+                kind_filter.as_deref(),
+                before_cursor.as_deref(),
+                limit,
+                &records,
+                false,
+            );
             let _ = state.verified.record_table_page_scan(
                 VerifiedIngestChain::IngestSolana,
                 records.len(),
@@ -3063,8 +3173,14 @@ async fn solana_table_index_handler(
         .list_durable_rows_filtered("solana", "", &pda, kind_filter.as_deref(), limit)
     {
         Ok(records) => {
-            let (payload, row_count) =
-                build_solana_table_payload(&pda, kind_filter.as_deref(), limit, &records, true);
+            let (payload, row_count) = build_solana_table_payload(
+                &pda,
+                kind_filter.as_deref(),
+                None,
+                limit,
+                &records,
+                true,
+            );
             let _ = state.verified.record_table_page_scan(
                 VerifiedIngestChain::IngestSolana,
                 records.len(),
