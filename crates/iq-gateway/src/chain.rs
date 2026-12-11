@@ -32,7 +32,7 @@ use crate::verified::{
     VerifiedGateCheckResult, VerifiedTxExecOutcome,
 };
 
-const RPC_TIMEOUT_SECS: u64 = 15;
+const RPC_TIMEOUT_SECS: u64 = 30;
 const LAMPORTS_PER_SOL: f64 = 1_000_000_000.0;
 const MIN_SOL_FOR_POST_LAMPORTS: u64 = 5_000_000;
 const SIGS_FOR_ADDRESS_PAGE_SIZE: usize = 1000;
@@ -1778,13 +1778,33 @@ impl ChainClient {
                 Some(b) => json!({ "limit": SIGS_FOR_ADDRESS_PAGE_SIZE, "before": b }),
                 None => json!({ "limit": SIGS_FOR_ADDRESS_PAGE_SIZE }),
             };
-            let Ok(res) = self
-                .solana_rpc("getSignaturesForAddress", json!([pointer.session_pda, opts]))
-                .await
-            else {
+            let mut page_res = None;
+            for attempt in 0..4usize {
+                match self
+                    .solana_rpc("getSignaturesForAddress", json!([pointer.session_pda, opts]))
+                    .await
+                {
+                    Ok(val) => {
+                        page_res = Some(val);
+                        break;
+                    }
+                    Err(_) if attempt + 1 < 4 => {
+                        tokio::time::sleep(Duration::from_millis(250 * (attempt as u64 + 1))).await;
+                    }
+                    Err(_) => break,
+                }
+            }
+            let Some(res) = page_res else {
+                eprintln!(
+                    "[stagedIngest] getSignaturesForAddress failed after retries at page {sig_address_pages} (remaining_staged={})",
+                    remaining_staged.len()
+                );
                 break;
             };
             sig_address_pages += 1;
+            self.staged_stats
+                .total_sig_address_pages
+                .fetch_add(1, Ordering::Relaxed);
             let Some(entries) = res.as_array() else {
                 break;
             };
@@ -1829,16 +1849,37 @@ impl ChainClient {
                 .cloned()
                 .collect();
             for batch in unconfirmed_sigs.chunks(STATUS_BATCH_SIZE) {
-                let Ok(res) = self
-                    .solana_rpc(
-                        "getSignatureStatuses",
-                        json!([batch, { "searchTransactionHistory": true }]),
-                    )
-                    .await
-                else {
+                let mut status_res = None;
+                for attempt in 0..4usize {
+                    match self
+                        .solana_rpc(
+                            "getSignatureStatuses",
+                            json!([batch, { "searchTransactionHistory": true }]),
+                        )
+                        .await
+                    {
+                        Ok(val) => {
+                            status_res = Some(val);
+                            break;
+                        }
+                        Err(_) if attempt + 1 < 4 => {
+                            tokio::time::sleep(Duration::from_millis(250 * (attempt as u64 + 1)))
+                                .await;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let Some(res) = status_res else {
+                    eprintln!(
+                        "[stagedIngest] getSignatureStatuses failed after retries at batch {status_batches} (remaining_staged={})",
+                        remaining_staged.len()
+                    );
                     break;
                 };
                 status_batches += 1;
+                self.staged_stats
+                    .total_status_batches
+                    .fetch_add(1, Ordering::Relaxed);
                 let statuses = res
                     .get("value")
                     .and_then(Value::as_array)
@@ -1872,9 +1913,14 @@ impl ChainClient {
         }
 
         let mut rpc_fallback_chunks: HashMap<usize, String> = HashMap::new();
-        let mut selective_rpc_reads = 0u64;
         if !needed_indices.is_empty() {
             if needed_indices.len() > MAX_STAGED_SELECTIVE_FALLBACK_CHUNKS {
+                eprintln!(
+                    "[stagedIngest] rejectedUnlanded: needed_indices={} > max={} (pages={sig_address_pages}, status_batches={status_batches}, landed={})",
+                    needed_indices.len(),
+                    MAX_STAGED_SELECTIVE_FALLBACK_CHUNKS,
+                    landed_sigs.len()
+                );
                 self.reject_staged(&self.staged_stats.rejected_unlanded);
                 return None;
             }
@@ -1885,6 +1931,12 @@ impl ChainClient {
             if unmatched_landed_sigs.is_empty()
                 || unmatched_landed_sigs.len() > MAX_STAGED_SELECTIVE_FALLBACK_CHUNKS * 2
             {
+                eprintln!(
+                    "[stagedIngest] rejectedUnlanded: unmatched_landed_sigs={} (needed={}, pages={sig_address_pages}, landed={})",
+                    unmatched_landed_sigs.len(),
+                    needed_indices.len(),
+                    landed_sigs.len()
+                );
                 self.reject_staged(&self.staged_stats.rejected_unlanded);
                 return None;
             }
@@ -1893,7 +1945,10 @@ impl ChainClient {
             } else {
                 SESSION_FETCH_CONCURRENCY_PUBLIC
             };
-            selective_rpc_reads = u64::try_from(unmatched_landed_sigs.len()).unwrap_or(0);
+            let selective_rpc_reads = u64::try_from(unmatched_landed_sigs.len()).unwrap_or(0);
+            self.staged_stats
+                .get_transaction_chunk_reads
+                .fetch_add(selective_rpc_reads, Ordering::Relaxed);
             let fetched_txs: Vec<Option<Value>> = stream::iter(unmatched_landed_sigs.into_iter())
                 .map(|sig| async move {
                     for attempt in 0..CHUNK_RPC_MAX_RETRIES {
@@ -1937,6 +1992,11 @@ impl ChainClient {
             }
 
             if !needed_indices.is_empty() {
+                eprintln!(
+                    "[stagedIngest] rejectedUnlanded: {} indices still unresolved after {} selective getTransaction reads (pages={sig_address_pages})",
+                    needed_indices.len(),
+                    selective_rpc_reads
+                );
                 self.reject_staged(&self.staged_stats.rejected_unlanded);
                 return None;
             }
@@ -1946,15 +2006,6 @@ impl ChainClient {
         self.staged_stats
             .total_chunks_verified
             .fetch_add(u64::try_from(pointer.total_chunks).unwrap_or(0), Ordering::Relaxed);
-        self.staged_stats
-            .total_sig_address_pages
-            .fetch_add(u64::try_from(sig_address_pages).unwrap_or(0), Ordering::Relaxed);
-        self.staged_stats
-            .total_status_batches
-            .fetch_add(u64::try_from(status_batches).unwrap_or(0), Ordering::Relaxed);
-        self.staged_stats
-            .get_transaction_chunk_reads
-            .fetch_add(selective_rpc_reads, Ordering::Relaxed);
         self.metrics
             .staged_ingest_verified_total
             .fetch_add(1, Ordering::Relaxed);
