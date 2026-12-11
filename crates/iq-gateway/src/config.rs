@@ -20,8 +20,8 @@ pub const DEFAULT_TPU_ENDPOINTS: usize = 5;
 pub const DEFAULT_TPU_FANOUT: usize = 4;
 pub const DEFAULT_TPU_CONCURRENCY: usize = 256;
 pub const DEFAULT_TPU_MAX_INFLIGHT: usize = 16;
-pub const DEFAULT_STAGE_MAX_FILES: usize = 20_000;
-pub const DEFAULT_STAGE_MAX_BYTES: u64 = 128 * 1024 * 1024;
+pub const DEFAULT_STAGE_MAX_FILES: usize = 500_000;
+pub const DEFAULT_STAGE_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const DEFAULT_TPU_DEDUP_TTL_SECS: u64 = 2;
 pub const DEFAULT_TPU_DEDUP_MAX_ENTRIES: usize = 65_536;
 pub const DEFAULT_SITE_CHUNK_CACHE_BYTES: u64 = 256 * 1024 * 1024;
@@ -355,6 +355,18 @@ impl GatewayConfig {
             && !dir.trim().is_empty()
         {
             cfg.staged_chunk_dir = Some(PathBuf::from(dir.trim()));
+        }
+        if let Ok(raw) = std::env::var("IQ_TPU_STAGE_MAX_FILES")
+            && let Ok(n) = raw.trim().parse::<usize>()
+            && n > 0
+        {
+            cfg.tpu.stage_max_files = n;
+        }
+        if let Ok(raw) = std::env::var("IQ_TPU_STAGE_MAX_BYTES")
+            && let Some(bytes) = parse_size_bytes(&raw)
+            && bytes > 0
+        {
+            cfg.tpu.stage_max_bytes = bytes;
         }
         if let Ok(tpu_mode) = std::env::var("IQ_TPU_MODE") {
             let trimmed = tpu_mode.trim().to_ascii_lowercase();

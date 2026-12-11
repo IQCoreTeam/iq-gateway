@@ -1491,3 +1491,40 @@ fn max_media_mib_zero_unlimited_up_to_max_cache_size() {
     assert_eq!(explicit_4gib.effective_max_media_mib(), 4096);
     assert_eq!(explicit_4gib.max_media_bytes(), 4096 * 1024 * 1024);
 }
+
+#[test]
+fn stage_store_high_chunk_index_limits_and_throttled_reclaim() {
+    use iq_gateway::config::{DEFAULT_STAGE_MAX_BYTES, DEFAULT_STAGE_MAX_FILES};
+    use iq_gateway::tx_filter::{ChunkStageStore, MAX_STAGED_CHUNK_INDEX, PostChunkPayload};
+
+    assert_eq!(MAX_STAGED_CHUNK_INDEX, 1_000_000);
+    assert_eq!(DEFAULT_STAGE_MAX_FILES, 500_000);
+    assert_eq!(DEFAULT_STAGE_MAX_BYTES, 4 * 1024 * 1024 * 1024);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = ChunkStageStore::open(tmp.path().to_path_buf(), 2, 1024 * 1024).unwrap();
+    let session = "11111111111111111111111111111111".to_string();
+    let raw = vec![0xABu8; 64];
+
+    let mk = |index: u32| PostChunkPayload {
+        session_pda_bs58: session.clone(),
+        index,
+        user_bs58: session.clone(),
+        chunk: "abc".to_string(),
+    };
+
+    // Accepts chunk indices well above the old 100_000 cap (e.g. 250_000 for 0.8B+ LLMs)
+    assert!(store.stage_tx(&mk(250_000), &raw).unwrap());
+    assert!(store.stage_tx(&mk(250_001), &raw).unwrap());
+    assert_eq!(store.tracked_counts().0, 2);
+
+    // Store is full: first attempt triggers reclaim (still full -> false)
+    assert!(!store.stage_tx(&mk(250_002), &raw).unwrap());
+
+    // Remove one file on disk; immediate next attempt should fast-return false due to 30s reclaim throttle
+    std::fs::remove_file(tmp.path().join(&session).join("250000.tx")).unwrap();
+    assert!(!store.stage_tx(&mk(250_002), &raw).unwrap());
+
+    // Rejects index >= MAX_STAGED_CHUNK_INDEX
+    assert!(!store.stage_tx(&mk(MAX_STAGED_CHUNK_INDEX), &raw).unwrap());
+}
