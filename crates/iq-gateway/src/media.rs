@@ -1208,7 +1208,7 @@ fn unwrap_patch_json_text(raw: &str) -> Option<String> {
         return Some(trimmed.to_string());
     }
     if let Some((mime, decoded)) = decode_inline_data_url(trimmed, MAX_PATCH_MANIFEST_BYTES)
-        && mime == "application/json"
+        && (mime == "application/json" || mime == "application/octet-stream")
     {
         return String::from_utf8(decoded).ok();
     }
@@ -1216,7 +1216,10 @@ fn unwrap_patch_json_text(raw: &str) -> Option<String> {
         && let Some((header, payload)) = rest.split_once(',')
     {
         let header_lower = header.to_ascii_lowercase();
-        if header_lower.starts_with("application/json") && header_lower.contains(";base64") {
+        if (header_lower.starts_with("application/json")
+            || header_lower.starts_with("application/octet-stream"))
+            && header_lower.contains(";base64")
+        {
             let max_encoded = MAX_PATCH_MANIFEST_BYTES.div_ceil(3).saturating_mul(4);
             if payload.len() <= max_encoded
                 && let Ok(decoded) = BASE64_STD.decode(payload.trim())
