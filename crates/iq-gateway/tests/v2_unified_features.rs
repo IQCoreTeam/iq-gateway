@@ -1972,3 +1972,168 @@ async fn inflight_client_drop_does_not_wedge() -> TestResult {
     assert_eq!(inflight.active_count().await, 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn iq_session_patch_v1_overlays_missing_staged_chunks_and_fails_closed_on_sha256_mismatch() -> TestResult {
+    use sha2::{Digest, Sha256};
+
+    let h = spawn_unified(TpuMode::Disabled, true, 100, None).await?;
+    let signer = SigningKey::from_bytes(&[107u8; 32]);
+    let writer_bytes = signer.verifying_key().to_bytes();
+    let writer_bs58 = bs58::encode(writer_bytes).into_string();
+    let base_session_bytes = [108u8; 32];
+    let base_session_pda = bs58::encode(base_session_bytes).into_string();
+
+    // Build a 4-chunk base session where chunk 2 failed to land on Solana (missing from chain + disk).
+    let raw_binary: Vec<u8> = b"GGUF\x03\x00\x00\x00patched-qwen35-model-weights-payload-verified-100pct"
+        .to_vec();
+    let expected_sha256 = hex::encode(Sha256::digest(&raw_binary));
+    let full_data_url = format!(
+        "data:application/octet-stream;name=Huihui-Qwen3.5-0.8B-abliterated.Q4_K_M.gguf;base64,{}",
+        BASE64_STD.encode(&raw_binary)
+    );
+    let chunk_size = full_data_url.len().div_ceil(4);
+    let chunks: Vec<String> = full_data_url
+        .as_bytes()
+        .chunks(chunk_size)
+        .map(|c| String::from_utf8(c.to_vec()).unwrap())
+        .collect();
+    assert_eq!(chunks.len(), 4);
+
+    let stage_root = h.state.config.staged_chunk_dir.as_ref().ok_or("missing stage dir")?;
+    let base_sess_dir = stage_root.join(&base_session_pda);
+    std::fs::create_dir_all(&base_sess_dir)?;
+
+    let mut landed_entries = Vec::new();
+    for (idx, chunk_text) in chunks.iter().enumerate() {
+        if idx == 2 {
+            // Simulate unlanded/missing chunk 2!
+            continue;
+        }
+        let ix_data = build_post_chunk_data(idx as u32, chunk_text);
+        let (raw_tx, tx_sig) = build_signed_v1_tx(
+            &signer,
+            &[writer_bytes, base_session_bytes, IQLABS_PROGRAM_ID_BYTES],
+            1,
+            &[(2, &[0, 1], &ix_data)],
+        );
+        std::fs::write(base_sess_dir.join(format!("{idx}.tx")), &raw_tx)?;
+        landed_entries.push(json!({
+            "signature": tx_sig,
+            "err": Value::Null,
+            "confirmationStatus": "finalized"
+        }));
+    }
+
+    let base_sig = make_sol_sig(190);
+    h.mock.txs.lock().await.insert(
+        base_sig.clone(),
+        build_code_in_finalized_tx_json(&writer_bs58, &base_session_pda, 4),
+    );
+    h.mock
+        .sigs_for_addr
+        .lock()
+        .await
+        .insert(base_session_pda.clone(), landed_entries);
+
+    // 1. Happy path: `iq-session-patch-v1` wrapped in `data:application/json;name=...;base64,...`
+    let patch_sig = make_sol_sig(191);
+    let patch_json = json!({
+        "type": "iq-session-patch-v1",
+        "baseSig": base_sig,
+        "filename": "Huihui-Qwen3.5-0.8B-abliterated.Q4_K_M.gguf",
+        "mime": "application/octet-stream",
+        "totalChunks": 4,
+        "sha256": expected_sha256,
+        "patches": {
+            "2": chunks[2]
+        }
+    })
+    .to_string();
+    let wrapped_patch = format!(
+        "data:application/json;name=qwen35-0.8b-patch.json;base64,{}",
+        BASE64_STD.encode(patch_json.as_bytes())
+    );
+    h.mock.txs.lock().await.insert(
+        patch_sig.clone(),
+        json!({
+            "slot": 480_100_000u64,
+            "blockTime": 1_765_000_100i64,
+            "meta": { "err": Value::Null },
+            "transaction": {
+                "message": {
+                    "accountKeys": [{ "pubkey": writer_bs58, "signer": true }],
+                    "instructions": []
+                }
+            },
+            "iq": {
+                "data": wrapped_patch,
+                "metadata": "{}"
+            }
+        }),
+    );
+
+    let res = h
+        .client
+        .get(format!("{}/media/{patch_sig}", h.base_url))
+        .header("range", "bytes=0-15")
+        .send()
+        .await?;
+    assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        res.headers().get("content-range").unwrap().to_str()?,
+        format!("bytes 0-15/{}", raw_binary.len())
+    );
+    let body = res.bytes().await?;
+    assert_eq!(&body[..], &raw_binary[..16]);
+    assert!(h.state.cache.has_media_on_disk("solana", &patch_sig));
+    let dedup = h
+        .state
+        .cache
+        .lookup_dedup_entry(&expected_sha256, Some("solana"))?
+        .ok_or("expected dedup entry for patched media")?;
+    assert_eq!(dedup.tx_sig, patch_sig);
+    assert_eq!(dedup.mime, "application/octet-stream");
+
+    // 2. Fail-closed SHA-256 mismatch -> MUST return 422 and NOT cache!
+    let bad_patch_sig = make_sol_sig(192);
+    let bad_patch_json = json!({
+        "type": "iq-session-patch-v1",
+        "baseSig": base_sig,
+        "filename": "Huihui-Qwen3.5-0.8B-abliterated.Q4_K_M.gguf",
+        "mime": "application/octet-stream",
+        "totalChunks": 4,
+        "sha256": "f".repeat(64),
+        "patches": {
+            "2": chunks[2]
+        }
+    })
+    .to_string();
+    h.mock.txs.lock().await.insert(
+        bad_patch_sig.clone(),
+        json!({
+            "slot": 480_100_001u64,
+            "blockTime": 1_765_000_101i64,
+            "meta": { "err": Value::Null },
+            "transaction": {
+                "message": {
+                    "accountKeys": [{ "pubkey": writer_bs58, "signer": true }],
+                    "instructions": []
+                }
+            },
+            "iq": {
+                "data": bad_patch_json,
+                "metadata": "{}"
+            }
+        }),
+    );
+
+    let bad_res = h
+        .client
+        .get(format!("{}/media/{bad_patch_sig}", h.base_url))
+        .send()
+        .await?;
+    assert_eq!(bad_res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(!h.state.cache.has_media_on_disk("solana", &bad_patch_sig));
+    Ok(())
+}

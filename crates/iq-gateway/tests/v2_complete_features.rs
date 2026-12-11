@@ -1528,3 +1528,157 @@ fn stage_store_high_chunk_index_limits_and_throttled_reclaim() {
     // Rejects index >= MAX_STAGED_CHUNK_INDEX
     assert!(!store.stage_tx(&mk(MAX_STAGED_CHUNK_INDEX), &raw).unwrap());
 }
+
+#[tokio::test]
+async fn iqgit_blob_site_sha256_verifies_raw_utf8_and_fails_closed_on_tamper() {
+    use iq_gateway::cache::CacheEntryType;
+    use iq_gateway::chain::ChainAsset;
+    use sha2::{Digest, Sha256};
+
+    let html = b"<!doctype html><html><body><h1>IQ Git Pages Verified</h1></body></html>";
+    let encoded_html = BASE64_STD.encode(html);
+    let raw_blob_sha256 = hex::encode(Sha256::digest(encoded_html.as_bytes()));
+    let blob_meta =
+        r#"{"filename":"iqgit-blob:index.html","filetype":"application/octet-stream","method":0}"#;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new(GatewayConfig {
+        cache_dir: dir.path().to_path_buf(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let sig_manifest_ok = fake_sig(91);
+    let sig_manifest_tampered = fake_sig(92);
+    let sig_index = fake_sig(93);
+
+    let index_asset = ChainAsset {
+        id: sig_index.clone(),
+        chain: "solana".to_string(),
+        data: encoded_html,
+        metadata: blob_meta.to_string(),
+        signer: None,
+        block_time: Some(1_765_000_000),
+        slot: Some(479_668_300),
+    };
+    state
+        .cache
+        .write_unless_denied(
+            CacheEntryType::Data,
+            &sig_index,
+            &format!("solana:{sig_index}"),
+            &serde_json::to_vec(&index_asset).unwrap(),
+        )
+        .unwrap();
+
+    // 1. IQ Git Pages tree format: `{"index.html": {"txId": ..., "hash": sha256(raw_stored_blob_utf8)}}`
+    let manifest_ok = ChainAsset {
+        id: sig_manifest_ok.clone(),
+        chain: "solana".to_string(),
+        data: json!({
+            "index.html": { "txId": sig_index, "hash": raw_blob_sha256 }
+        })
+        .to_string(),
+        metadata: "{}".to_string(),
+        signer: None,
+        block_time: Some(1_765_000_000),
+        slot: Some(479_668_301),
+    };
+    state
+        .cache
+        .write_unless_denied(
+            CacheEntryType::Data,
+            &sig_manifest_ok,
+            &format!("solana:{sig_manifest_ok}"),
+            &serde_json::to_vec(&manifest_ok).unwrap(),
+        )
+        .unwrap();
+
+    // 2. Tampered hash in tree -> MUST still fail closed with HTTP 422!
+    let manifest_bad = ChainAsset {
+        id: sig_manifest_tampered.clone(),
+        chain: "solana".to_string(),
+        data: json!({
+            "index.html": { "txId": sig_index, "hash": "0".repeat(64) }
+        })
+        .to_string(),
+        metadata: "{}".to_string(),
+        signer: None,
+        block_time: Some(1_765_000_000),
+        slot: Some(479_668_302),
+    };
+    state
+        .cache
+        .write_unless_denied(
+            CacheEntryType::Data,
+            &sig_manifest_tampered,
+            &format!("solana:{sig_manifest_tampered}"),
+            &serde_json::to_vec(&manifest_bad).unwrap(),
+        )
+        .unwrap();
+
+    let app = build_router(Arc::clone(&state));
+    let res_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/site/{sig_manifest_ok}/"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_ok.status(), StatusCode::OK);
+    assert_eq!(read_body_bytes(res_ok).await, html);
+
+    let res_bad = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/site/{sig_manifest_tampered}/"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_bad.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[test]
+fn sns_v2_pda_and_host_label_extraction_match_mainnet() {
+    use iq_gateway::chain::{
+        derive_sns_domain_pda, derive_sns_txt_v2_pda, extract_sns_tree_sig,
+        parse_sns_txt_v2_account_data,
+    };
+    use iq_gateway::routes::extract_sns_host_label;
+
+    let weights_dom = bs58::encode(derive_sns_domain_pda("weights").unwrap()).into_string();
+    assert_eq!(weights_dom, "7sDACJ9z2oiXcm6maJeD1R2Fgf1yZXo4kVRaorW8b4Az");
+    assert_eq!(
+        derive_sns_txt_v2_pda("weights").unwrap(),
+        "5Joacsh1xzsGhk9ZqNV4fJK6Mf2Pa62UcSaAYYXSYerp"
+    );
+    let fm_dom = bs58::encode(derive_sns_domain_pda("forevermagnet").unwrap()).into_string();
+    assert_eq!(fm_dom, "9Lg24ZTmnLvUyHjKGfS5UueeHjrRWBsyfVezQBFUedsv");
+
+    let tree_sig = "XwF9AGvuWUKksKjQiyJqUinD8s12mTGRMsMMKv1SEEraQk3N4JkvMAoghRkkYkjSfatqVkPYvWgc7kRSJL7AP3R";
+    let mut raw = vec![0u8; 104];
+    raw[100..104].copy_from_slice(&(tree_sig.len() as u32).to_le_bytes());
+    raw.extend_from_slice(tree_sig.as_bytes());
+    raw.push(b'-');
+    let parsed = parse_sns_txt_v2_account_data(&raw).unwrap();
+    assert_eq!(parsed, tree_sig);
+    assert_eq!(extract_sns_tree_sig(&parsed).as_deref(), Some(tree_sig));
+
+    assert_eq!(
+        extract_sns_host_label(Some("weights.solanainternet.com")),
+        Some("weights".to_string())
+    );
+    assert_eq!(
+        extract_sns_host_label(Some("forevermagnet.sol.site:443")),
+        Some("forevermagnet".to_string())
+    );
+    assert_eq!(extract_sns_host_label(Some("gateway.solanainternet.com")), None);
+    assert_eq!(extract_sns_host_label(Some("www.solanainternet.com")), None);
+    assert_eq!(extract_sns_host_label(Some("localhost:3000")), None);
+}

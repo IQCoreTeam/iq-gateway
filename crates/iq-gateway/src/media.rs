@@ -1,18 +1,24 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::sync::Mutex;
 
 use axum::http::StatusCode;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::cache::{CacheError, CacheStore, MediaDiskMeta, MediaDiskRecord};
 use crate::config::is_valid_solana_signature;
+use crate::site::is_sha256_hex;
+use crate::tx_filter::MAX_STAGED_CHUNK_INDEX;
 
 pub const MAX_PREWARM_CONCURRENCY: usize = 2;
 pub const MAX_PREWARM_PENDING: usize = 8;
+pub const MAX_PATCH_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_PATCH_MANIFEST_CHUNKS: usize = 32_768;
 const MAX_DATA_URL_HEADER_LEN: usize = 4096;
 const STREAM_FLUSH_BYTES: usize = 48 * 1024;
 
@@ -1185,6 +1191,174 @@ where
     }
 }
 
+/// Parsed and validated `iq-session-patch-v1` overlay manifest inscribed on Solana.
+#[derive(Debug, Clone)]
+pub struct IqSessionPatchV1 {
+    pub base_sig: String,
+    pub filename: Option<String>,
+    pub mime: Option<String>,
+    pub total_chunks: usize,
+    pub sha256: String,
+    pub patches: HashMap<usize, String>,
+}
+
+fn unwrap_patch_json_text(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        return Some(trimmed.to_string());
+    }
+    if let Some((mime, decoded)) = decode_inline_data_url(trimmed, MAX_PATCH_MANIFEST_BYTES)
+        && mime == "application/json"
+    {
+        return String::from_utf8(decoded).ok();
+    }
+    if let Some(rest) = trimmed.strip_prefix("data:")
+        && let Some((header, payload)) = rest.split_once(',')
+    {
+        let header_lower = header.to_ascii_lowercase();
+        if header_lower.starts_with("application/json") && header_lower.contains(";base64") {
+            let max_encoded = MAX_PATCH_MANIFEST_BYTES.div_ceil(3).saturating_mul(4);
+            if payload.len() <= max_encoded
+                && let Ok(decoded) = BASE64_STD.decode(payload.trim())
+                && decoded.len() <= MAX_PATCH_MANIFEST_BYTES
+            {
+                return String::from_utf8(decoded).ok();
+            }
+        }
+    }
+    None
+}
+
+/// Detects and validates an `iq-session-patch-v1` payload (raw JSON or `data:application/json;...`).
+/// Returns `None` if the payload is not an `iq-session-patch-v1` document, `Some(Ok(patch))` when
+/// valid, or `Some(Err(422))` when `type == "iq-session-patch-v1"` fails validation (fail-closed).
+pub fn parse_session_patch_v1(
+    raw: &str,
+    patch_sig: &str,
+) -> Option<Result<IqSessionPatchV1, MediaError>> {
+    let json_text = unwrap_patch_json_text(raw)?;
+    let parsed: Value = serde_json::from_str(&json_text).ok()?;
+    let obj = parsed.as_object()?;
+    if obj.get("type").and_then(Value::as_str) != Some("iq-session-patch-v1") {
+        return None;
+    }
+
+    let Some(base_sig) = obj.get("baseSig").and_then(Value::as_str) else {
+        return Some(Err(MediaError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "iq-session-patch-v1 missing baseSig",
+        )));
+    };
+    if !is_valid_solana_signature(base_sig) || base_sig == patch_sig {
+        return Some(Err(MediaError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "iq-session-patch-v1 invalid baseSig",
+        )));
+    }
+
+    let max_chunks = usize::try_from(MAX_STAGED_CHUNK_INDEX).unwrap_or(1_000_000);
+    let Some(total_chunks_u64) = obj.get("totalChunks").and_then(Value::as_u64) else {
+        return Some(Err(MediaError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "iq-session-patch-v1 missing totalChunks",
+        )));
+    };
+    let Ok(total_chunks) = usize::try_from(total_chunks_u64) else {
+        return Some(Err(MediaError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "iq-session-patch-v1 totalChunks overflow",
+        )));
+    };
+    if total_chunks == 0 || total_chunks > max_chunks {
+        return Some(Err(MediaError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "iq-session-patch-v1 totalChunks out of range",
+        )));
+    }
+
+    let Some(sha256_raw) = obj.get("sha256").and_then(Value::as_str) else {
+        return Some(Err(MediaError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "iq-session-patch-v1 missing sha256",
+        )));
+    };
+    if !is_sha256_hex(sha256_raw) {
+        return Some(Err(MediaError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "iq-session-patch-v1 invalid sha256",
+        )));
+    }
+    let sha256 = sha256_raw.to_ascii_lowercase();
+
+    let mime = match obj.get("mime") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(m)) => {
+            let norm = m.trim().to_ascii_lowercase();
+            if norm.is_empty() {
+                None
+            } else if ALLOWED_MEDIA_MIMES.contains(&norm.as_str()) {
+                Some(norm)
+            } else {
+                return Some(Err(MediaError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "iq-session-patch-v1 disallowed mime type",
+                )));
+            }
+        }
+        _ => {
+            return Some(Err(MediaError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "iq-session-patch-v1 invalid mime",
+            )));
+        }
+    };
+
+    let filename = obj
+        .get("filename")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 255)
+        .map(ToOwned::to_owned);
+
+    let Some(patches_obj) = obj.get("patches").and_then(Value::as_object) else {
+        return Some(Err(MediaError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "iq-session-patch-v1 missing patches map",
+        )));
+    };
+    let mut patches = HashMap::with_capacity(patches_obj.len());
+    for (key, val) in patches_obj {
+        let Ok(idx) = key.parse::<usize>() else {
+            return Some(Err(MediaError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("iq-session-patch-v1 invalid patch chunk key: {key}"),
+            )));
+        };
+        if idx >= total_chunks {
+            return Some(Err(MediaError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("iq-session-patch-v1 patch chunk index {idx} >= totalChunks {total_chunks}"),
+            )));
+        }
+        let Some(chunk_str) = val.as_str() else {
+            return Some(Err(MediaError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("iq-session-patch-v1 patch chunk {idx} must be a UTF-8 string"),
+            )));
+        };
+        patches.insert(idx, chunk_str.to_string());
+    }
+
+    Some(Ok(IqSessionPatchV1 {
+        base_sig: base_sig.to_string(),
+        filename,
+        mime,
+        total_chunks,
+        sha256,
+        patches,
+    }))
+}
+
 /// Streams verified chunk strings incrementally through the chunked `base64`/`z85`/`base128`
 /// codec directly into an atomic `.bin` + `.meta.json` disk cache entry (honoring HTTP 451
 /// `write_unless_denied` and updating SQLite `content_dedup`) with ZERO full-payload string concat.
@@ -1194,6 +1368,25 @@ pub fn stream_media_chunks_to_disk<I>(
     id: &str,
     chunks: I,
     max_media_bytes: usize,
+) -> Result<MediaDiskRecord, MediaError>
+where
+    I: IntoIterator<Item = Result<String, MediaError>>,
+{
+    stream_media_chunks_to_disk_verified(cache, network, id, chunks, max_media_bytes, None, None, None)
+}
+
+/// Like `stream_media_chunks_to_disk`, with optional fail-closed SHA-256 verification,
+/// MIME override (must be in `ALLOWED_MEDIA_MIMES`), and `filename` metadata.
+#[allow(clippy::too_many_arguments)]
+pub fn stream_media_chunks_to_disk_verified<I>(
+    cache: &CacheStore,
+    network: &str,
+    id: &str,
+    chunks: I,
+    max_media_bytes: usize,
+    expected_sha256: Option<&str>,
+    mime_override: Option<&str>,
+    filename: Option<String>,
 ) -> Result<MediaDiskRecord, MediaError>
 where
     I: IntoIterator<Item = Result<String, MediaError>>,
@@ -1217,7 +1410,7 @@ where
         Ok((mime, byte_length, sha256))
     })();
 
-    let (mime, byte_length, sha256) = match decode_res {
+    let (decoded_mime, byte_length, sha256) = match decode_res {
         Ok(v) => v,
         Err(err) => {
             let _ = fs::remove_file(&target.bin_tmp_path);
@@ -1225,10 +1418,25 @@ where
         }
     };
 
+    if let Some(expected) = expected_sha256
+        && !sha256.eq_ignore_ascii_case(expected)
+    {
+        let _ = fs::remove_file(&target.bin_tmp_path);
+        return Err(MediaError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("iq-session-patch-v1 sha256 mismatch: expected {expected}, got {sha256}"),
+        ));
+    }
+
+    let final_mime = mime_override
+        .filter(|m| ALLOWED_MEDIA_MIMES.contains(m))
+        .map_or(decoded_mime, ToOwned::to_owned);
+
     let meta = MediaDiskMeta {
-        mime,
+        mime: final_mime,
         byte_length,
         sha256,
+        filename,
     };
     cache.commit_streamed_media(&target, &meta).map_err(|err| {
         let _ = fs::remove_file(&target.bin_tmp_path);
@@ -1307,6 +1515,7 @@ pub fn stream_media_to_disk(
         mime,
         byte_length,
         sha256,
+        filename: None,
     };
     cache.commit_streamed_media(&target, &meta).map_err(|err| {
         let _ = fs::remove_file(&target.bin_tmp_path);

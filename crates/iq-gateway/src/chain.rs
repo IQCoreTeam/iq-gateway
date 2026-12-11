@@ -602,6 +602,65 @@ impl ChainClient {
         }
     }
 
+    /// Resolves a patched Solana `session_pda` source for `iq-session-patch-v1`:
+    /// overlays `patches` onto the missing chunk indices of `base_sig`'s session, fetches any
+    /// remaining uncached non-patched indices via cache/RPC, and requires EVERY index
+    /// `0..expected_total_chunks` to be present (fail closed if even 1 chunk is missing).
+    pub async fn prepare_solana_patched_media_source(
+        &self,
+        base_sig: &str,
+        patches: &HashMap<usize, String>,
+        expected_total_chunks: usize,
+    ) -> ReadOutcome<VerifiedSessionMedia> {
+        let header = match self.fetch_solana_tx_header(base_sig).await {
+            ReadOutcome::Found(h) => h,
+            ReadOutcome::PermanentMiss => return ReadOutcome::PermanentMiss,
+            ReadOutcome::TransientError(e) => return ReadOutcome::TransientError(e),
+        };
+
+        let Some(ref ci) = header.code_in else {
+            return ReadOutcome::PermanentMiss;
+        };
+        if !is_valid_solana_pubkey(&ci.decoded.on_chain_path)
+            || !validate_code_in_session_accounts(ci)
+        {
+            return ReadOutcome::PermanentMiss;
+        }
+        let header_total = ci.decoded.parse_total_chunks();
+        if ci.decoded.session_total_chunks.is_some() && header_total.is_none() {
+            return ReadOutcome::PermanentMiss;
+        }
+        if let Some(ht) = header_total
+            && ht != expected_total_chunks
+        {
+            return ReadOutcome::PermanentMiss;
+        }
+
+        let patch_indices: HashSet<u32> = patches
+            .keys()
+            .filter_map(|&idx| u32::try_from(idx).ok())
+            .collect();
+        let total_chunks = match self
+            .ensure_session_chunks_in_cache_with_patches(
+                &ci.decoded.on_chain_path,
+                &ci.writer_pubkey,
+                Some(expected_total_chunks),
+                Some(&patch_indices),
+            )
+            .await
+        {
+            ReadOutcome::Found(n) if n == expected_total_chunks => n,
+            ReadOutcome::Found(_) | ReadOutcome::PermanentMiss => return ReadOutcome::PermanentMiss,
+            ReadOutcome::TransientError(e) => return ReadOutcome::TransientError(e),
+        };
+
+        ReadOutcome::Found(VerifiedSessionMedia {
+            session_pda: ci.decoded.on_chain_path.clone(),
+            writer_pubkey: ci.writer_pubkey.clone(),
+            total_chunks,
+        })
+    }
+
     async fn fetch_solana_tx_header(&self, sig: &str) -> ReadOutcome<SolanaTxHeader> {
         let tx = match self
             .solana_rpc(
@@ -862,6 +921,22 @@ impl ChainClient {
         writer_pubkey: &str,
         expected_total: Option<usize>,
     ) -> ReadOutcome<usize> {
+        self.ensure_session_chunks_in_cache_with_patches(
+            session_pda,
+            writer_pubkey,
+            expected_total,
+            None,
+        )
+        .await
+    }
+
+    async fn ensure_session_chunks_in_cache_with_patches(
+        &self,
+        session_pda: &str,
+        writer_pubkey: &str,
+        expected_total: Option<usize>,
+        patch_indices: Option<&HashSet<u32>>,
+    ) -> ReadOutcome<usize> {
         let resolved_total = match expected_total {
             Some(n) => Some(n),
             None => match self.fetch_session_account_total_chunks(session_pda).await {
@@ -874,6 +949,13 @@ impl ChainClient {
             .cache
             .present_session_chunk_indices(session_pda, writer_pubkey, resolved_total)
             .unwrap_or_default();
+        if let Some(pidx) = patch_indices {
+            for &idx in pidx {
+                if resolved_total.is_none_or(|t| usize::try_from(idx).unwrap_or(usize::MAX) < t) {
+                    present.insert(idx);
+                }
+            }
+        }
 
         if let Some(total) = resolved_total
             && present.len() == total
@@ -1051,10 +1133,17 @@ impl ChainClient {
             let _ = self.cache.record_session_chunks_batch(&remaining, false);
         }
 
-        let final_present = self
+        let mut final_present = self
             .cache
             .present_session_chunk_indices(session_pda, writer_pubkey, resolved_total)
             .unwrap_or_default();
+        if let Some(pidx) = patch_indices {
+            for &idx in pidx {
+                if resolved_total.is_none_or(|t| usize::try_from(idx).unwrap_or(usize::MAX) < t) {
+                    final_present.insert(idx);
+                }
+            }
+        }
 
         if let Some(total) = resolved_total {
             if final_present.len() == total {
@@ -1698,6 +1787,19 @@ impl ChainClient {
         &self,
         src_sig: &str,
     ) -> Option<VerifiedStagedSession> {
+        self.try_read_verified_staged_media_with_patches(src_sig, None, None)
+            .await
+    }
+
+    /// Like `try_read_verified_staged_media`, optionally overlaying `iq-session-patch-v1`
+    /// chunk replacements onto missing/unlanded indices (ignoring `rejectedUnlanded` for any
+    /// index supplied by `patches`) while still failing closed if even 1 chunk is missing.
+    pub async fn try_read_verified_staged_media_with_patches(
+        &self,
+        src_sig: &str,
+        patches: Option<&HashMap<usize, String>>,
+        expected_total_chunks: Option<usize>,
+    ) -> Option<VerifiedStagedSession> {
         let stage_dir = self.config.staged_chunk_dir.as_deref()?;
         self.staged_stats.attempts.fetch_add(1, Ordering::Relaxed);
 
@@ -1723,12 +1825,21 @@ impl ChainClient {
             self.reject_staged(&self.staged_stats.rejected_mismatch);
             return None;
         }
+        if let Some(exp_total) = expected_total_chunks
+            && pointer.total_chunks != exp_total
+        {
+            self.reject_staged(&self.staged_stats.rejected_mismatch);
+            return None;
+        }
 
         let session_dir = stage_dir.join(&pointer.session_pda);
         let session_dir_bg = session_dir.clone();
         let pointer_bg = pointer.clone();
+        let patch_indices_bg: HashSet<usize> = patches
+            .map(|p| p.keys().copied().collect())
+            .unwrap_or_default();
         let verified_chunks = tokio::task::spawn_blocking(move || {
-            verify_staged_chunks_on_disk(&session_dir_bg, &pointer_bg)
+            verify_staged_chunks_on_disk(&session_dir_bg, &pointer_bg, &patch_indices_bg)
         })
         .await;
 
@@ -1759,7 +1870,10 @@ impl ChainClient {
         // with automatic getSignatureStatuses confirmation and selective getTransaction fallback
         // ONLY for the small subset of indices whose staged file was missing or held an unlanded
         // resigned duplicate signature while another signature for that chunk landed on-chain.
-        let has_missing_on_disk = tx_sigs.iter().any(Option::is_none);
+        let has_missing_on_disk = tx_sigs
+            .iter()
+            .enumerate()
+            .any(|(idx, s)| s.is_none() && !patches.is_some_and(|p| p.contains_key(&idx)));
         let mut remaining_staged: HashSet<String> =
             tx_sigs.iter().filter_map(|s| s.clone()).collect();
         let mut landed_sigs: HashSet<String> = HashSet::with_capacity(pointer.total_chunks + 64);
@@ -1902,6 +2016,9 @@ impl ChainClient {
         let mut matched_staged_sigs: HashSet<String> =
             HashSet::with_capacity(pointer.total_chunks);
         for (idx, maybe_sig) in tx_sigs.iter().enumerate() {
+            if patches.is_some_and(|p| p.contains_key(&idx)) {
+                continue;
+            }
             match maybe_sig {
                 Some(sig) if landed_sigs.contains(sig) => {
                     matched_staged_sigs.insert(sig.clone());
@@ -2002,6 +2119,27 @@ impl ChainClient {
             }
         }
 
+        if let Some(patch_map) = patches {
+            for (&idx, chunk_str) in patch_map {
+                if idx < pointer.total_chunks {
+                    rpc_fallback_chunks.insert(idx, chunk_str.clone());
+                    if let Some(slot) = chunk_sha256s.get_mut(idx) {
+                        *slot = None;
+                    }
+                }
+            }
+        }
+
+        // Fail closed if even 1 chunk index 0..total_chunks is missing from both staged NVMe and overlays.
+        for idx in 0..pointer.total_chunks {
+            if !rpc_fallback_chunks.contains_key(&idx)
+                && chunk_sha256s.get(idx).and_then(|opt| opt.as_ref()).is_none()
+            {
+                self.reject_staged(&self.staged_stats.rejected_unlanded);
+                return None;
+            }
+        }
+
         self.staged_stats.verified.fetch_add(1, Ordering::Relaxed);
         self.staged_stats
             .total_chunks_verified
@@ -2020,6 +2158,69 @@ impl ChainClient {
 
     pub fn record_staged_stream_tamper_fallback(&self) {
         self.reject_staged(&self.staged_stats.rejected_tampered);
+    }
+
+    /// Resolves `<label>.sol` on-chain SNS V2 `Record.TXT` (with V1 `TXT` fallback)
+    /// to a Solana IQ Git Pages tree transaction signature.
+    pub async fn resolve_sns_txt_tree_sig(&self, label: &str) -> ReadOutcome<String> {
+        let Some(v2_pda) = derive_sns_txt_v2_pda(label) else {
+            return ReadOutcome::PermanentMiss;
+        };
+        match self.fetch_sns_account_bytes(&v2_pda).await {
+            ReadOutcome::Found(raw) => {
+                if let Some(txt) = parse_sns_txt_v2_account_data(&raw)
+                    && let Some(sig) = extract_sns_tree_sig(&txt)
+                {
+                    return ReadOutcome::Found(sig);
+                }
+            }
+            ReadOutcome::TransientError(err) => return ReadOutcome::TransientError(err),
+            ReadOutcome::PermanentMiss => {}
+        }
+
+        let Some(v1_pda) = derive_sns_txt_v1_pda(label) else {
+            return ReadOutcome::PermanentMiss;
+        };
+        match self.fetch_sns_account_bytes(&v1_pda).await {
+            ReadOutcome::Found(raw) => {
+                if let Some(txt) = parse_sns_txt_v1_account_data(&raw)
+                    && let Some(sig) = extract_sns_tree_sig(&txt)
+                {
+                    return ReadOutcome::Found(sig);
+                }
+                ReadOutcome::PermanentMiss
+            }
+            ReadOutcome::TransientError(err) => ReadOutcome::TransientError(err),
+            ReadOutcome::PermanentMiss => ReadOutcome::PermanentMiss,
+        }
+    }
+
+    async fn fetch_sns_account_bytes(&self, pda: &str) -> ReadOutcome<Vec<u8>> {
+        let res = match self
+            .solana_rpc("getAccountInfo", json!([pda, { "encoding": "base64" }]))
+            .await
+        {
+            Ok(v) => v,
+            Err(err) => return ReadOutcome::TransientError(err),
+        };
+        let Some(value) = res.get("value").filter(|v| !v.is_null()) else {
+            return ReadOutcome::PermanentMiss;
+        };
+        if value.get("owner").and_then(Value::as_str) != Some(SNS_NAME_PROGRAM_ID_STR) {
+            return ReadOutcome::PermanentMiss;
+        }
+        let Some(b64) = value
+            .get("data")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(Value::as_str)
+        else {
+            return ReadOutcome::PermanentMiss;
+        };
+        match BASE64_STD.decode(b64) {
+            Ok(bytes) => ReadOutcome::Found(bytes),
+            Err(_) => ReadOutcome::PermanentMiss,
+        }
     }
 
     fn reject_staged(&self, counter: &AtomicU64) {
@@ -2047,10 +2248,15 @@ enum StagedDiskReject {
 fn verify_staged_chunks_on_disk(
     session_dir: &std::path::Path,
     pointer: &FinalizedSessionPointer,
+    patch_indices: &HashSet<usize>,
 ) -> Result<(Vec<Option<String>>, Vec<Option<[u8; 32]>>), StagedDiskReject> {
-    let dir_meta = fs::symlink_metadata(session_dir).map_err(|_| StagedDiskReject::Missing)?;
-    if !dir_meta.file_type().is_dir() || dir_meta.file_type().is_symlink() {
-        return Err(StagedDiskReject::Mismatch);
+    let all_patched = pointer.total_chunks > 0
+        && (0..pointer.total_chunks).all(|i| patch_indices.contains(&i));
+    if !all_patched {
+        let dir_meta = fs::symlink_metadata(session_dir).map_err(|_| StagedDiskReject::Missing)?;
+        if !dir_meta.file_type().is_dir() || dir_meta.file_type().is_symlink() {
+            return Err(StagedDiskReject::Mismatch);
+        }
     }
 
     let filter = TxAllowlistFilter::default_iqlabs();
@@ -2059,6 +2265,11 @@ fn verify_staged_chunks_on_disk(
     let mut missing_count = 0usize;
     let mut present_count = 0usize;
     for i in 0..pointer.total_chunks {
+        if patch_indices.contains(&i) {
+            tx_sigs.push(None);
+            chunk_sha256s.push(None);
+            continue;
+        }
         let path = session_dir.join(format!("{i}.tx"));
         let Ok(meta) = fs::symlink_metadata(&path) else {
             missing_count += 1;
@@ -2117,7 +2328,7 @@ fn verify_staged_chunks_on_disk(
         tx_sigs.push(Some(validated.tx_sig_bs58));
         chunk_sha256s.push(Some(raw_hash));
     }
-    if present_count == 0 {
+    if present_count == 0 && !all_patched {
         return Err(StagedDiskReject::Missing);
     }
     Ok((tx_sigs, chunk_sha256s))
@@ -2472,6 +2683,98 @@ fn extract_spl_token_balance_u128(token_res: &Value) -> u128 {
         }
     }
     total
+}
+
+const SNS_NAME_PROGRAM_ID_STR: &str = "namesLPneVptA9Z5rqUDD9tMTWEJwofgaYwp8cawRkX";
+const SNS_ROOT_DOMAIN_STR: &str = "58PwtjSDuFHuUkYjH9BYnnQKHfwo9reZhC2zMJv9JPkx";
+const SNS_RECORDS_CENTRAL_STATE_STR: &str = "2pMnqHvei2N5oDcVGCRdZx48gqti199wr5CsyTTafsbo";
+const SNS_HASH_PREFIX: &str = "SPL Name Service";
+
+fn decode_pubkey_bytes(b58: &str) -> Option<[u8; 32]> {
+    let raw = bs58::decode(b58).into_vec().ok()?;
+    <[u8; 32]>::try_from(raw.as_slice()).ok()
+}
+
+fn find_program_address(seeds: &[&[u8]], program_id: &[u8; 32]) -> Option<[u8; 32]> {
+    for bump in (0u8..=255u8).rev() {
+        let mut hasher = Sha256::new();
+        for seed in seeds {
+            hasher.update(seed);
+        }
+        hasher.update([bump]);
+        hasher.update(program_id);
+        hasher.update(b"ProgramDerivedAddress");
+        let candidate: [u8; 32] = hasher.finalize().into();
+        if ed25519_dalek::VerifyingKey::from_bytes(&candidate).is_err() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn sns_hashed_name(name: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(SNS_HASH_PREFIX.as_bytes());
+    hasher.update(name.as_bytes());
+    hasher.finalize().into()
+}
+
+pub fn derive_sns_domain_pda(label: &str) -> Option<[u8; 32]> {
+    let program_id = decode_pubkey_bytes(SNS_NAME_PROGRAM_ID_STR)?;
+    let root = decode_pubkey_bytes(SNS_ROOT_DOMAIN_STR)?;
+    let hashed = sns_hashed_name(&label.to_ascii_lowercase());
+    let zero = [0u8; 32];
+    find_program_address(&[&hashed, &zero, &root], &program_id)
+}
+
+pub fn derive_sns_txt_v2_pda(label: &str) -> Option<String> {
+    let program_id = decode_pubkey_bytes(SNS_NAME_PROGRAM_ID_STR)?;
+    let central_state = decode_pubkey_bytes(SNS_RECORDS_CENTRAL_STATE_STR)?;
+    let domain_pda = derive_sns_domain_pda(label)?;
+    let hashed = sns_hashed_name("\x02TXT");
+    let pda = find_program_address(&[&hashed, &central_state, &domain_pda], &program_id)?;
+    Some(bs58::encode(pda).into_string())
+}
+
+pub fn derive_sns_txt_v1_pda(label: &str) -> Option<String> {
+    let program_id = decode_pubkey_bytes(SNS_NAME_PROGRAM_ID_STR)?;
+    let domain_pda = derive_sns_domain_pda(label)?;
+    let hashed = sns_hashed_name("\x01TXT");
+    let zero = [0u8; 32];
+    let pda = find_program_address(&[&hashed, &zero, &domain_pda], &program_id)?;
+    Some(bs58::encode(pda).into_string())
+}
+
+pub fn parse_sns_txt_v2_account_data(raw: &[u8]) -> Option<String> {
+    if raw.len() < 104 {
+        return None;
+    }
+    let len_bytes: [u8; 4] = raw[100..104].try_into().ok()?;
+    let content_len = usize::try_from(u32::from_le_bytes(len_bytes)).ok()?;
+    let end = 104usize.checked_add(content_len)?;
+    let slice = raw.get(104..end)?;
+    let text = std::str::from_utf8(slice).ok()?.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+pub fn parse_sns_txt_v1_account_data(raw: &[u8]) -> Option<String> {
+    if raw.len() <= 96 {
+        return None;
+    }
+    let body = &raw[96..];
+    let end = body.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    let text = std::str::from_utf8(&body[..end]).ok()?.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+pub fn extract_sns_tree_sig(txt: &str) -> Option<String> {
+    let trimmed = txt.trim();
+    let candidate = trimmed
+        .strip_prefix("iq:")
+        .or_else(|| trimmed.strip_prefix("tx:"))
+        .unwrap_or(trimmed)
+        .trim();
+    is_valid_solana_signature(candidate).then(|| candidate.to_string())
 }
 
 /// Returns true when Code-In metadata marks an IQ Git Pages base64 blob
