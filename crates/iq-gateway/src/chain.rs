@@ -2773,7 +2773,8 @@ pub fn extract_sns_tree_sig(txt: &str) -> Option<String> {
         .strip_prefix("iq:")
         .or_else(|| trimmed.strip_prefix("tx:"))
         .unwrap_or(trimmed)
-        .trim();
+        .trim()
+        .trim_end_matches('-');
     is_valid_solana_signature(candidate).then(|| candidate.to_string())
 }
 
