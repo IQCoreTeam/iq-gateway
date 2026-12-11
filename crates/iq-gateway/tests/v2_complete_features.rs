@@ -1922,7 +1922,7 @@ async fn sns_host_and_x_forwarded_host_site_routing_and_gateway_bypass() {
     );
     assert_eq!(read_body_bytes(res).await, weights_js.as_bytes());
 
-    // 4. Proxied via Caddy / reverse proxy with X-Forwarded-Host
+    // 4. Proxied via Caddy / reverse proxy with X-Forwarded-Host and X-IQ-Host
     let res = app
         .clone()
         .oneshot(
@@ -1938,6 +1938,23 @@ async fn sns_host_and_x_forwarded_host_site_routing_and_gateway_bypass() {
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(res.headers().get("x-iq-verified").unwrap(), "true");
     assert_eq!(read_body_bytes(res).await, fm_html.as_bytes());
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header(header::HOST, "sns.solanainternet.com")
+                .header("x-forwarded-host", "sns.solanainternet.com")
+                .header("x-iq-host", "weights.sol.site")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers().get("x-iq-verified").unwrap(), "true");
+    assert_eq!(read_body_bytes(res).await, weights_html.as_bytes());
 
     // 5. Gateway API endpoints stay intact on sns.solanainternet.com & gateway.solanainternet.com
     for host in [
