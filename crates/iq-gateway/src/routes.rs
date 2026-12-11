@@ -158,6 +158,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/metrics", get(metrics_handler))
         .route("/.well-known", get(well_known_root_handler))
         .route("/.well-known/{*path}", get(well_known_path_handler))
+        .route("/sns/tls-check", get(sns_tls_check_handler))
         .route("/sns/{name}/pointer", get(sns_pointer_handler))
         .route("/data/{id}", get(data_handler))
         .route("/meta/{id}", get(meta_handler))
@@ -217,9 +218,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 }
 
 /// Extracts `<name>` from `<name>.sol.site` or `<name>.solanainternet.com`
-/// (excluding apex/gateway labels `gateway` and `www` on `.solanainternet.com`).
+/// (excluding gateway/infra labels `gateway`, `www`, `sns`, `staging` on `.solanainternet.com`).
 pub fn extract_sns_host_label(raw_host: Option<&str>) -> Option<String> {
-    let normalized = normalize_host_header(raw_host)?;
+    let raw = raw_host?.trim();
+    let trimmed_fqdn = raw.strip_suffix('.').unwrap_or(raw);
+    let normalized = normalize_host_header(Some(trimmed_fqdn))?;
     let host_only = normalized.split(':').next().unwrap_or(&normalized);
     let (label, is_solanainternet) = if let Some(prefix) = host_only.strip_suffix(".sol.site") {
         (prefix, false)
@@ -239,11 +242,66 @@ pub fn extract_sns_host_label(raw_host: Option<&str>) -> Option<String> {
     {
         return None;
     }
-    if is_solanainternet && (label == "gateway" || label == "www") {
+    if is_solanainternet && matches!(label, "gateway" | "www" | "sns" | "staging") {
         return None;
     }
     Some(label.to_string())
 }
+
+/// Extracts an SNS site label from `Host` or `X-Forwarded-Host` (first entry when comma-separated).
+pub fn extract_request_sns_host_label(headers: &HeaderMap) -> Option<String> {
+    if let Some(label) =
+        extract_sns_host_label(headers.get(header::HOST).and_then(|v| v.to_str().ok()))
+    {
+        return Some(label);
+    }
+    if let Some(xfh) = headers
+        .get("x-forwarded-host")
+        .and_then(|v| v.to_str().ok())
+    {
+        let first = xfh.split(',').next().map(str::trim);
+        if let Some(label) = extract_sns_host_label(first) {
+            return Some(label);
+        }
+    }
+    None
+}
+
+fn normalize_tls_check_domain(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 254 {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let domain = lower.strip_suffix('.').unwrap_or(&lower);
+    if domain.is_empty() || domain.len() > 253 || domain.starts_with('.') || domain.ends_with('.') {
+        return None;
+    }
+    if !domain
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+    {
+        return None;
+    }
+    for label in domain.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+        {
+            return None;
+        }
+    }
+    Some(domain.to_string())
+}
+
+const TLS_CHECK_STATIC_ALLOWLIST: &[&str] = &[
+    "sns.solanainternet.com",
+    "gateway.solanainternet.com",
+    "weights.solanainternet.com",
+    "forevermagnet.solanainternet.com",
+    "staging.solanainternet.com",
+];
 
 fn parse_query_map(uri: &Uri) -> HashMap<String, String> {
     let mut map = HashMap::new();
@@ -324,6 +382,82 @@ async fn resolve_sns_pointer_cached(
     }
 }
 
+async fn sns_tls_check_handler(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(raw_domain) = query.get("domain") else {
+        let mut res = json_error(StatusCode::BAD_REQUEST, "missing domain query parameter");
+        insert_header(res.headers_mut(), "cache-control", "no-store");
+        return res;
+    };
+    let Some(domain) = normalize_tls_check_domain(raw_domain) else {
+        let mut res = json_error(StatusCode::BAD_REQUEST, "invalid domain");
+        insert_header(res.headers_mut(), "cache-control", "no-store");
+        return res;
+    };
+
+    if TLS_CHECK_STATIC_ALLOWLIST.contains(&domain.as_str()) {
+        let mut res = (
+            StatusCode::OK,
+            Json(json!({
+                "allowed": true,
+                "domain": domain,
+            })),
+        )
+            .into_response();
+        insert_header(res.headers_mut(), "cache-control", "public, max-age=300");
+        return res;
+    }
+
+    if let Some(label) = domain.strip_suffix(".sol.site")
+        && !label.is_empty()
+        && !label.contains('.')
+    {
+        return match resolve_sns_pointer_cached(&state, label).await {
+            Ok(sig) => {
+                let mut res = (
+                    StatusCode::OK,
+                    Json(json!({
+                        "allowed": true,
+                        "domain": domain,
+                        "sns": format!("{label}.sol"),
+                        "treeSig": sig,
+                    })),
+                )
+                    .into_response();
+                insert_header(res.headers_mut(), "cache-control", "public, max-age=300");
+                res
+            }
+            Err(_) => {
+                let mut res = (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "allowed": false,
+                        "domain": domain,
+                        "error": "SNS pointer not found",
+                    })),
+                )
+                    .into_response();
+                insert_header(res.headers_mut(), "cache-control", "no-store");
+                res
+            }
+        };
+    }
+
+    let mut res = (
+        StatusCode::FORBIDDEN,
+        Json(json!({
+            "allowed": false,
+            "domain": domain,
+            "error": "domain not allowed for on-demand TLS",
+        })),
+    )
+        .into_response();
+    insert_header(res.headers_mut(), "cache-control", "no-store");
+    res
+}
+
 async fn sns_pointer_handler(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
@@ -361,9 +495,7 @@ async fn host_site_routing_middleware(
     if method != Method::GET && method != Method::HEAD {
         return next.run(req).await;
     }
-    let Some(label) = extract_sns_host_label(
-        req.headers().get(header::HOST).and_then(|v| v.to_str().ok()),
-    ) else {
+    let Some(label) = extract_request_sns_host_label(req.headers()) else {
         return next.run(req).await;
     };
     let path = req.uri().path().to_string();
