@@ -12,6 +12,7 @@ pub mod routes;
 pub mod site;
 pub mod site_chunked;
 pub mod sse;
+pub mod torrent;
 pub mod tpu;
 pub mod tx_filter;
 pub mod ui;
