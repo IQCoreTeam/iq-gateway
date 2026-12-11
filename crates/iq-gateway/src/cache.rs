@@ -1242,7 +1242,7 @@ impl CacheStore {
         limit: usize,
     ) -> Result<Vec<DurableRowRecord>, CacheError> {
         let conn = self.conn.lock().map_err(|_| CacheError::LockPoisoned)?;
-        let limit_i64 = i64::try_from(limit.min(500)).unwrap_or(100);
+        let limit_i64 = i64::try_from(limit.min(10_000)).unwrap_or(100);
         let mut out = Vec::new();
         if let Some(kind_filter) = kind.map(str::trim).filter(|s| !s.is_empty()) {
             let mut stmt = conn.prepare(
