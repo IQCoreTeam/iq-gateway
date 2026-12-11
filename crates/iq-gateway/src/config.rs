@@ -549,7 +549,11 @@ impl GatewayConfig {
     }
 
     pub fn effective_max_media_mib(&self) -> u64 {
-        self.max_media_mib.clamp(1, MAX_ALLOWED_MEDIA_MIB)
+        if self.max_media_mib == 0 {
+            (self.max_cache_bytes / (1024 * 1024)).max(1)
+        } else {
+            self.max_media_mib
+        }
     }
 
     pub fn max_media_bytes(&self) -> usize {
@@ -656,11 +660,7 @@ impl GatewayConfig {
 }
 
 pub fn parse_media_mib(raw: &str) -> Option<u64> {
-    let parsed = raw.trim().parse::<u64>().ok()?;
-    if parsed == 0 {
-        return None;
-    }
-    Some(parsed.min(MAX_ALLOWED_MEDIA_MIB))
+    raw.trim().parse::<u64>().ok()
 }
 
 pub fn parse_size_bytes(raw: &str) -> Option<u64> {

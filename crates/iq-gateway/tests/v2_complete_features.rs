@@ -1369,3 +1369,125 @@ async fn media_octet_stream_512_mib_config_and_range_206() {
     );
     assert_eq!(read_body_bytes(range_res).await, payload[..1024]);
 }
+
+#[tokio::test]
+async fn iqgit_blob_site_handler_decodes_base64_payloads() {
+    use iq_gateway::chain::{ChainAsset, decode_asset_bytes_with_metadata};
+    use iq_gateway::cache::CacheEntryType;
+
+    let html = b"<!doctype html><html><body><h1>IQ Git Pages</h1></body></html>";
+    let encoded_html = BASE64_STD.encode(html);
+    assert!(encoded_html.starts_with("PCFkb2N0eXBl"));
+    let blob_meta =
+        r#"{"filename":"iqgit-blob:index.html","filetype":"application/octet-stream","method":0}"#;
+
+    assert_eq!(
+        decode_asset_bytes_with_metadata(&encoded_html, Some(blob_meta)).unwrap(),
+        html
+    );
+    assert_eq!(
+        decode_asset_bytes_with_metadata("plain text", None).unwrap(),
+        b"plain text"
+    );
+    assert!(decode_asset_bytes_with_metadata("not base64!", Some(blob_meta)).is_err());
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new(GatewayConfig {
+        cache_dir: dir.path().to_path_buf(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let sig_manifest = fake_sig(81);
+    let sig_index = fake_sig(82);
+
+    let index_asset = ChainAsset {
+        id: sig_index.clone(),
+        chain: "solana".to_string(),
+        data: encoded_html,
+        metadata: blob_meta.to_string(),
+        signer: None,
+        block_time: Some(1_765_000_000),
+        slot: Some(479_668_300),
+    };
+    state
+        .cache
+        .write_unless_denied(
+            CacheEntryType::Data,
+            &sig_index,
+            &format!("solana:{sig_index}"),
+            &serde_json::to_vec(&index_asset).unwrap(),
+        )
+        .unwrap();
+
+    let manifest_asset = ChainAsset {
+        id: sig_manifest.clone(),
+        chain: "solana".to_string(),
+        data: json!({
+            "version": 1,
+            "files": {
+                "index.html": { "id": sig_index }
+            }
+        })
+        .to_string(),
+        metadata: "{}".to_string(),
+        signer: None,
+        block_time: Some(1_765_000_000),
+        slot: Some(479_668_301),
+    };
+    state
+        .cache
+        .write_unless_denied(
+            CacheEntryType::Data,
+            &sig_manifest,
+            &format!("solana:{sig_manifest}"),
+            &serde_json::to_vec(&manifest_asset).unwrap(),
+        )
+        .unwrap();
+
+    let app = build_router(Arc::clone(&state));
+    let res = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/site/{sig_manifest}/index.html"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "text/html; charset=utf-8"
+    );
+    assert_eq!(read_body_bytes(res).await, html);
+}
+
+#[test]
+fn max_media_mib_zero_unlimited_up_to_max_cache_size() {
+    assert_eq!(iq_gateway::config::parse_media_mib("0"), Some(0));
+    assert_eq!(iq_gateway::config::parse_media_mib("4096"), Some(4096));
+
+    let default_cfg = GatewayConfig::default();
+    assert_eq!(default_cfg.effective_max_media_mib(), 100);
+
+    let unlimited_50gib = GatewayConfig {
+        max_media_mib: 0,
+        max_cache_bytes: 50 * 1024 * 1024 * 1024,
+        ..Default::default()
+    };
+    assert_eq!(unlimited_50gib.effective_max_media_mib(), 50 * 1024);
+    assert_eq!(unlimited_50gib.max_media_bytes(), 50 * 1024 * 1024 * 1024);
+
+    let explicit_4gib = GatewayConfig {
+        max_media_mib: 4096,
+        ..Default::default()
+    };
+    assert_eq!(explicit_4gib.effective_max_media_mib(), 4096);
+    assert_eq!(explicit_4gib.max_media_bytes(), 4096 * 1024 * 1024);
+}
