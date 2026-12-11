@@ -53,8 +53,9 @@ pub const CONFIG_BIT_PRIORITY_FEE: u32 = 0x3;
 pub const MAX_ACCOUNTS: usize = 64;
 pub const MAX_INSTRUCTIONS: usize = 64;
 pub const SIGNATURE_LEN: usize = 64;
-pub const MAX_STAGED_CHUNK_INDEX: u32 = 100_000;
+pub const MAX_STAGED_CHUNK_INDEX: u32 = 1_000_000;
 const STAGE_STALE_TTL: Duration = Duration::from_secs(15 * 60);
+const STAGE_RECLAIM_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum FilterRejectReason {
@@ -1032,6 +1033,7 @@ struct StageTracker {
     total_bytes: u64,
     entries: HashMap<(String, u32), StagedEntry>,
     order: VecDeque<((String, u32), u64)>,
+    last_reclaim: Option<Instant>,
 }
 
 /// Bounded atomic raw-tx disk stage store (`<dir>/<session_pda>/<index>.tx`)
@@ -1052,6 +1054,7 @@ impl ChunkStageStore {
             total_bytes: 0,
             entries: HashMap::new(),
             order: VecDeque::new(),
+            last_reclaim: None,
         };
         Self::scan_existing(&dir, &mut tracker);
         Ok(Self {
@@ -1097,6 +1100,13 @@ impl ChunkStageStore {
             if g.entries.len().saturating_add(need_files) > self.max_files
                 || g.total_bytes.saturating_add(need_bytes) > self.max_bytes
             {
+                let should_reclaim = g
+                    .last_reclaim
+                    .is_none_or(|prev| now.saturating_duration_since(prev) >= STAGE_RECLAIM_INTERVAL);
+                if !should_reclaim {
+                    return Ok(false);
+                }
+                g.last_reclaim = Some(now);
                 Self::reclaim_deleted_or_stale(&mut g, now);
                 let (need_files_after, need_bytes_after) = match g.entries.get(&key) {
                     Some(old) => (0usize, new_bytes.saturating_sub(old.bytes)),
