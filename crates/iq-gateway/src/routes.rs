@@ -52,6 +52,10 @@ use crate::site_chunked::{
     apply_site_policy_headers, parse_site_policy, read_chunked_site_range, verified_objects_dir,
 };
 use crate::sse::SseHub;
+use crate::torrent::{
+    build_web_seed_urls, decode_manifest_json_bytes, encode_bep19_torrent,
+    parse_and_verify_v7_manifest, resolve_public_origin, safe_ascii_torrent_download_name,
+};
 use crate::tpu::TpuRelay;
 use crate::ui;
 use crate::verified::{
@@ -163,6 +167,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/data/{id}", get(data_handler))
         .route("/meta/{id}", get(meta_handler))
         .route("/media/{id}", get(media_handler))
+        .route("/torrent/{sig}", get(torrent_handler).head(torrent_handler))
         .route("/dedup/{sha256}", get(dedup_handler))
         .route("/tpu/blast", post(tpu_blast_handler))
         .route("/tpu/health", get(tpu_health_handler))
@@ -899,6 +904,94 @@ async fn data_handler(
             res
         }
     }
+}
+
+// ---- GET / HEAD /torrent/{sig} (and /torrent/{sig}.torrent) ----
+
+async fn torrent_handler(
+    State(state): State<Arc<AppState>>,
+    method: Method,
+    headers: HeaderMap,
+    Path(raw_sig): Path<String>,
+    Query(query): Query<DataQuery>,
+) -> Response {
+    let sig = raw_sig.strip_suffix(".torrent").unwrap_or(&raw_sig);
+    let net = match resolve_validated_tx_network(&state, sig, query.network.as_deref()) {
+        Ok(n) => n,
+        Err(resp) => return resp,
+    };
+
+    let fresh = matches!(query.fresh.as_deref(), Some("1" | "true"));
+    let outcome = match load_asset_read_through(&state, net, sig, fresh).await {
+        Ok(o) => o,
+        Err(CacheError::Blocked451(reason)) => return blocked_451_response(sig, &reason),
+        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+
+    let asset = match outcome {
+        ReadOutcome::Found(asset) => asset,
+        ReadOutcome::PermanentMiss => return json_error(StatusCode::NOT_FOUND, "asset not found"),
+        ReadOutcome::TransientError(err) => {
+            let mut res = json_error(StatusCode::BAD_GATEWAY, format!("upstream rpc error: {err}"));
+            res.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            return res;
+        }
+    };
+
+    let json_bytes = match decode_manifest_json_bytes(&asset.data, Some(&asset.metadata)) {
+        Ok(b) => b,
+        Err(err) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, err.to_string()),
+    };
+
+    let verified = match parse_and_verify_v7_manifest(&json_bytes) {
+        Ok(v) => v,
+        Err(err) => return json_error(StatusCode::UNPROCESSABLE_ENTITY, err.to_string()),
+    };
+
+    let (primary_origin, normalized_host) = resolve_public_origin(
+        headers.get("x-iq-host").and_then(|v| v.to_str().ok()),
+        headers.get("x-forwarded-host").and_then(|v| v.to_str().ok()),
+        headers.get(header::HOST).and_then(|v| v.to_str().ok()),
+        headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok()),
+    );
+    let web_seeds = build_web_seed_urls(
+        &primary_origin,
+        &normalized_host,
+        &verified.source_sig,
+        verified.bytes,
+    );
+    let torrent_bytes = encode_bep19_torrent(&verified.info_bytes, &web_seeds);
+    let content_len = torrent_bytes.len().to_string();
+    let download_name = safe_ascii_torrent_download_name(&verified.name);
+    let content_disposition = format!("attachment; filename=\"{download_name}\"");
+
+    let mut res = if method == Method::HEAD {
+        (StatusCode::OK, Body::empty()).into_response()
+    } else {
+        (StatusCode::OK, torrent_bytes).into_response()
+    };
+
+    insert_header(res.headers_mut(), "content-type", "application/x-bittorrent");
+    insert_header(res.headers_mut(), "content-length", &content_len);
+    insert_header(res.headers_mut(), "content-disposition", &content_disposition);
+    insert_header(res.headers_mut(), "access-control-allow-origin", "*");
+    insert_header(
+        res.headers_mut(),
+        "access-control-expose-headers",
+        "X-IQ-InfoHash, X-IQ-Source-Sig, Content-Disposition",
+    );
+    insert_header(
+        res.headers_mut(),
+        "cache-control",
+        "public, max-age=31536000, immutable",
+    );
+    insert_header(res.headers_mut(), "x-iq-infohash", &verified.info_hash);
+    insert_header(res.headers_mut(), "x-iq-source-sig", &verified.source_sig);
+    insert_header(res.headers_mut(), "x-iq-verified", "true");
+    res
 }
 
 // ---- GET /meta/{id} ----
