@@ -177,6 +177,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/table/{pda}/subscribe", get(solana_subscribe_handler))
         .route("/table/{root}/{name}/subscribe", get(evm_subscribe_handler))
         .route("/table/{pda}/rows", get(solana_rows_handler))
+        .route("/table/{pda}/index", get(solana_rows_handler))
         .route("/table/{root}/{name}/rows", get(evm_rows_handler))
         .route("/gate/{table_pda}/check/{wallet}", get(solana_gate_handler))
         .route("/gate/{root}/{table}/check/{wallet}", get(evm_gate_handler))
