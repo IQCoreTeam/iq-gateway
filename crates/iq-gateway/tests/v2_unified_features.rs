@@ -2135,5 +2135,115 @@ async fn iq_session_patch_v1_overlays_missing_staged_chunks_and_fails_closed_on_
         .await?;
     assert_eq!(bad_res.status(), StatusCode::UNPROCESSABLE_ENTITY);
     assert!(!h.state.cache.has_media_on_disk("solana", &bad_patch_sig));
+
+    // 3. Multi-chunk staged session wrapped in `data:application/octet-stream;name=patch.json;base64,...`
+    //    AND `data:application/json;name=patch.json;base64,...` MUST trigger `iq-session-patch-v1`
+    //    BEFORE `stream_media_chunks_to_disk` commits the raw JSON!
+    for (idx_case, mime_prefix) in [
+        (0u8, "application/octet-stream"),
+        (1u8, "application/json"),
+    ] {
+        let patch_sess_bytes = [120u8 + idx_case; 32];
+        let patch_sess_pda = bs58::encode(patch_sess_bytes).into_string();
+        let patch_sess_dir = stage_root.join(&patch_sess_pda);
+        std::fs::create_dir_all(&patch_sess_dir)?;
+
+        let wrapped_staged = format!(
+            "data:{mime_prefix};name=patch.json;base64,{}",
+            BASE64_STD.encode(patch_json.as_bytes())
+        );
+        let p_chunk_size = wrapped_staged.len().div_ceil(3);
+        let p_chunks: Vec<String> = wrapped_staged
+            .as_bytes()
+            .chunks(p_chunk_size)
+            .map(|c| String::from_utf8(c.to_vec()).unwrap())
+            .collect();
+        let mut p_landed = Vec::new();
+        for (ci, c_text) in p_chunks.iter().enumerate() {
+            let ix_data = build_post_chunk_data(ci as u32, c_text);
+            let (raw_tx, tx_sig) = build_signed_v1_tx(
+                &signer,
+                &[writer_bytes, patch_sess_bytes, IQLABS_PROGRAM_ID_BYTES],
+                1,
+                &[(2, &[0, 1], &ix_data)],
+            );
+            std::fs::write(patch_sess_dir.join(format!("{ci}.tx")), &raw_tx)?;
+            p_landed.push(json!({
+                "signature": tx_sig,
+                "err": Value::Null,
+                "confirmationStatus": "finalized"
+            }));
+        }
+        let staged_patch_sig = make_sol_sig(193 + idx_case);
+        h.mock.txs.lock().await.insert(
+            staged_patch_sig.clone(),
+            build_code_in_finalized_tx_json(&writer_bs58, &patch_sess_pda, p_chunks.len() as u32),
+        );
+        h.mock
+            .sigs_for_addr
+            .lock()
+            .await
+            .insert(patch_sess_pda.clone(), p_landed);
+
+        let res_staged = h
+            .client
+            .get(format!("{}/media/{staged_patch_sig}", h.base_url))
+            .header("range", "bytes=0-15")
+            .send()
+            .await?;
+        assert_eq!(res_staged.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            res_staged.headers().get("content-range").unwrap().to_str()?,
+            format!("bytes 0-15/{}", raw_binary.len())
+        );
+        let body_staged = res_staged.bytes().await?;
+        assert_eq!(&body_staged[..], &raw_binary[..16]);
+    }
+
+    // 4. Self-heal a previously cached raw patch JSON entry on disk (e.g. from older gateway):
+    //    pre-populate disk cache for `stale_patch_sig` with raw `patch_json` bytes as
+    //    `application/octet-stream`, then GET `/media/{stale_patch_sig}` and assert it
+    //    assembles the verified GGUF and overwrites the cache entry atomically.
+    let stale_patch_sig = make_sol_sig(195);
+    let stale_data_url = format!(
+        "data:application/octet-stream;name=patch.json;base64,{}",
+        BASE64_STD.encode(patch_json.as_bytes())
+    );
+    iq_gateway::media::stream_media_to_disk(
+        &h.state.cache,
+        "solana",
+        &stale_patch_sig,
+        &stale_data_url,
+        100 * 1024 * 1024,
+    )
+    .map_err(|e| e.message)?;
+    let before = h
+        .state
+        .cache
+        .get_media_disk_entry("solana", &stale_patch_sig)?
+        .ok_or("expected stale cached patch json")?;
+    assert_eq!(before.byte_length as usize, patch_json.len());
+
+    let res_healed = h
+        .client
+        .get(format!("{}/media/{stale_patch_sig}", h.base_url))
+        .header("range", "bytes=0-15")
+        .send()
+        .await?;
+    assert_eq!(res_healed.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        res_healed.headers().get("content-range").unwrap().to_str()?,
+        format!("bytes 0-15/{}", raw_binary.len())
+    );
+    let body_healed = res_healed.bytes().await?;
+    assert_eq!(&body_healed[..], &raw_binary[..16]);
+
+    let after = h
+        .state
+        .cache
+        .get_media_disk_entry("solana", &stale_patch_sig)?
+        .ok_or("expected healed media entry")?;
+    assert_eq!(after.byte_length as usize, raw_binary.len());
+    assert_eq!(after.sha256, expected_sha256);
     Ok(())
 }

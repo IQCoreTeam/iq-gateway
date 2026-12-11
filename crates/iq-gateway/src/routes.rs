@@ -2848,6 +2848,51 @@ async fn assemble_patch_media_to_disk(
     .map_err(|e| MediaError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("stream join: {e}")))?
 }
 
+fn chunk0_may_be_patch_manifest(chunk0: &str) -> bool {
+    let trimmed = chunk0.trim_start();
+    if trimmed.starts_with('{') {
+        return true;
+    }
+    let Some(rest) = trimmed.strip_prefix("data:") else {
+        return false;
+    };
+    let prefix_len = rest.len().min(64);
+    let prefix = rest[..prefix_len].to_ascii_lowercase();
+    prefix.starts_with("application/json") || prefix.starts_with("application/octet-stream")
+}
+
+async fn try_parse_disk_record_patch_manifest(
+    rec: &MediaDiskRecord,
+    patch_sig: &str,
+) -> Option<Result<IqSessionPatchV1, MediaError>> {
+    if rec.byte_length == 0
+        || usize::try_from(rec.byte_length).unwrap_or(usize::MAX) > MAX_PATCH_MANIFEST_BYTES
+    {
+        return None;
+    }
+    let bin_path = rec.bin_path.clone();
+    let patch_sig = patch_sig.to_string();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut file = std::fs::File::open(&bin_path).ok()?;
+        let mut head = [0u8; 64];
+        let n = file.read(&mut head).ok()?;
+        let head_str = std::str::from_utf8(&head[..n]).ok()?.trim_start();
+        if !head_str.starts_with('{') {
+            return None;
+        }
+        let raw_bytes = std::fs::read(&bin_path).ok()?;
+        if raw_bytes.len() > MAX_PATCH_MANIFEST_BYTES {
+            return None;
+        }
+        let raw_text = String::from_utf8(raw_bytes).ok()?;
+        parse_session_patch_v1(&raw_text, &patch_sig)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 async fn load_media_read_through(
     state: &Arc<AppState>,
     net: NetworkMode,
@@ -2858,13 +2903,22 @@ async fn load_media_read_through(
 
     match state.cache.get_media_disk_entry(net.as_str(), id) {
         Ok(Some(rec)) => {
-            if usize::try_from(rec.byte_length).unwrap_or(usize::MAX) > max_bytes {
-                return Err(MediaError::new(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    format!("media exceeds the {max_mib} MiB limit"),
-                ));
+            if net == NetworkMode::Solana
+                && let Some(patch_res) = try_parse_disk_record_patch_manifest(&rec, id).await
+            {
+                // Self-heal a previously cached raw patch JSON entry inside single-flight
+                // `inflight_media` so concurrent requests coalesce onto one patch assembly
+                // and atomically overwrite the cache entry with the verified patched binary.
+                let _ = patch_res?;
+            } else {
+                if usize::try_from(rec.byte_length).unwrap_or(usize::MAX) > max_bytes {
+                    return Err(MediaError::new(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        format!("media exceeds the {max_mib} MiB limit"),
+                    ));
+                }
+                return Ok(rec);
             }
-            return Ok(rec);
         }
         Err(CacheError::Blocked451(reason)) => {
             return Err(MediaError::new(
@@ -2882,8 +2936,17 @@ async fn load_media_read_through(
     let (result, _was_waiter) = state
         .inflight_media
         .run(&flight_key, move || async move {
-            // Re-check disk inside leader in case a concurrent write just completed.
+            // Re-check disk inside leader in case a concurrent write just completed,
+            // and self-heal if the cached entry is a raw `iq-session-patch-v1` manifest.
             if let Ok(Some(rec)) = state_ref.cache.get_media_disk_entry(net.as_str(), &id_owned) {
+                if net == NetworkMode::Solana
+                    && let Some(patch_res) =
+                        try_parse_disk_record_patch_manifest(&rec, &id_owned).await
+                {
+                    let patch = patch_res?;
+                    return assemble_patch_media_to_disk(&state_ref, &id_owned, patch, max_bytes)
+                        .await;
+                }
                 return Ok(rec);
             }
 
@@ -2896,9 +2959,48 @@ async fn load_media_read_through(
                     .try_read_verified_staged_media(&id_owned)
                     .await
             {
+                let session_dir = staged.session_dir.clone();
+                if staged.total_chunks > 0 && staged.total_chunks <= MAX_PATCH_MANIFEST_CHUNKS {
+                    let staged_for_patch = staged.clone();
+                    let assembled = tokio::task::spawn_blocking(move || -> Option<String> {
+                        let first = staged_for_patch.read_verified_chunk(0).ok()?;
+                        if !chunk0_may_be_patch_manifest(&first)
+                            || first.len() > MAX_PATCH_MANIFEST_BYTES
+                        {
+                            return None;
+                        }
+                        let mut buf = String::with_capacity(first.len());
+                        buf.push_str(&first);
+                        for i in 1..staged_for_patch.total_chunks {
+                            let chunk = staged_for_patch.read_verified_chunk(i).ok()?;
+                            if buf.len().saturating_add(chunk.len()) > MAX_PATCH_MANIFEST_BYTES {
+                                return None;
+                            }
+                            buf.push_str(&chunk);
+                        }
+                        Some(buf)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if let Some(raw_text) = assembled
+                        && let Some(patch_res) = parse_session_patch_v1(&raw_text, &id_owned)
+                    {
+                        let patch = patch_res?;
+                        let patched = assemble_patch_media_to_disk(
+                            &state_ref,
+                            &id_owned,
+                            patch,
+                            max_bytes,
+                        )
+                        .await?;
+                        let _ = tokio::fs::remove_dir_all(&session_dir).await;
+                        return Ok(patched);
+                    }
+                }
+
                 let cache = Arc::clone(&state_ref.cache);
                 let id_for_disk = id_owned.clone();
-                let session_dir = staged.session_dir.clone();
                 let staged_for_stream = staged.clone();
                 let chunk_read_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let chunk_read_failed_bg = Arc::clone(&chunk_read_failed);
@@ -2926,39 +3028,6 @@ async fn load_media_read_through(
                 if chunk_read_failed.load(Ordering::Relaxed) {
                     state_ref.chain.record_staged_stream_tamper_fallback();
                 } else {
-                    if let Err(ref err) = streamed
-                        && err.status == StatusCode::UNSUPPORTED_MEDIA_TYPE
-                        && staged.total_chunks <= MAX_PATCH_MANIFEST_CHUNKS
-                    {
-                        let assembled = tokio::task::spawn_blocking(move || -> Option<String> {
-                            let mut buf = String::new();
-                            for i in 0..staged.total_chunks {
-                                let chunk = staged.read_verified_chunk(i).ok()?;
-                                if buf.len().saturating_add(chunk.len()) > MAX_PATCH_MANIFEST_BYTES {
-                                    return None;
-                                }
-                                buf.push_str(&chunk);
-                            }
-                            Some(buf)
-                        })
-                        .await
-                        .ok()
-                        .flatten();
-                        if let Some(raw_text) = assembled
-                            && let Some(patch_res) = parse_session_patch_v1(&raw_text, &id_owned)
-                        {
-                            let patch = patch_res?;
-                            let patched = assemble_patch_media_to_disk(
-                                &state_ref,
-                                &id_owned,
-                                patch,
-                                max_bytes,
-                            )
-                            .await?;
-                            let _ = tokio::fs::remove_dir_all(&session_dir).await;
-                            return Ok(patched);
-                        }
-                    }
                     return streamed;
                 }
             }
@@ -2969,6 +3038,60 @@ async fn load_media_read_through(
             if net == NetworkMode::Solana {
                 match state_ref.chain.prepare_solana_media_source(&id_owned).await {
                     ReadOutcome::Found(SolanaMediaSource::Session(sess)) => {
+                        if sess.total_chunks > 0 && sess.total_chunks <= MAX_PATCH_MANIFEST_CHUNKS {
+                            let cache = Arc::clone(&state_ref.cache);
+                            let sess_for_patch = sess.clone();
+                            let assembled = tokio::task::spawn_blocking(move || -> Option<String> {
+                                let first = cache
+                                    .read_session_chunk(
+                                        &sess_for_patch.session_pda,
+                                        &sess_for_patch.writer_pubkey,
+                                        0,
+                                    )
+                                    .ok()??;
+                                if !chunk0_may_be_patch_manifest(&first)
+                                    || first.len() > MAX_PATCH_MANIFEST_BYTES
+                                {
+                                    return None;
+                                }
+                                let mut buf = String::with_capacity(first.len());
+                                buf.push_str(&first);
+                                for i in 1..sess_for_patch.total_chunks {
+                                    let idx = u32::try_from(i).ok()?;
+                                    let chunk = cache
+                                        .read_session_chunk(
+                                            &sess_for_patch.session_pda,
+                                            &sess_for_patch.writer_pubkey,
+                                            idx,
+                                        )
+                                        .ok()??;
+                                    if buf.len().saturating_add(chunk.len())
+                                        > MAX_PATCH_MANIFEST_BYTES
+                                    {
+                                        return None;
+                                    }
+                                    buf.push_str(&chunk);
+                                }
+                                Some(buf)
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            if let Some(raw_text) = assembled
+                                && let Some(patch_res) =
+                                    parse_session_patch_v1(&raw_text, &id_owned)
+                            {
+                                let patch = patch_res?;
+                                return assemble_patch_media_to_disk(
+                                    &state_ref,
+                                    &id_owned,
+                                    patch,
+                                    max_bytes,
+                                )
+                                .await;
+                            }
+                        }
+
                         let cache = Arc::clone(&state_ref.cache);
                         let id_for_disk = id_owned.clone();
                         let sess_for_stream = sess.clone();
@@ -3013,41 +3136,6 @@ async fn load_media_read_through(
                                 format!("stream join: {e}"),
                             )
                         })?;
-                        if let Err(ref err) = streamed
-                            && err.status == StatusCode::UNSUPPORTED_MEDIA_TYPE
-                            && sess.total_chunks <= MAX_PATCH_MANIFEST_CHUNKS
-                        {
-                            let cache = Arc::clone(&state_ref.cache);
-                            let assembled = tokio::task::spawn_blocking(move || -> Option<String> {
-                                let mut buf = String::new();
-                                for i in 0..sess.total_chunks {
-                                    let idx = u32::try_from(i).ok()?;
-                                    let chunk = cache
-                                        .read_session_chunk(&sess.session_pda, &sess.writer_pubkey, idx)
-                                        .ok()??;
-                                    if buf.len().saturating_add(chunk.len()) > MAX_PATCH_MANIFEST_BYTES {
-                                        return None;
-                                    }
-                                    buf.push_str(&chunk);
-                                }
-                                Some(buf)
-                            })
-                            .await
-                            .ok()
-                            .flatten();
-                            if let Some(raw_text) = assembled
-                                && let Some(patch_res) = parse_session_patch_v1(&raw_text, &id_owned)
-                            {
-                                let patch = patch_res?;
-                                return assemble_patch_media_to_disk(
-                                    &state_ref,
-                                    &id_owned,
-                                    patch,
-                                    max_bytes,
-                                )
-                                .await;
-                            }
-                        }
                         return streamed;
                     }
                     ReadOutcome::Found(SolanaMediaSource::InlineOrAssembled(asset)) => {
