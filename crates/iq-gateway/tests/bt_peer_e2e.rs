@@ -1,0 +1,522 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use http_body_util::BodyExt;
+use iq_gateway::bt_peer::{BT_PROTOCOL_HEADER, BtPeerBackend, BtPeerServer, EdgeUpstream};
+use iq_gateway::cache::CacheEntryType;
+use iq_gateway::chain::ChainAsset;
+use iq_gateway::media::stream_media_to_disk;
+use iq_gateway::torrent::{
+    BtLookupResponse, decode_bencode_prefix, encode_bencoded_info_dict, sha1_digest,
+};
+use iq_gateway::{AppState, GatewayConfig, TpuConfig, TpuMode, build_router};
+use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tower::ServiceExt;
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+fn make_sol_sig(seed: u8) -> String {
+    let mut bytes = [seed; 64];
+    for (idx, b) in bytes.iter_mut().enumerate() {
+        *b = seed.wrapping_add(u8::try_from(idx).unwrap_or(0));
+    }
+    bs58::encode(bytes).into_string()
+}
+
+fn percent_encode_raw_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 3);
+    for &b in bytes {
+        out.push_str(&format!("%{b:02x}"));
+    }
+    out
+}
+
+async fn make_test_state(
+    bt_public_addr: Option<String>,
+) -> TestResult<(tempfile::TempDir, Arc<AppState>)> {
+    let tmp = tempfile::tempdir()?;
+    let mut cfg = GatewayConfig::from_env();
+    cfg.cache_dir = tmp.path().join("cache");
+    cfg.staged_chunk_dir = Some(tmp.path().join("staged"));
+    cfg.tpu = TpuConfig {
+        mode: TpuMode::Disabled,
+        ..TpuConfig::default()
+    };
+    cfg.solana_rpc_endpoints = vec!["http://127.0.0.1:9".to_string()];
+    cfg.bt_public_addr = bt_public_addr;
+    let state = AppState::new(cfg).await?;
+    Ok((tmp, state))
+}
+
+fn seed_cached_asset(state: &AppState, sig: &str, data: String, metadata: &str) -> TestResult {
+    let asset = ChainAsset {
+        id: sig.to_string(),
+        chain: "solana".to_string(),
+        data,
+        metadata: metadata.to_string(),
+        signer: None,
+        block_time: Some(1_700_000_000),
+        slot: Some(123_456),
+    };
+    let cache_key = format!("solana:{sig}");
+    let serialized = serde_json::to_vec(&asset)?;
+    state
+        .cache
+        .write_unless_denied(CacheEntryType::Data, sig, &cache_key, &serialized)?;
+    Ok(())
+}
+
+async fn read_bt_frame(stream: &mut TcpStream) -> TestResult<(u8, Vec<u8>)> {
+    loop {
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf).await?;
+        let len = u32::from_be_bytes(len_buf);
+        if len == 0 {
+            continue;
+        }
+        let mut payload = vec![0u8; len as usize];
+        stream.read_exact(&mut payload).await?;
+        let msg_id = payload[0];
+        return Ok((msg_id, payload[1..].to_vec()));
+    }
+}
+
+async fn write_bt_frame(stream: &mut TcpStream, msg_id: u8, body: &[u8]) -> TestResult {
+    let len = u32::try_from(1 + body.len())?;
+    stream.write_all(&len.to_be_bytes()).await?;
+    stream.write_all(&[msg_id]).await?;
+    if !body.is_empty() {
+        stream.write_all(body).await?;
+    }
+    stream.flush().await?;
+    Ok(())
+}
+
+/// Pure BitTorrent TCP client helper:
+/// 1. BEP 3 handshake (with BEP 10 bit)
+/// 2. Reads server BEP 10 extended handshake, Bitfield, Unchoke
+/// 3. Fetches full `info_bytes` via BEP 9 `ut_metadata` and verifies `SHA-1(info_bytes) == info_hash`
+/// 4. Also verifies out-of-range `ut_metadata` piece returns `msg_type == 2` (reject)
+/// 5. Downloads entire payload via BEP 3 `Request`/`Piece` in 16 KiB blocks and verifies every piece SHA-1
+async fn download_over_bt_tcp(
+    peer_addr: SocketAddr,
+    expected_info_hash: [u8; 20],
+) -> TestResult<(Vec<u8>, Vec<u8>)> {
+    let mut stream = TcpStream::connect(peer_addr).await?;
+
+    // Send 68-byte handshake with BEP 10 support bit.
+    let mut hs = [0u8; 68];
+    hs[0..20].copy_from_slice(BT_PROTOCOL_HEADER);
+    hs[25] = 0x10;
+    hs[28..48].copy_from_slice(&expected_info_hash);
+    hs[48..68].copy_from_slice(b"-TEST00-0123456789ab");
+    stream.write_all(&hs).await?;
+    stream.flush().await?;
+
+    // Read server 68-byte handshake.
+    let mut reply_hs = [0u8; 68];
+    stream.read_exact(&mut reply_hs).await?;
+    assert_eq!(&reply_hs[0..20], BT_PROTOCOL_HEADER);
+    assert_ne!(reply_hs[25] & 0x10, 0);
+    assert_eq!(&reply_hs[28..48], &expected_info_hash);
+    assert!(reply_hs[48..68].starts_with(b"-IQ2000-"));
+
+    // Read BEP 10 extended handshake, Bitfield, and Unchoke.
+    let (ext_id, ext_body) = read_bt_frame(&mut stream).await?;
+    assert_eq!(ext_id, 20);
+    assert_eq!(ext_body[0], 0);
+    let (ext_dict, _) = decode_bencode_prefix(&ext_body[1..])
+        .ok_or("invalid BEP 10 extended handshake bencode")?;
+    let server_ut_meta_id = ext_dict
+        .as_dict()
+        .and_then(|d| d.get(b"m".as_slice()))
+        .and_then(|m| m.dict_get_int(b"ut_metadata"))
+        .ok_or("missing m.ut_metadata")?;
+    let metadata_size = usize::try_from(
+        ext_dict
+            .dict_get_int(b"metadata_size")
+            .ok_or("missing metadata_size")?,
+    )?;
+
+    let (bf_id, bf_body) = read_bt_frame(&mut stream).await?;
+    assert_eq!(bf_id, 5);
+    assert!(!bf_body.is_empty());
+
+    let (unchoke_id, _) = read_bt_frame(&mut stream).await?;
+    assert_eq!(unchoke_id, 1);
+
+    // Send our BEP 10 extended handshake advertising our ut_metadata id = 7.
+    let client_ut_meta_id: u8 = 7;
+    let mut client_ext = vec![0u8];
+    client_ext.extend_from_slice(b"d1:md11:ut_metadatai7eee");
+    write_bt_frame(&mut stream, 20, &client_ext).await?;
+
+    // Send Interested (id = 2) to ensure peer handles it cleanly.
+    write_bt_frame(&mut stream, 2, &[]).await?;
+
+    // Fetch all ut_metadata pieces via BEP 9.
+    let meta_piece_count = metadata_size.div_ceil(16_384);
+    let mut info_bytes = Vec::with_capacity(metadata_size);
+    for piece_idx in 0..meta_piece_count {
+        let mut req_payload = vec![u8::try_from(server_ut_meta_id)?];
+        req_payload.extend_from_slice(
+            format!("d8:msg_typei0e5:piecei{piece_idx}ee").as_bytes(),
+        );
+        write_bt_frame(&mut stream, 20, &req_payload).await?;
+
+        let (msg_id, body) = read_bt_frame(&mut stream).await?;
+        assert_eq!(msg_id, 20);
+        assert_eq!(body[0], client_ut_meta_id);
+        let (resp_dict, trailing) =
+            decode_bencode_prefix(&body[1..]).ok_or("invalid ut_metadata response")?;
+        assert_eq!(resp_dict.dict_get_int(b"msg_type"), Some(1));
+        assert_eq!(resp_dict.dict_get_int(b"piece"), Some(i64::try_from(piece_idx)?));
+        assert_eq!(
+            resp_dict.dict_get_int(b"total_size"),
+            Some(i64::try_from(metadata_size)?)
+        );
+        info_bytes.extend_from_slice(trailing);
+    }
+    assert_eq!(info_bytes.len(), metadata_size);
+    assert_eq!(sha1_digest(&info_bytes), expected_info_hash);
+
+    // Verify out-of-range ut_metadata piece returns msg_type = 2 (reject).
+    let mut oob_req = vec![u8::try_from(server_ut_meta_id)?];
+    oob_req.extend_from_slice(
+        format!("d8:msg_typei0e5:piecei{}ee", meta_piece_count + 5).as_bytes(),
+    );
+    write_bt_frame(&mut stream, 20, &oob_req).await?;
+    let (rej_id, rej_body) = read_bt_frame(&mut stream).await?;
+    assert_eq!(rej_id, 20);
+    assert_eq!(rej_body[0], client_ut_meta_id);
+    let (rej_dict, _) = decode_bencode_prefix(&rej_body[1..]).ok_or("invalid reject bencode")?;
+    assert_eq!(rej_dict.dict_get_int(b"msg_type"), Some(2));
+
+    // Parse info_bytes to get length, piece_length, pieces.
+    let (info_dict, _) = decode_bencode_prefix(&info_bytes).ok_or("invalid info dict")?;
+    let total_length = u64::try_from(
+        info_dict
+            .dict_get_int(b"length")
+            .ok_or("missing info.length")?,
+    )?;
+    let piece_length = u64::try_from(
+        info_dict
+            .dict_get_int(b"piece length")
+            .ok_or("missing info.piece length")?,
+    )?;
+    let pieces_hashes = info_dict
+        .dict_get_bytes(b"pieces")
+        .ok_or("missing info.pieces")?;
+
+    let num_pieces = total_length.div_ceil(piece_length);
+    assert_eq!(pieces_hashes.len(), usize::try_from(num_pieces * 20)?);
+
+    // Download every block via BEP 3 Request (id = 6) / Piece (id = 7).
+    let mut downloaded = Vec::with_capacity(usize::try_from(total_length)?);
+    let block_size: u64 = 16_384;
+    for piece_idx in 0..num_pieces {
+        let piece_start = piece_idx * piece_length;
+        let this_piece_len = (total_length - piece_start).min(piece_length);
+        let mut piece_buf = Vec::with_capacity(usize::try_from(this_piece_len)?);
+        let mut begin: u64 = 0;
+        while begin < this_piece_len {
+            let req_len = (this_piece_len - begin).min(block_size);
+            let mut req = [0u8; 12];
+            req[0..4].copy_from_slice(&u32::try_from(piece_idx)?.to_be_bytes());
+            req[4..8].copy_from_slice(&u32::try_from(begin)?.to_be_bytes());
+            req[8..12].copy_from_slice(&u32::try_from(req_len)?.to_be_bytes());
+            write_bt_frame(&mut stream, 6, &req).await?;
+
+            let (msg_id, body) = read_bt_frame(&mut stream).await?;
+            assert_eq!(msg_id, 7);
+            let got_index = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+            let got_begin = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
+            assert_eq!(u64::from(got_index), piece_idx);
+            assert_eq!(u64::from(got_begin), begin);
+            let block = &body[8..];
+            assert_eq!(block.len(), usize::try_from(req_len)?);
+            piece_buf.extend_from_slice(block);
+            begin += req_len;
+        }
+        let expected_piece_sha1 =
+            &pieces_hashes[usize::try_from(piece_idx * 20)?..usize::try_from((piece_idx + 1) * 20)?];
+        assert_eq!(sha1_digest(&piece_buf).as_slice(), expected_piece_sha1);
+        downloaded.extend_from_slice(&piece_buf);
+    }
+
+    assert_eq!(downloaded.len(), usize::try_from(total_length)?);
+    Ok((info_bytes, downloaded))
+}
+
+#[tokio::test]
+async fn universal_torrent_announce_and_local_bt_peer_work_for_raw_media_and_v7_manifest()
+-> TestResult {
+    // 1. Bind a local BitTorrent TCP peer on an ephemeral port first after creating state.
+    let (_tmp, state) = make_test_state(Some("127.0.0.1:16891".to_string())).await?;
+
+    // Seed a raw media inscription (NEVER had a Forever Magnet v7 manifest).
+    let raw_media_sig = make_sol_sig(101);
+    let mut raw_mp4_bytes = vec![0u8; 40_000];
+    for (idx, b) in raw_mp4_bytes.iter_mut().enumerate() {
+        *b = (idx.wrapping_mul(37) ^ (idx >> 2)) as u8;
+    }
+    let data_url = format!("data:video/mp4;base64,{}", BASE64_STD.encode(&raw_mp4_bytes));
+    seed_cached_asset(
+        &state,
+        &raw_media_sig,
+        data_url,
+        r#"{"title":"GameCube Startup Screen"}"#,
+    )?;
+
+    // Seed a Forever Magnet v7 manifest pointing to a separate sourceSig cached on disk.
+    let v7_manifest_sig = make_sol_sig(102);
+    let v7_source_sig = make_sol_sig(103);
+    let mut v7_payload = vec![0u8; 50_000];
+    for (idx, b) in v7_payload.iter_mut().enumerate() {
+        *b = (idx.wrapping_mul(19).wrapping_add(7)) as u8;
+    }
+    let v7_source_data_url = format!(
+        "data:application/octet-stream;base64,{}",
+        BASE64_STD.encode(&v7_payload)
+    );
+    stream_media_to_disk(
+        &state.cache,
+        "solana",
+        &v7_source_sig,
+        &v7_source_data_url,
+        10 * 1024 * 1024,
+    )
+    .map_err(|e| e.message)?;
+
+    let v7_piece_len: u64 = 16_384;
+    let mut v7_pieces = Vec::new();
+    for chunk in v7_payload.chunks(16_384) {
+        v7_pieces.extend_from_slice(&sha1_digest(chunk));
+    }
+    let v7_info_bytes = encode_bencoded_info_dict(
+        v7_payload.len() as u64,
+        "TempleOS.ISO",
+        v7_piece_len,
+        &v7_pieces,
+    );
+    let v7_info_hash = sha1_digest(&v7_info_bytes);
+    let v7_info_hash_hex = hex::encode(v7_info_hash);
+    let v7_manifest = json!({
+        "version": 7,
+        "name": "TempleOS.ISO",
+        "bytes": v7_payload.len(),
+        "sourceSig": v7_source_sig,
+        "torrent": {
+            "info_hash": v7_info_hash_hex,
+            "piece_length": v7_piece_len,
+            "pieces": BASE64_STD.encode(&v7_pieces),
+        }
+    });
+    seed_cached_asset(
+        &state,
+        &v7_manifest_sig,
+        BASE64_STD.encode(serde_json::to_vec(&v7_manifest)?),
+        r#"{"filename":"forever-magnet-manifest.json"}"#,
+    )?;
+
+    let app = build_router(Arc::clone(&state));
+
+    // Request universal /torrent/<raw_media_sig>.torrent -> must synthesize BEP 19 + announce!
+    let res_raw = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/torrent/{raw_media_sig}.torrent"))
+                .header(header::HOST, "127.0.0.1:18792")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(res_raw.status(), StatusCode::OK);
+    let raw_info_hash_hex = res_raw
+        .headers()
+        .get("x-iq-infohash")
+        .and_then(|v| v.to_str().ok())
+        .ok_or("missing x-iq-infohash")?
+        .to_string();
+    assert_eq!(
+        res_raw
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok()),
+        Some("attachment; filename=\"GameCube Startup Screen.mp4.torrent\"")
+    );
+    let raw_torrent_body = res_raw.into_body().collect().await?.to_bytes();
+    let (raw_torrent_dict, _) =
+        decode_bencode_prefix(&raw_torrent_body).ok_or("invalid .torrent bencode")?;
+    assert_eq!(
+        raw_torrent_dict.dict_get_bytes(b"announce"),
+        Some(format!("http://127.0.0.1:18792/announce/{raw_media_sig}").as_bytes())
+    );
+
+    let raw_info_hash: [u8; 20] = hex::decode(&raw_info_hash_hex)?.try_into().map_err(|_| "len")?;
+
+    // Verify GET /announce/{sig} with raw binary percent-encoded info_hash.
+    let encoded_hash = percent_encode_raw_bytes(&raw_info_hash);
+    let res_ann = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/announce/{raw_media_sig}?info_hash={encoded_hash}&peer_id=-TEST00-123456789012&port=6881&compact=1"
+                ))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(res_ann.status(), StatusCode::OK);
+    let ann_body = res_ann.into_body().collect().await?.to_bytes();
+    let (ann_dict, _) = decode_bencode_prefix(&ann_body).ok_or("invalid announce bencode")?;
+    assert_eq!(ann_dict.dict_get_int(b"complete"), Some(1));
+    assert_eq!(ann_dict.dict_get_int(b"interval"), Some(1800));
+    let compact_peers = ann_dict.dict_get_bytes(b"peers").ok_or("missing peers")?;
+    assert_eq!(compact_peers.len(), 6);
+    assert_eq!(&compact_peers[0..4], &[127, 0, 0, 1]);
+    assert_eq!(u16::from_be_bytes([compact_peers[4], compact_peers[5]]), 16891);
+
+    // Mismatched info_hash returns bencoded tracker failure reason.
+    let wrong_hash = percent_encode_raw_bytes(&[0xaa; 20]);
+    let res_mismatch = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/announce/{raw_media_sig}?info_hash={wrong_hash}"))
+                .body(Body::empty())?,
+        )
+        .await?;
+    let mismatch_body = res_mismatch.into_body().collect().await?.to_bytes();
+    let (mismatch_dict, _) = decode_bencode_prefix(&mismatch_body).ok_or("invalid failure bencode")?;
+    assert!(mismatch_dict.dict_get_bytes(b"failure reason").is_some());
+
+    // Register v7 manifest via /announce/{v7_manifest_sig} directly (without even calling /torrent first!).
+    let v7_encoded_hash = percent_encode_raw_bytes(&v7_info_hash);
+    let res_v7_ann = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/announce/{v7_manifest_sig}?info_hash={v7_encoded_hash}"))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(res_v7_ann.status(), StatusCode::OK);
+    let v7_ann_body = res_v7_ann.into_body().collect().await?.to_bytes();
+    let (v7_ann_dict, _) = decode_bencode_prefix(&v7_ann_body).ok_or("invalid v7 announce")?;
+    assert_eq!(v7_ann_dict.dict_get_int(b"complete"), Some(1));
+
+    // Verify GET /bt/lookup/{info_hash_hex}.
+    let res_lookup = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/bt/lookup/{v7_info_hash_hex}"))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(res_lookup.status(), StatusCode::OK);
+    let lookup_body = res_lookup.into_body().collect().await?.to_bytes();
+    let lookup: BtLookupResponse = serde_json::from_slice(&lookup_body)?;
+    assert_eq!(lookup.name, "TempleOS.ISO");
+    assert_eq!(lookup.source_sig, v7_source_sig);
+    assert_eq!(lookup.length, v7_payload.len() as u64);
+
+    // Start local BitTorrent TCP peer server and download BOTH torrents end-to-end!
+    let bt_server = BtPeerServer::bind(
+        "127.0.0.1:0",
+        BtPeerBackend::Local {
+            state: Arc::clone(&state),
+            upstream: None,
+        },
+    )
+    .await?;
+    let bt_addr = bt_server.local_addr()?;
+    let shutdown = Arc::new(tokio::sync::Notify::new());
+    let shutdown_bg = Arc::clone(&shutdown);
+    let server_task = tokio::spawn(async move {
+        bt_server.serve(shutdown_bg.notified()).await;
+    });
+
+    let (_, downloaded_raw) = download_over_bt_tcp(bt_addr, raw_info_hash).await?;
+    assert_eq!(downloaded_raw, raw_mp4_bytes);
+
+    let (got_v7_info, downloaded_v7) = download_over_bt_tcp(bt_addr, v7_info_hash).await?;
+    assert_eq!(got_v7_info, v7_info_bytes);
+    assert_eq!(downloaded_v7, v7_payload);
+
+    shutdown.notify_waiters();
+    let _ = server_task.await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn edge_mode_bt_peer_serves_metadata_and_blocks_via_upstream_http_206() -> TestResult {
+    let (_tmp, state) = make_test_state(None).await?;
+    let media_sig = make_sol_sig(205);
+    let mut payload = vec![0u8; 48_000];
+    for (idx, b) in payload.iter_mut().enumerate() {
+        *b = (idx.wrapping_mul(53).wrapping_add(11)) as u8;
+    }
+    let data_url = format!(
+        "data:application/octet-stream;base64,{}",
+        BASE64_STD.encode(&payload)
+    );
+    seed_cached_asset(&state, &media_sig, data_url, r#"{"filename":"model.gguf"}"#)?;
+
+    // Start real local HTTP gateway server acting as the upstream gateway.
+    let http_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let http_addr = http_listener.local_addr()?;
+    let app = build_router(Arc::clone(&state));
+    let http_shutdown = Arc::new(tokio::sync::Notify::new());
+    let http_shutdown_bg = Arc::clone(&http_shutdown);
+    let http_task = tokio::spawn(async move {
+        let _ = axum::serve(http_listener, app)
+            .with_graceful_shutdown(async move {
+                http_shutdown_bg.notified().await;
+            })
+            .await;
+    });
+
+    // Warm the upstream gateway's BtRegistry by requesting /torrent/{sig}.torrent over HTTP.
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(format!("http://{http_addr}/torrent/{media_sig}.torrent"))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let info_hash_hex = resp
+        .headers()
+        .get("x-iq-infohash")
+        .and_then(|v| v.to_str().ok())
+        .ok_or("missing x-iq-infohash")?
+        .to_string();
+    let info_hash: [u8; 20] = hex::decode(&info_hash_hex)?.try_into().map_err(|_| "len")?;
+
+    // Start a ZERO-DISK edge BitTorrent TCP peer pointing ONLY at the upstream HTTP gateway!
+    let upstream = EdgeUpstream::new(format!("http://{http_addr}"))?;
+    let edge_server = BtPeerServer::bind("127.0.0.1:0", BtPeerBackend::Edge(upstream)).await?;
+    let edge_addr = edge_server.local_addr()?;
+    let edge_shutdown = Arc::new(tokio::sync::Notify::new());
+    let edge_shutdown_bg = Arc::clone(&edge_shutdown);
+    let edge_task = tokio::spawn(async move {
+        edge_server.serve(edge_shutdown_bg.notified()).await;
+    });
+
+    // Download 100% over BitTorrent TCP from the zero-disk edge peer!
+    let (_, downloaded) = download_over_bt_tcp(edge_addr, info_hash).await?;
+    assert_eq!(downloaded, payload);
+
+    edge_shutdown.notify_waiters();
+    http_shutdown.notify_waiters();
+    let _ = edge_task.await;
+    let _ = http_task.await;
+    Ok(())
+}

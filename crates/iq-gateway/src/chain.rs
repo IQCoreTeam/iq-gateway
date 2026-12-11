@@ -230,6 +230,13 @@ pub struct VerifiedSessionMedia {
     pub total_chunks: usize,
 }
 
+/// Lightweight summary of a Solana inscription header transaction (1 RPC call, zero session chunk reads).
+#[derive(Debug, Clone)]
+pub struct SolanaHeaderPeek {
+    pub is_large_session: bool,
+    pub metadata: Option<String>,
+}
+
 pub enum SolanaMediaSource {
     Session(VerifiedSessionMedia),
     InlineOrAssembled(ChainAsset),
@@ -529,6 +536,48 @@ impl ChainClient {
         } else {
             self.read_solana_asset(id, slot_hint).await
         }
+    }
+
+    /// Peeks a single Solana header transaction to determine if it is a large multi-chunk
+    /// session_pda inscription (> `max_small_chunks`) and returns any cleaned JSON metadata.
+    pub async fn peek_solana_tx_header_summary(
+        &self,
+        sig: &str,
+        max_small_chunks: usize,
+    ) -> ReadOutcome<SolanaHeaderPeek> {
+        let header = match self.fetch_solana_tx_header(sig).await {
+            ReadOutcome::Found(h) => h,
+            ReadOutcome::PermanentMiss => return ReadOutcome::PermanentMiss,
+            ReadOutcome::TransientError(e) => return ReadOutcome::TransientError(e),
+        };
+        if let Some(ci) = header.code_in {
+            let is_session = is_valid_solana_pubkey(&ci.decoded.on_chain_path);
+            let is_large_session = is_session
+                && ci
+                    .decoded
+                    .parse_total_chunks()
+                    .is_none_or(|n| n > max_small_chunks);
+            let (_inline, cleaned_meta) = ci.decoded.extract_inline_payload();
+            let metadata = if cleaned_meta.is_empty() {
+                None
+            } else {
+                Some(cleaned_meta)
+            };
+            return ReadOutcome::Found(SolanaHeaderPeek {
+                is_large_session,
+                metadata,
+            });
+        }
+        let (_data, legacy_meta) = extract_legacy_solana_tx_payload(&header.tx);
+        let metadata = if legacy_meta.is_empty() {
+            None
+        } else {
+            Some(legacy_meta)
+        };
+        ReadOutcome::Found(SolanaHeaderPeek {
+            is_large_session: false,
+            metadata,
+        })
     }
 
     /// Reads only the single `code_in` header transaction to return cleaned JSON metadata
