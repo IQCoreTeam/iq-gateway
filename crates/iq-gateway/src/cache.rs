@@ -164,6 +164,8 @@ pub struct MediaDiskMeta {
     pub mime: String,
     pub byte_length: u64,
     pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -172,6 +174,7 @@ pub struct MediaDiskRecord {
     pub mime: String,
     pub byte_length: u64,
     pub sha256: String,
+    pub filename: Option<String>,
 }
 
 pub struct MediaWriteTarget {
@@ -1062,6 +1065,7 @@ impl CacheStore {
             mime: meta.mime.clone(),
             byte_length: meta.byte_length,
             sha256: meta.sha256.clone(),
+            filename: meta.filename.clone(),
         })
     }
 
@@ -1132,6 +1136,7 @@ impl CacheStore {
             mime: meta.mime,
             byte_length: meta.byte_length,
             sha256: meta.sha256.to_ascii_lowercase(),
+            filename: meta.filename,
         }))
     }
 

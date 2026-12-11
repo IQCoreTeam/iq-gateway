@@ -26,7 +26,7 @@ use crate::cache::{
 };
 use crate::chain::{
     ChainAsset, ChainClient, NotifyVerification, SolanaMediaSource, decode_asset_bytes,
-    decode_asset_bytes_with_metadata,
+    decode_asset_bytes_with_metadata, is_iqgit_blob_metadata,
 };
 use crate::config::{
     GatewayConfig, MAX_NOTIFY_BODY_BYTES_HTTP, NetworkMode, is_valid_evm_address,
@@ -35,8 +35,10 @@ use crate::config::{
 };
 use crate::inflight::InflightFetches;
 use crate::media::{
-    MediaError, MediaPrewarmQueue, PrewarmEnqueue, decode_inline_data_url, media_prewarm_src,
-    stream_media_chunks_to_disk, stream_media_to_disk,
+    IqSessionPatchV1, MAX_PATCH_MANIFEST_BYTES, MAX_PATCH_MANIFEST_CHUNKS, MediaError,
+    MediaPrewarmQueue, PrewarmEnqueue, decode_inline_data_url, media_prewarm_src,
+    parse_session_patch_v1, stream_media_chunks_to_disk, stream_media_chunks_to_disk_verified,
+    stream_media_to_disk,
 };
 use crate::metrics::{GatewayMetrics, server_timing_middleware};
 use crate::site::{
@@ -143,6 +145,7 @@ impl AppState {
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     let metrics_for_mw = Arc::clone(&state.metrics);
+    let state_for_host_mw = Arc::clone(&state);
 
     Router::new()
         .route("/", get(home_handler))
@@ -155,6 +158,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/metrics", get(metrics_handler))
         .route("/.well-known", get(well_known_root_handler))
         .route("/.well-known/{*path}", get(well_known_path_handler))
+        .route("/sns/{name}/pointer", get(sns_pointer_handler))
         .route("/data/{id}", get(data_handler))
         .route("/meta/{id}", get(meta_handler))
         .route("/media/{id}", get(media_handler))
@@ -201,11 +205,181 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(admin_blockzilla_backfill_status_handler),
         )
         .with_state(state)
+        .layer(middleware::from_fn_with_state(
+            state_for_host_mw,
+            host_site_routing_middleware,
+        ))
         .layer(middleware::from_fn(cors_preserving_site_policy))
         .layer(middleware::from_fn_with_state(
             metrics_for_mw,
             server_timing_middleware,
         ))
+}
+
+/// Extracts `<name>` from `<name>.sol.site` or `<name>.solanainternet.com`
+/// (excluding apex/gateway labels `gateway` and `www` on `.solanainternet.com`).
+pub fn extract_sns_host_label(raw_host: Option<&str>) -> Option<String> {
+    let normalized = normalize_host_header(raw_host)?;
+    let host_only = normalized.split(':').next().unwrap_or(&normalized);
+    let (label, is_solanainternet) = if let Some(prefix) = host_only.strip_suffix(".sol.site") {
+        (prefix, false)
+    } else if let Some(prefix) = host_only.strip_suffix(".solanainternet.com") {
+        (prefix, true)
+    } else {
+        return None;
+    };
+    if label.is_empty()
+        || label.len() > 63
+        || label.contains('.')
+        || label.starts_with('-')
+        || label.ends_with('-')
+        || !label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return None;
+    }
+    if is_solanainternet && (label == "gateway" || label == "www") {
+        return None;
+    }
+    Some(label.to_string())
+}
+
+fn parse_query_map(uri: &Uri) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Some(query) = uri.query() else {
+        return map;
+    };
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if !k.is_empty() {
+            map.insert(k.to_string(), v.to_string());
+        }
+    }
+    map
+}
+
+async fn resolve_sns_pointer_cached(
+    state: &AppState,
+    raw_name: &str,
+) -> Result<String, (StatusCode, String)> {
+    let label = raw_name
+        .trim()
+        .to_ascii_lowercase()
+        .strip_suffix(".sol")
+        .unwrap_or(&raw_name.trim().to_ascii_lowercase())
+        .to_string();
+    if label.is_empty()
+        || label.len() > 63
+        || label.contains('.')
+        || label.starts_with('-')
+        || label.ends_with('-')
+        || !label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err((StatusCode::BAD_REQUEST, "invalid SNS domain label".to_string()));
+    }
+
+    let cache_key = format!("solana:sns:txt:{label}");
+    if let Ok(Some(cached)) = state.cache.get_blob(CacheEntryType::Sns, &label, &cache_key) {
+        match cached {
+            ReadOutcome::Found(bytes) => {
+                if let Ok(sig) = String::from_utf8(bytes)
+                    && is_valid_solana_signature(&sig)
+                {
+                    return Ok(sig);
+                }
+            }
+            ReadOutcome::PermanentMiss => {
+                return Err((StatusCode::NOT_FOUND, format!("SNS TXT pointer not found for {label}.sol")));
+            }
+            ReadOutcome::TransientError(_) => {}
+        }
+    }
+
+    match state.chain.resolve_sns_txt_tree_sig(&label).await {
+        ReadOutcome::Found(sig) => {
+            let _ = state.cache.write_unless_denied(
+                CacheEntryType::Sns,
+                &label,
+                &cache_key,
+                sig.as_bytes(),
+            );
+            Ok(sig)
+        }
+        ReadOutcome::PermanentMiss => {
+            state.cache.record_permanent_miss(CacheEntryType::Sns, &cache_key);
+            Err((
+                StatusCode::NOT_FOUND,
+                format!("SNS TXT pointer not found for {label}.sol"),
+            ))
+        }
+        ReadOutcome::TransientError(err) => {
+            Err((StatusCode::BAD_GATEWAY, format!("upstream rpc error: {err}")))
+        }
+    }
+}
+
+async fn sns_pointer_handler(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+) -> Response {
+    let label = name
+        .trim()
+        .to_ascii_lowercase()
+        .strip_suffix(".sol")
+        .unwrap_or(&name.trim().to_ascii_lowercase())
+        .to_string();
+    match resolve_sns_pointer_cached(&state, &label).await {
+        Ok(sig) => {
+            let mut res = (
+                StatusCode::OK,
+                Json(json!({
+                    "domain": format!("{label}.sol"),
+                    "txt": sig,
+                    "treeSig": sig,
+                })),
+            )
+                .into_response();
+            insert_header(res.headers_mut(), "cache-control", "public, max-age=300");
+            res
+        }
+        Err((status, msg)) => json_error(status, msg),
+    }
+}
+
+async fn host_site_routing_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let method = req.method().clone();
+    if method != Method::GET && method != Method::HEAD {
+        return next.run(req).await;
+    }
+    let Some(label) = extract_sns_host_label(
+        req.headers().get(header::HOST).and_then(|v| v.to_str().ok()),
+    ) else {
+        return next.run(req).await;
+    };
+    let path = req.uri().path().to_string();
+    if is_well_known_path(&path) {
+        return next.run(req).await;
+    }
+    if !is_safe_site_path(&path) {
+        return json_error(StatusCode::BAD_REQUEST, "unsafe site path");
+    }
+    let tree_sig = match resolve_sns_pointer_cached(&state, &label).await {
+        Ok(sig) => sig,
+        Err((status, msg)) => return json_error(status, msg),
+    };
+    let query = parse_query_map(req.uri());
+    let raw_path = path.trim_start_matches('/');
+    serve_site_request(&state, &method, req.headers(), &tree_sig, raw_path, &query).await
 }
 
 async fn cors_preserving_site_policy(req: Request, next: Next) -> Response {
@@ -1267,16 +1441,22 @@ async fn serve_site_request(
     };
 
     // Per-file SHA-256 verification -> HTTP 422 Unprocessable Entity on mismatch!
-    if let Some(ref expected_sha) = target_entry.sha256
-        && !verify_sha256(&bytes, expected_sha)
-    {
-        let mut res = json_error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            format!("sha256 integrity mismatch for {serve_path}"),
-        );
-        insert_header(res.headers_mut(), "x-iq-verified", "false");
-        insert_header(res.headers_mut(), "cache-control", "no-store");
-        return res;
+    // IQ Git Pages trees store `hash = sha256(raw_stored_blob_utf8)` for `iqgit-blob:` entries,
+    // while standard manifests store `sha256(decoded_bytes)`. Accept either ONLY when metadata
+    // marks an `iqgit-blob:` entry; fail closed on any real tampering.
+    if let Some(ref expected_sha) = target_entry.sha256 {
+        let hash_matches = verify_sha256(&bytes, expected_sha)
+            || (is_iqgit_blob_metadata(&file_asset.metadata)
+                && verify_sha256(file_asset.data.as_bytes(), expected_sha));
+        if !hash_matches {
+            let mut res = json_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("sha256 integrity mismatch for {serve_path}"),
+            );
+            insert_header(res.headers_mut(), "x-iq-verified", "false");
+            insert_header(res.headers_mut(), "cache-control", "no-store");
+            return res;
+        }
     }
 
     let mime = mime_type_for_path(&serve_path);
@@ -2553,6 +2733,121 @@ async fn admin_blockzilla_backfill_status_handler(
 
 // ---- Stream-to-Disk Media (`GET /media/{id}`), Pre-Warm, Dedup (`GET /dedup/{sha256}`), and In-Process TPU ----
 
+async fn assemble_patch_media_to_disk(
+    state: &Arc<AppState>,
+    patch_sig: &str,
+    patch: IqSessionPatchV1,
+    max_bytes: usize,
+) -> Result<MediaDiskRecord, MediaError> {
+    // 1. Fast path: read base session from verified NVMe staged chunks + selective RPC fallback,
+    //    overlaying `patch.patches` onto missing/unlanded indices (ignoring rejectedUnlanded for
+    //    patched indices) and requiring all 0..total_chunks to be present.
+    if let Some(staged) = state
+        .chain
+        .try_read_verified_staged_media_with_patches(
+            &patch.base_sig,
+            Some(&patch.patches),
+            Some(patch.total_chunks),
+        )
+        .await
+    {
+        let cache = Arc::clone(&state.cache);
+        let id_for_disk = patch_sig.to_string();
+        let expected_sha = patch.sha256.clone();
+        let mime_override = patch.mime.clone();
+        let filename = patch.filename.clone();
+        let chunk_read_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let chunk_read_failed_bg = Arc::clone(&chunk_read_failed);
+        let streamed = tokio::task::spawn_blocking(move || {
+            stream_media_chunks_to_disk_verified(
+                &cache,
+                NetworkMode::Solana.as_str(),
+                &id_for_disk,
+                (0..staged.total_chunks).map(|i| {
+                    staged.read_verified_chunk(i).inspect_err(|_| {
+                        chunk_read_failed_bg.store(true, Ordering::Relaxed);
+                    })
+                }),
+                max_bytes,
+                Some(&expected_sha),
+                mime_override.as_deref(),
+                filename,
+            )
+        })
+        .await
+        .map_err(|e| {
+            MediaError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("stream join: {e}"))
+        })?;
+        if streamed.is_ok() || !chunk_read_failed.load(Ordering::Relaxed) {
+            return streamed;
+        }
+        state.chain.record_staged_stream_tamper_fallback();
+    }
+
+    // 2. Fallback: assemble base session from SQLite `session_chunks` / RPC + `patch.patches`.
+    let sess = match state
+        .chain
+        .prepare_solana_patched_media_source(&patch.base_sig, &patch.patches, patch.total_chunks)
+        .await
+    {
+        ReadOutcome::Found(s) => s,
+        ReadOutcome::PermanentMiss => {
+            return Err(MediaError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "base session incomplete or not found for iq-session-patch-v1",
+            ));
+        }
+        ReadOutcome::TransientError(err) => {
+            return Err(MediaError::new(
+                StatusCode::BAD_GATEWAY,
+                format!("could not read base session: {err}"),
+            ));
+        }
+    };
+
+    let cache = Arc::clone(&state.cache);
+    let id_for_disk = patch_sig.to_string();
+    let expected_sha = patch.sha256;
+    let mime_override = patch.mime;
+    let filename = patch.filename;
+    let patch_map = patch.patches;
+    tokio::task::spawn_blocking(move || {
+        stream_media_chunks_to_disk_verified(
+            &cache,
+            NetworkMode::Solana.as_str(),
+            &id_for_disk,
+            (0..sess.total_chunks).map(|i| {
+                if let Some(patched) = patch_map.get(&i) {
+                    return Ok(patched.clone());
+                }
+                let idx = u32::try_from(i).map_err(|_| {
+                    MediaError::new(StatusCode::BAD_GATEWAY, "session chunk index overflow")
+                })?;
+                cache
+                    .read_session_chunk(&sess.session_pda, &sess.writer_pubkey, idx)
+                    .map_err(|e| {
+                        MediaError::new(
+                            StatusCode::BAD_GATEWAY,
+                            format!("read session chunk: {e}"),
+                        )
+                    })?
+                    .ok_or_else(|| {
+                        MediaError::new(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            format!("missing base session chunk {i}"),
+                        )
+                    })
+            }),
+            max_bytes,
+            Some(&expected_sha),
+            mime_override.as_deref(),
+            filename,
+        )
+    })
+    .await
+    .map_err(|e| MediaError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("stream join: {e}")))?
+}
+
 async fn load_media_read_through(
     state: &Arc<AppState>,
     net: NetworkMode,
@@ -2604,6 +2899,7 @@ async fn load_media_read_through(
                 let cache = Arc::clone(&state_ref.cache);
                 let id_for_disk = id_owned.clone();
                 let session_dir = staged.session_dir.clone();
+                let staged_for_stream = staged.clone();
                 let chunk_read_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let chunk_read_failed_bg = Arc::clone(&chunk_read_failed);
                 let streamed = tokio::task::spawn_blocking(move || {
@@ -2611,8 +2907,8 @@ async fn load_media_read_through(
                         &cache,
                         net.as_str(),
                         &id_for_disk,
-                        (0..staged.total_chunks).map(|i| {
-                            staged.read_verified_chunk(i).inspect_err(|_| {
+                        (0..staged_for_stream.total_chunks).map(|i| {
+                            staged_for_stream.read_verified_chunk(i).inspect_err(|_| {
                                 chunk_read_failed_bg.store(true, Ordering::Relaxed);
                             })
                         }),
@@ -2630,6 +2926,39 @@ async fn load_media_read_through(
                 if chunk_read_failed.load(Ordering::Relaxed) {
                     state_ref.chain.record_staged_stream_tamper_fallback();
                 } else {
+                    if let Err(ref err) = streamed
+                        && err.status == StatusCode::UNSUPPORTED_MEDIA_TYPE
+                        && staged.total_chunks <= MAX_PATCH_MANIFEST_CHUNKS
+                    {
+                        let assembled = tokio::task::spawn_blocking(move || -> Option<String> {
+                            let mut buf = String::new();
+                            for i in 0..staged.total_chunks {
+                                let chunk = staged.read_verified_chunk(i).ok()?;
+                                if buf.len().saturating_add(chunk.len()) > MAX_PATCH_MANIFEST_BYTES {
+                                    return None;
+                                }
+                                buf.push_str(&chunk);
+                            }
+                            Some(buf)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        if let Some(raw_text) = assembled
+                            && let Some(patch_res) = parse_session_patch_v1(&raw_text, &id_owned)
+                        {
+                            let patch = patch_res?;
+                            let patched = assemble_patch_media_to_disk(
+                                &state_ref,
+                                &id_owned,
+                                patch,
+                                max_bytes,
+                            )
+                            .await?;
+                            let _ = tokio::fs::remove_dir_all(&session_dir).await;
+                            return Ok(patched);
+                        }
+                    }
                     return streamed;
                 }
             }
@@ -2642,12 +2971,13 @@ async fn load_media_read_through(
                     ReadOutcome::Found(SolanaMediaSource::Session(sess)) => {
                         let cache = Arc::clone(&state_ref.cache);
                         let id_for_disk = id_owned.clone();
-                        return tokio::task::spawn_blocking(move || {
+                        let sess_for_stream = sess.clone();
+                        let streamed = tokio::task::spawn_blocking(move || {
                             stream_media_chunks_to_disk(
                                 &cache,
                                 net.as_str(),
                                 &id_for_disk,
-                                (0..sess.total_chunks).map(|i| {
+                                (0..sess_for_stream.total_chunks).map(|i| {
                                     let idx = u32::try_from(i).map_err(|_| {
                                         MediaError::new(
                                             StatusCode::BAD_GATEWAY,
@@ -2655,7 +2985,11 @@ async fn load_media_read_through(
                                         )
                                     })?;
                                     cache
-                                        .read_session_chunk(&sess.session_pda, &sess.writer_pubkey, idx)
+                                        .read_session_chunk(
+                                            &sess_for_stream.session_pda,
+                                            &sess_for_stream.writer_pubkey,
+                                            idx,
+                                        )
                                         .map_err(|e| {
                                             MediaError::new(
                                                 StatusCode::BAD_GATEWAY,
@@ -2679,8 +3013,54 @@ async fn load_media_read_through(
                                 format!("stream join: {e}"),
                             )
                         })?;
+                        if let Err(ref err) = streamed
+                            && err.status == StatusCode::UNSUPPORTED_MEDIA_TYPE
+                            && sess.total_chunks <= MAX_PATCH_MANIFEST_CHUNKS
+                        {
+                            let cache = Arc::clone(&state_ref.cache);
+                            let assembled = tokio::task::spawn_blocking(move || -> Option<String> {
+                                let mut buf = String::new();
+                                for i in 0..sess.total_chunks {
+                                    let idx = u32::try_from(i).ok()?;
+                                    let chunk = cache
+                                        .read_session_chunk(&sess.session_pda, &sess.writer_pubkey, idx)
+                                        .ok()??;
+                                    if buf.len().saturating_add(chunk.len()) > MAX_PATCH_MANIFEST_BYTES {
+                                        return None;
+                                    }
+                                    buf.push_str(&chunk);
+                                }
+                                Some(buf)
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            if let Some(raw_text) = assembled
+                                && let Some(patch_res) = parse_session_patch_v1(&raw_text, &id_owned)
+                            {
+                                let patch = patch_res?;
+                                return assemble_patch_media_to_disk(
+                                    &state_ref,
+                                    &id_owned,
+                                    patch,
+                                    max_bytes,
+                                )
+                                .await;
+                            }
+                        }
+                        return streamed;
                     }
                     ReadOutcome::Found(SolanaMediaSource::InlineOrAssembled(asset)) => {
+                        if let Some(patch_res) = parse_session_patch_v1(&asset.data, &id_owned) {
+                            let patch = patch_res?;
+                            return assemble_patch_media_to_disk(
+                                &state_ref,
+                                &id_owned,
+                                patch,
+                                max_bytes,
+                            )
+                            .await;
+                        }
                         let cache = Arc::clone(&state_ref.cache);
                         let id_for_disk = id_owned.clone();
                         return tokio::task::spawn_blocking(move || {
