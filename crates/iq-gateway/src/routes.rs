@@ -26,6 +26,7 @@ use crate::cache::{
 };
 use crate::chain::{
     ChainAsset, ChainClient, NotifyVerification, SolanaMediaSource, decode_asset_bytes,
+    decode_asset_bytes_with_metadata,
 };
 use crate::config::{
     GatewayConfig, MAX_NOTIFY_BODY_BYTES_HTTP, NetworkMode, is_valid_evm_address,
@@ -1255,7 +1256,14 @@ async fn serve_site_request(
         Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
     };
 
-    let bytes = decode_asset_bytes(&file_asset.data);
+    let bytes = match decode_asset_bytes_with_metadata(&file_asset.data, Some(&file_asset.metadata)) {
+        Ok(b) => b,
+        Err(msg) => {
+            let mut res = json_error(StatusCode::UNPROCESSABLE_ENTITY, msg);
+            insert_header(res.headers_mut(), "cache-control", "no-store");
+            return res;
+        }
+    };
 
     // Per-file SHA-256 verification -> HTTP 422 Unprocessable Entity on mismatch!
     if let Some(ref expected_sha) = target_entry.sha256
@@ -1421,7 +1429,10 @@ async fn load_site_policy(
         Ok(ReadOutcome::Found(a)) => a,
         _ => return None,
     };
-    let raw = decode_asset_bytes(&asset.data);
+    let raw = match decode_asset_bytes_with_metadata(&asset.data, Some(&asset.metadata)) {
+        Ok(b) => b,
+        Err(_) => return None,
+    };
     parse_site_policy(&raw)
 }
 
@@ -1574,7 +1585,8 @@ async fn load_site_manifest(
         Err(err) => return Err((StatusCode::INTERNAL_SERVER_ERROR, err.to_string())),
     };
 
-    let bytes = decode_asset_bytes(&asset.data);
+    let bytes = decode_asset_bytes_with_metadata(&asset.data, Some(&asset.metadata))
+        .map_err(|msg| (StatusCode::UNPROCESSABLE_ENTITY, msg.to_string()))?;
     let raw_json: Value = serde_json::from_slice(&bytes)
         .map_err(|_| (StatusCode::UNPROCESSABLE_ENTITY, "manifest is not valid JSON".to_string()))?;
     let manifest = parse_manifest(&raw_json)

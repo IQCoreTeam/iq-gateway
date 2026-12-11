@@ -2283,6 +2283,43 @@ fn extract_spl_token_balance_u128(token_res: &Value) -> u128 {
     total
 }
 
+/// Returns true when Code-In metadata marks an IQ Git Pages base64 blob
+/// (`{"filename":"iqgit-blob:...","filetype":"application/octet-stream"}`).
+pub fn is_iqgit_blob_metadata(metadata: &str) -> bool {
+    if metadata.trim().is_empty() {
+        return false;
+    }
+    let Ok(parsed) = serde_json::from_str::<Value>(metadata) else {
+        return false;
+    };
+    let Some(obj) = parsed.as_object() else {
+        return false;
+    };
+    let is_octet = obj
+        .get("filetype")
+        .and_then(Value::as_str)
+        .is_some_and(|ft| ft == "application/octet-stream");
+    let has_prefix = obj
+        .get("filename")
+        .and_then(Value::as_str)
+        .is_some_and(|name| name.starts_with("iqgit-blob:"));
+    is_octet && has_prefix
+}
+
+/// Decodes asset data string into raw bytes, unwrapping IQ Git Pages `iqgit-blob:` base64 payloads
+/// when marked by metadata, or `base64`, `z85`, or `base128` data URLs.
+pub fn decode_asset_bytes_with_metadata(
+    data: &str,
+    metadata: Option<&str>,
+) -> Result<Vec<u8>, &'static str> {
+    if metadata.is_some_and(is_iqgit_blob_metadata) {
+        return BASE64_STD
+            .decode(data.trim())
+            .map_err(|_| "invalid IQ Git blob encoding");
+    }
+    Ok(decode_asset_bytes(data))
+}
+
 /// Decodes asset data string into raw bytes, unwrapping `base64`, `z85`, or `base128` data URLs.
 pub fn decode_asset_bytes(data: &str) -> Vec<u8> {
     if let Some((_mime, decoded)) = decode_inline_data_url(data, 100 * 1024 * 1024) {
