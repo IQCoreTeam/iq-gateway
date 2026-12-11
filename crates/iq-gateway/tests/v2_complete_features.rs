@@ -1680,5 +1680,297 @@ fn sns_v2_pda_and_host_label_extraction_match_mainnet() {
     );
     assert_eq!(extract_sns_host_label(Some("gateway.solanainternet.com")), None);
     assert_eq!(extract_sns_host_label(Some("www.solanainternet.com")), None);
+    assert_eq!(extract_sns_host_label(Some("sns.solanainternet.com")), None);
+    assert_eq!(extract_sns_host_label(Some("staging.solanainternet.com")), None);
     assert_eq!(extract_sns_host_label(Some("localhost:3000")), None);
+}
+
+#[tokio::test]
+async fn sns_tls_check_allows_valid_pointers_and_allowlist_and_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = GatewayConfig {
+        cache_dir: dir.path().to_path_buf(),
+        ..Default::default()
+    };
+    let state = AppState::new(cfg).await.unwrap();
+
+    let fm_sig = fake_sig(41);
+    let weights_sig = fake_sig(42);
+    state
+        .cache
+        .write_unless_denied(
+            CacheEntryType::Sns,
+            "forevermagnet",
+            "solana:sns:txt:forevermagnet",
+            fm_sig.as_bytes(),
+        )
+        .unwrap();
+    state
+        .cache
+        .write_unless_denied(
+            CacheEntryType::Sns,
+            "weights",
+            "solana:sns:txt:weights",
+            weights_sig.as_bytes(),
+        )
+        .unwrap();
+    state
+        .cache
+        .record_permanent_miss(CacheEntryType::Sns, "solana:sns:txt:missingname");
+
+    let app = build_router(Arc::clone(&state));
+
+    // Valid .sol.site with cached/on-chain pointer -> 200 OK
+    for domain in [
+        "forevermagnet.sol.site",
+        "weights.sol.site",
+        "FOREVERMAGNET.SOL.SITE.",
+    ] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/sns/tls-check?domain={domain}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "expected 200 for {domain}");
+    }
+
+    // Static allowlist -> 200 OK
+    for domain in [
+        "sns.solanainternet.com",
+        "gateway.solanainternet.com",
+        "weights.solanainternet.com",
+        "forevermagnet.solanainternet.com",
+        "staging.solanainternet.com",
+    ] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/sns/tls-check?domain={domain}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "expected 200 for {domain}");
+    }
+
+    // Missing pointer, foreign domains, deep subdomains -> 403 Forbidden
+    for domain in [
+        "missingname.sol.site",
+        "evil.com",
+        "a.b.sol.site",
+        "sol.site",
+        "other.solanainternet.com",
+    ] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/sns/tls-check?domain={domain}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::FORBIDDEN,
+            "expected 403 for {domain}"
+        );
+    }
+
+    // Ports, slashes, invalid DNS chars, missing query -> 400 Bad Request
+    for uri in [
+        "/sns/tls-check",
+        "/sns/tls-check?domain=",
+        "/sns/tls-check?domain=forevermagnet.sol.site:443",
+        "/sns/tls-check?domain=evil.com/path",
+        "/sns/tls-check?domain=-bad.sol.site",
+        "/sns/tls-check?domain=bad..sol.site",
+    ] {
+        let res = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "expected 400 for {uri}");
+    }
+}
+
+#[tokio::test]
+async fn sns_host_and_x_forwarded_host_site_routing_and_gateway_bypass() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = GatewayConfig {
+        cache_dir: dir.path().to_path_buf(),
+        ..Default::default()
+    };
+    let state = AppState::new(cfg).await.unwrap();
+
+    let fm_tree = fake_sig(51);
+    let fm_index = fake_sig(52);
+    let fm_html = "<!doctype html><html><body>ForeverMagnet SPA</body></html>";
+    let fm_manifest = serde_json::to_string(&json!({
+        "index": { "path": "index.html" },
+        "paths": {
+            "index.html": { "id": fm_index, "sha256": hex::encode(Sha256::digest(fm_html.as_bytes())) }
+        }
+    }))
+    .unwrap();
+
+    let weights_tree = fake_sig(53);
+    let weights_index = fake_sig(54);
+    let weights_js_sig = fake_sig(55);
+    let weights_html = "<!doctype html><html><body>Weights Site</body></html>";
+    let weights_js = "console.log('weights');";
+    let weights_manifest = serde_json::to_string(&json!({
+        "index": { "path": "index.html" },
+        "paths": {
+            "index.html": { "id": weights_index, "sha256": hex::encode(Sha256::digest(weights_html.as_bytes())) },
+            "app.js": { "id": weights_js_sig, "sha256": hex::encode(Sha256::digest(weights_js.as_bytes())) }
+        }
+    }))
+    .unwrap();
+
+    state
+        .cache
+        .write_unless_denied(
+            CacheEntryType::Sns,
+            "forevermagnet",
+            "solana:sns:txt:forevermagnet",
+            fm_tree.as_bytes(),
+        )
+        .unwrap();
+    state
+        .cache
+        .write_unless_denied(
+            CacheEntryType::Sns,
+            "weights",
+            "solana:sns:txt:weights",
+            weights_tree.as_bytes(),
+        )
+        .unwrap();
+
+    seed_cached_solana_asset(&state, &fm_tree, &fm_manifest).await;
+    seed_cached_solana_asset(&state, &fm_index, fm_html).await;
+    seed_cached_solana_asset(&state, &weights_tree, &weights_manifest).await;
+    seed_cached_solana_asset(&state, &weights_index, weights_html).await;
+    seed_cached_solana_asset(&state, &weights_js_sig, weights_js).await;
+
+    let app = build_router(Arc::clone(&state));
+
+    // 1. Direct Host: forevermagnet.sol.site root
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header(header::HOST, "forevermagnet.sol.site")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers().get("x-iq-verified").unwrap(), "true");
+    assert_eq!(
+        res.headers().get(header::CONTENT_TYPE).unwrap(),
+        "text/html; charset=utf-8"
+    );
+    assert!(res.headers().contains_key(header::CACHE_CONTROL));
+    assert_eq!(read_body_bytes(res).await, fm_html.as_bytes());
+
+    // 2. SPA fallback on forevermagnet.sol.site
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/dashboard/settings")
+                .header(header::HOST, "forevermagnet.sol.site")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers().get("x-iq-verified").unwrap(), "true");
+    assert_eq!(res.headers().get("x-iq-fallback").unwrap(), "true");
+    assert_eq!(read_body_bytes(res).await, fm_html.as_bytes());
+
+    // 3. Asset serving on weights.sol.site
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/app.js")
+                .header(header::HOST, "weights.sol.site")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers().get("x-iq-verified").unwrap(), "true");
+    assert_eq!(
+        res.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/javascript; charset=utf-8"
+    );
+    assert_eq!(read_body_bytes(res).await, weights_js.as_bytes());
+
+    // 4. Proxied via Caddy / reverse proxy with X-Forwarded-Host
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header(header::HOST, "iq-gateway:8080")
+                .header("x-forwarded-host", "forevermagnet.sol.site, proxy.internal")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers().get("x-iq-verified").unwrap(), "true");
+    assert_eq!(read_body_bytes(res).await, fm_html.as_bytes());
+
+    // 5. Gateway API endpoints stay intact on sns.solanainternet.com & gateway.solanainternet.com
+    for host in [
+        "sns.solanainternet.com",
+        "gateway.solanainternet.com",
+        "staging.solanainternet.com",
+    ] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .header(header::HOST, host)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "expected 200 /health on {host}");
+        let body: Value = serde_json::from_slice(&read_body_bytes(res).await).unwrap();
+        assert_eq!(body["status"], "ok");
+    }
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/sns/tls-check?domain=weights.solanainternet.com")
+                .header(header::HOST, "sns.solanainternet.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
 }
