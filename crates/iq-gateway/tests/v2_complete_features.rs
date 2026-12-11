@@ -1991,3 +1991,175 @@ async fn sns_host_and_x_forwarded_host_site_routing_and_gateway_bypass() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn table_index_returns_signatures_total_cached_and_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = GatewayConfig {
+        cache_dir: dir.path().to_path_buf(),
+        ..Default::default()
+    };
+    let state = AppState::new(cfg).await.unwrap();
+    let app = build_router(Arc::clone(&state));
+
+    let table_pda = fake_pubkey(201);
+    let sig1 = fake_sig(211);
+    let sig2 = fake_sig(212);
+    let sig3 = fake_sig(213);
+
+    for (tx_id, block_time, kind, seq) in [
+        (sig1.clone(), 1_796_000_100i64, "video", 1u8),
+        (sig2.clone(), 1_796_000_200i64, "image", 2u8),
+        (sig3.clone(), 1_796_000_300i64, "video", 3u8),
+    ] {
+        let row_json = json!({
+            "__txSignature": tx_id,
+            "__blockTime": block_time,
+            "kind": kind,
+            "seq": seq,
+        })
+        .to_string();
+        state
+            .cache
+            .record_durable_row(
+                &DurableRowRecord {
+                    network: "solana".to_string(),
+                    dbroot: String::new(),
+                    table_name: table_pda.clone(),
+                    tx_id,
+                    signer: None,
+                    block_time: Some(block_time),
+                    row_json: row_json.clone(),
+                },
+                &table_pda,
+                &row_json,
+            )
+            .unwrap();
+    }
+
+    // 1. Default GET /table/{pda}/index returns signatures (newest-first), total, cached, and rows
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/table/{table_pda}/index"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&read_body_bytes(res).await).unwrap();
+    assert_eq!(body["tablePda"], table_pda);
+    assert_eq!(body["cached"], true);
+    assert_eq!(body["total"], 3);
+    assert_eq!(body["count"], 3);
+    assert_eq!(body["limit"], 100);
+    let sigs: Vec<String> = body["signatures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(sigs, vec![sig3.clone(), sig2.clone(), sig1.clone()]);
+    assert!(sigs
+        .iter()
+        .all(|s| iq_gateway::config::is_valid_solana_signature(s)));
+    let rows = body["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["seq"], 3);
+    assert_eq!(rows[2]["seq"], 1);
+
+    // 2. Limit query parameter truncates newest-first
+    let res_lim = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/table/{table_pda}/index?limit=2"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_lim.status(), StatusCode::OK);
+    let lim_body: Value = serde_json::from_slice(&read_body_bytes(res_lim).await).unwrap();
+    assert_eq!(lim_body["total"], 2);
+    assert_eq!(lim_body["limit"], 2);
+    assert_eq!(
+        lim_body["signatures"],
+        json!([sig3.clone(), sig2.clone()])
+    );
+
+    // 3. Kind filter applies consistently to signatures and rows
+    let res_kind = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/table/{table_pda}/index?kind=video"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_kind.status(), StatusCode::OK);
+    let kind_body: Value = serde_json::from_slice(&read_body_bytes(res_kind).await).unwrap();
+    assert_eq!(kind_body["total"], 2);
+    assert_eq!(kind_body["count"], 2);
+    assert_eq!(
+        kind_body["signatures"],
+        json!([sig3.clone(), sig1.clone()])
+    );
+
+    // 4. ?fresh=1 bypasses cached page blob and reflects newly recorded durable rows
+    let sig4 = fake_sig(214);
+    let row4 = json!({
+        "__txSignature": sig4,
+        "__blockTime": 1_796_000_400i64,
+        "kind": "video",
+        "seq": 4u8,
+    })
+    .to_string();
+    state
+        .cache
+        .record_durable_row(
+            &DurableRowRecord {
+                network: "solana".to_string(),
+                dbroot: String::new(),
+                table_name: table_pda.clone(),
+                tx_id: sig4.clone(),
+                signer: None,
+                block_time: Some(1_796_000_400),
+                row_json: row4.clone(),
+            },
+            &table_pda,
+            &row4,
+        )
+        .unwrap();
+    let res_fresh = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/table/{table_pda}/index?fresh=1"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_fresh.status(), StatusCode::OK);
+    let fresh_body: Value = serde_json::from_slice(&read_body_bytes(res_fresh).await).unwrap();
+    assert_eq!(fresh_body["total"], 4);
+    assert_eq!(fresh_body["cached"], true);
+    assert_eq!(fresh_body["signatures"][0], sig4);
+
+    // 5. Invalid table PDA returns 400
+    let res_bad = app
+        .oneshot(
+            Request::builder()
+                .uri("/table/not-a-valid-pda/index")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_bad.status(), StatusCode::BAD_REQUEST);
+}

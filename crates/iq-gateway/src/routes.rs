@@ -201,7 +201,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/table/{pda}/subscribe", get(solana_subscribe_handler))
         .route("/table/{root}/{name}/subscribe", get(evm_subscribe_handler))
         .route("/table/{pda}/rows", get(solana_rows_handler))
-        .route("/table/{pda}/index", get(solana_rows_handler))
+        .route("/table/{pda}/index", get(solana_table_index_handler))
         .route("/table/{root}/{name}/rows", get(evm_rows_handler))
         .route("/gate/{table_pda}/check/{wallet}", get(solana_gate_handler))
         .route("/gate/{root}/{table}/check/{wallet}", get(evm_gate_handler))
@@ -2752,6 +2752,7 @@ struct RowsQuery {
     network: Option<String>,
     kind: Option<String>,
     limit: Option<usize>,
+    fresh: Option<String>,
 }
 
 fn should_refresh_head(state: &AppState, key: &str) -> bool {
@@ -2789,7 +2790,72 @@ fn persist_discovered_solana_rows(
     }
 }
 
-fn spawn_solana_head_refresh(state: Arc<AppState>, pda: String, page_key: String, limit: usize) {
+fn build_solana_table_payload(
+    pda: &str,
+    kind_filter: Option<&str>,
+    limit: usize,
+    records: &[DurableRowRecord],
+    include_index_fields: bool,
+) -> (Value, usize) {
+    let mut rows = Vec::with_capacity(records.len());
+    let mut signatures = Vec::new();
+    let mut seen_sigs = HashSet::new();
+
+    for rec in records {
+        let parsed_row = serde_json::from_str::<Value>(&rec.row_json).ok();
+        if include_index_fields {
+            let candidate = Some(rec.tx_id.trim())
+                .filter(|s| is_valid_solana_signature(s))
+                .or_else(|| {
+                    parsed_row
+                        .as_ref()
+                        .and_then(|v| v.get("__txSignature"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| is_valid_solana_signature(s))
+                });
+            if let Some(sig) = candidate
+                && seen_sigs.insert(sig.to_string())
+            {
+                signatures.push(sig.to_string());
+            }
+        }
+        if let Some(row) = parsed_row {
+            rows.push(row);
+        }
+    }
+
+    let row_count = rows.len();
+    let payload = if include_index_fields {
+        json!({
+            "tablePda": pda,
+            "signatures": signatures,
+            "total": signatures.len(),
+            "cached": true,
+            "kind": kind_filter,
+            "count": row_count,
+            "limit": limit,
+            "rows": rows,
+        })
+    } else {
+        json!({
+            "tablePda": pda,
+            "kind": kind_filter,
+            "count": row_count,
+            "limit": limit,
+            "rows": rows,
+        })
+    };
+    (payload, row_count)
+}
+
+fn spawn_solana_head_refresh(
+    state: Arc<AppState>,
+    pda: String,
+    page_key: String,
+    limit: usize,
+    include_index_fields: bool,
+) {
     if !should_refresh_head(&state, &page_key) {
         return;
     }
@@ -2807,7 +2873,7 @@ fn spawn_solana_head_refresh(state: Arc<AppState>, pda: String, page_key: String
                     .unwrap_or_default();
                 let Ok(discovered) = state_ref
                     .chain
-                    .fetch_recent_solana_table_rows(&pda_ref, limit, &known)
+                    .fetch_recent_solana_table_rows(&pda_ref, limit.min(100), &known)
                     .await
                 else {
                     return;
@@ -2820,16 +2886,13 @@ fn spawn_solana_head_refresh(state: Arc<AppState>, pda: String, page_key: String
                     .cache
                     .list_durable_rows("solana", "", &pda_ref, limit)
                 {
-                    let rows: Vec<Value> = records
-                        .iter()
-                        .filter_map(|r| serde_json::from_str::<Value>(&r.row_json).ok())
-                        .collect();
-                    let payload = json!({
-                        "tablePda": pda_ref,
-                        "count": rows.len(),
-                        "limit": limit,
-                        "rows": rows,
-                    });
+                    let (payload, _) = build_solana_table_payload(
+                        &pda_ref,
+                        None,
+                        limit,
+                        &records,
+                        include_index_fields,
+                    );
                     if let Ok(bytes) = serde_json::to_vec(&payload) {
                         let _ = state_ref.cache.write_unless_denied(
                             CacheEntryType::Rows,
@@ -2853,6 +2916,7 @@ async fn solana_rows_handler(
         return json_error(StatusCode::BAD_REQUEST, "invalid table PDA");
     }
     let limit = query.limit.unwrap_or(50).clamp(1, 100);
+    let fresh = matches!(query.fresh.as_deref(), Some("1" | "true"));
     let kind_filter = query
         .kind
         .as_deref()
@@ -2865,27 +2929,35 @@ async fn solana_rows_handler(
     };
 
     // L1 memory or L2 disk head-page hit: trigger throttled background refresh on BOTH tiers!
-    match state.cache.get_blob(CacheEntryType::Rows, &pda, &page_key) {
-        Ok(Some(ReadOutcome::Found(bytes))) => {
-            if let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) {
-                let row_count = parsed
-                    .get("rows")
-                    .and_then(Value::as_array)
-                    .map_or(0, Vec::len);
-                let _ = state.verified.record_table_page_scan(
-                    VerifiedIngestChain::IngestSolana,
-                    row_count,
-                    row_count,
-                    row_count == limit,
-                );
-                if kind_filter.is_none() {
-                    spawn_solana_head_refresh(Arc::clone(&state), pda, page_key, limit);
+    if !fresh {
+        match state.cache.get_blob(CacheEntryType::Rows, &pda, &page_key) {
+            Ok(Some(ReadOutcome::Found(bytes))) => {
+                if let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) {
+                    let row_count = parsed
+                        .get("rows")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    let _ = state.verified.record_table_page_scan(
+                        VerifiedIngestChain::IngestSolana,
+                        row_count,
+                        row_count,
+                        row_count == limit,
+                    );
+                    if kind_filter.is_none() {
+                        spawn_solana_head_refresh(
+                            Arc::clone(&state),
+                            pda,
+                            page_key,
+                            limit,
+                            false,
+                        );
+                    }
+                    return Json(parsed).into_response();
                 }
-                return Json(parsed).into_response();
             }
+            Err(CacheError::Blocked451(reason)) => return blocked_451_response(&pda, &reason),
+            _ => {}
         }
-        Err(CacheError::Blocked451(reason)) => return blocked_451_response(&pda, &reason),
-        _ => {}
     }
 
     let existing = match state.cache.list_durable_rows("solana", "", &pda, limit) {
@@ -2906,23 +2978,99 @@ async fn solana_rows_handler(
         .list_durable_rows_filtered("solana", "", &pda, kind_filter.as_deref(), limit)
     {
         Ok(records) => {
-            let rows: Vec<Value> = records
-                .iter()
-                .filter_map(|r| serde_json::from_str::<Value>(&r.row_json).ok())
-                .collect();
+            let (payload, row_count) =
+                build_solana_table_payload(&pda, kind_filter.as_deref(), limit, &records, false);
             let _ = state.verified.record_table_page_scan(
                 VerifiedIngestChain::IngestSolana,
                 records.len(),
-                rows.len(),
+                row_count,
                 records.len() == limit,
             );
-            let payload = json!({
-                "tablePda": pda,
-                "kind": kind_filter,
-                "count": rows.len(),
-                "limit": limit,
-                "rows": rows,
-            });
+            if let Ok(bytes) = serde_json::to_vec(&payload) {
+                let _ = state
+                    .cache
+                    .write_unless_denied(CacheEntryType::Rows, &pda, &page_key, &bytes);
+            }
+            Json(payload).into_response()
+        }
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+async fn solana_table_index_handler(
+    State(state): State<Arc<AppState>>,
+    Path(pda): Path<String>,
+    Query(query): Query<RowsQuery>,
+) -> Response {
+    if !is_valid_solana_pubkey(&pda) {
+        return json_error(StatusCode::BAD_REQUEST, "invalid table PDA");
+    }
+    let limit = query.limit.unwrap_or(100).clamp(1, 10_000);
+    let fresh = matches!(query.fresh.as_deref(), Some("1" | "true"));
+    let kind_filter = query
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let page_key = match &kind_filter {
+        Some(k) => format!("solana:{pda}:index:kind={k}:limit={limit}"),
+        None => format!("solana:{pda}:index:limit={limit}"),
+    };
+
+    if !fresh {
+        match state.cache.get_blob(CacheEntryType::Rows, &pda, &page_key) {
+            Ok(Some(ReadOutcome::Found(bytes))) => {
+                if let Ok(parsed) = serde_json::from_slice::<Value>(&bytes)
+                    && parsed.get("signatures").and_then(Value::as_array).is_some()
+                {
+                    let row_count = parsed
+                        .get("rows")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    let _ = state.verified.record_table_page_scan(
+                        VerifiedIngestChain::IngestSolana,
+                        row_count,
+                        row_count,
+                        row_count == limit,
+                    );
+                    if kind_filter.is_none() {
+                        spawn_solana_head_refresh(Arc::clone(&state), pda, page_key, limit, true);
+                    }
+                    return Json(parsed).into_response();
+                }
+            }
+            Err(CacheError::Blocked451(reason)) => return blocked_451_response(&pda, &reason),
+            _ => {}
+        }
+    }
+
+    let existing = match state.cache.list_durable_rows("solana", "", &pda, limit) {
+        Ok(r) => r,
+        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+    let known: HashSet<String> = existing.iter().map(|r| r.tx_id.clone()).collect();
+    if let Ok(discovered) = state
+        .chain
+        .fetch_recent_solana_table_rows(&pda, limit.min(100), &known)
+        .await
+    {
+        persist_discovered_solana_rows(&state.cache, &pda, discovered);
+    }
+
+    match state
+        .cache
+        .list_durable_rows_filtered("solana", "", &pda, kind_filter.as_deref(), limit)
+    {
+        Ok(records) => {
+            let (payload, row_count) =
+                build_solana_table_payload(&pda, kind_filter.as_deref(), limit, &records, true);
+            let _ = state.verified.record_table_page_scan(
+                VerifiedIngestChain::IngestSolana,
+                records.len(),
+                row_count,
+                records.len() == limit,
+            );
             if let Ok(bytes) = serde_json::to_vec(&payload) {
                 let _ = state
                     .cache
