@@ -1662,12 +1662,12 @@ fn sns_v2_pda_and_host_label_extraction_match_mainnet() {
     assert_eq!(fm_dom, "9Lg24ZTmnLvUyHjKGfS5UueeHjrRWBsyfVezQBFUedsv");
 
     let tree_sig = "XwF9AGvuWUKksKjQiyJqUinD8s12mTGRMsMMKv1SEEraQk3N4JkvMAoghRkkYkjSfatqVkPYvWgc7kRSJL7AP3R";
+    let raw_txt = format!("{tree_sig}-");
     let mut raw = vec![0u8; 104];
-    raw[100..104].copy_from_slice(&(tree_sig.len() as u32).to_le_bytes());
-    raw.extend_from_slice(tree_sig.as_bytes());
-    raw.push(b'-');
+    raw[100..104].copy_from_slice(&(raw_txt.len() as u32).to_le_bytes());
+    raw.extend_from_slice(raw_txt.as_bytes());
     let parsed = parse_sns_txt_v2_account_data(&raw).unwrap();
-    assert_eq!(parsed, tree_sig);
+    assert_eq!(parsed, raw_txt);
     assert_eq!(extract_sns_tree_sig(&parsed).as_deref(), Some(tree_sig));
 
     assert_eq!(
