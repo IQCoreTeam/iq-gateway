@@ -1,34 +1,24 @@
 {
-  "name": "iq-gateway",
-  "version": "0.2.2",
+  "name": "iq-gateway-rust",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "bun run --watch src/server.ts",
-    "start": "bun run src/server.ts",
-    "build": "bun build src/server.ts --outdir dist --target bun",
-    "test": "bun test"
-  },
-  "dependencies": {
-    "@bonfida/spl-name-service": "^3.0.21",
-    "@coral-xyz/anchor": "^0.32.1",
-    "@iqlabs-official/ethereum-sdk": "^0.4.1",
-    "@iqlabs-official/solana-sdk": "0.3.6",
-    "@metaplex-foundation/mpl-token-metadata": "^3.4.0",
-    "@metaplex-foundation/umi": "^1.4.1",
-    "@metaplex-foundation/umi-bundle-defaults": "^1.4.1",
-    "@noble/hashes": "^1.8.0",
-    "@resvg/resvg-js": "^2.6.2",
-    "@solana/spl-token": "^0.4.14",
-    "@solana/web3.js": "^1.99.0",
-    "bs58": "^4.0.1",
-    "dotenv": "^17.2.3",
-    "ethers": "^6.16.0",
-    "hono": "^4.13.8",
-    "swagger-ui-dist": "^5.32.6"
+    "check": "spec check",
+    "gen": "spec gen",
+    "accept": "spec accept",
+    "new": "spec new",
+    "studio": "spec studio",
+    "build": "cargo build --release",
+    "test": "cargo test --workspace",
+    "lint": "cargo clippy --workspace --all-targets -- -D warnings",
+    "postinstall": "vibestack link"
   },
   "devDependencies": {
-    "@types/bun": "latest",
-    "@types/node": "^22.0.0"
+    "vibestack": "https://github.com/lalalune/vibestack/releases/download/v0.3.5/vibestack-0.3.5.tgz"
+  },
+  "packageManager": "pnpm@10.24.0",
+  "engines": {
+    "node": ">=26"
   }
 }

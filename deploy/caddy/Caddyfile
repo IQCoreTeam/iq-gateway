@@ -1,0 +1,27 @@
+{
+	on_demand_tls {
+		ask http://iq-gateway:8080/sns/tls-check
+	}
+}
+
+sns.solanainternet.com, gateway.solanainternet.com, weights.solanainternet.com, forevermagnet.solanainternet.com, staging.solanainternet.com {
+	tls {
+		on_demand
+	}
+	reverse_proxy iq-gateway:8080 {
+		header_up Host {http.request.host}
+		header_up X-Forwarded-Host {http.request.host}
+		header_up X-Forwarded-Proto {http.request.scheme}
+	}
+}
+
+https:// {
+	tls {
+		on_demand
+	}
+	reverse_proxy iq-gateway:8080 {
+		header_up Host {http.request.host}
+		header_up X-Forwarded-Host {http.request.host}
+		header_up X-Forwarded-Proto {http.request.scheme}
+	}
+}

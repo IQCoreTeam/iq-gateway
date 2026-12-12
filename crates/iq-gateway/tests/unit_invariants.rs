@@ -1,0 +1,262 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::State as AxumState;
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::routing::post;
+use axum::{Json, Router};
+use iq_gateway::auth::constant_time_token_eq;
+use iq_gateway::cache::{
+    CacheEntryType, CacheStore, DurableRowRecord, TTL_ENS_SECS, TTL_INDEX_SECS, TTL_ROWS_SECS,
+    TTL_SNS_SECS, TTL_USER_SECS,
+};
+use iq_gateway::config::{GatewayConfig, NetworkMode, parse_network, parse_size_bytes};
+use iq_gateway::metrics::GatewayMetrics;
+use iq_gateway::site::{is_safe_site_path, parse_manifest};
+use iq_gateway::verified::VerifiedControllers;
+use iq_gateway::{AppState, build_router};
+use reqwest::Client;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+
+type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+fn make_sol_sig(seed: u8) -> String {
+    let mut bytes = [seed; 64];
+    for (idx, b) in bytes.iter_mut().enumerate() {
+        *b = seed.wrapping_add(u8::try_from(idx).unwrap_or(0));
+    }
+    bs58::encode(bytes).into_string()
+}
+
+fn make_sol_pubkey(seed: u8) -> String {
+    let mut bytes = [seed; 32];
+    for (idx, b) in bytes.iter_mut().enumerate() {
+        *b = seed.wrapping_add(u8::try_from(idx).unwrap_or(0));
+    }
+    bs58::encode(bytes).into_string()
+}
+
+#[test]
+fn test_per_type_ttls_and_network_parsing_and_constant_time_auth() -> TestResult {
+    assert_eq!(CacheEntryType::Rows.ttl_secs(), Some(TTL_ROWS_SECS));
+    assert_eq!(CacheEntryType::Index.ttl_secs(), Some(TTL_INDEX_SECS));
+    assert_eq!(CacheEntryType::Sns.ttl_secs(), Some(TTL_SNS_SECS));
+    assert_eq!(CacheEntryType::Ens.ttl_secs(), Some(TTL_ENS_SECS));
+    assert_eq!(CacheEntryType::User.ttl_secs(), Some(TTL_USER_SECS));
+    assert_eq!(CacheEntryType::Data.ttl_secs(), None);
+    assert_eq!(CacheEntryType::Img.ttl_secs(), None);
+    assert_eq!(CacheEntryType::Site.ttl_secs(), None);
+
+    assert_eq!(parse_network("solana")?, NetworkMode::Solana);
+    assert_eq!(parse_network("sepolia")?, NetworkMode::Sepolia);
+    assert_eq!(parse_network("monad")?, NetworkMode::Monad);
+    assert_eq!(parse_network("monadTestnet")?, NetworkMode::MonadTestnet);
+    assert_eq!(parse_network("robinhood")?, NetworkMode::Robinhood);
+    assert!(parse_network("__proto__").is_err());
+    assert!(parse_network("constructor").is_err());
+    assert!(parse_network("prototype").is_err());
+
+    assert_eq!(parse_size_bytes("10GB"), Some(10 * 1024 * 1024 * 1024));
+    assert_eq!(parse_size_bytes("64MB"), Some(64 * 1024 * 1024));
+    assert_eq!(parse_size_bytes("512KB"), Some(512 * 1024));
+
+    assert!(constant_time_token_eq("secret-123", "secret-123"));
+    assert!(!constant_time_token_eq("secret-123", "secret-124"));
+    assert!(!constant_time_token_eq("secret-123", "secret"));
+    assert!(!constant_time_token_eq("", ""));
+    Ok(())
+}
+
+#[test]
+fn test_bounded_disk_lru_pruning_preserves_durable_row_index() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let metrics = Arc::new(GatewayMetrics::new());
+    let verified = Arc::new(VerifiedControllers::new(Arc::clone(&metrics)));
+    let store = CacheStore::open(dir.path().to_path_buf(), 2048, metrics, verified)?;
+
+    let durable = DurableRowRecord {
+        network: "sepolia".to_string(),
+        dbroot: "iqchan".to_string(),
+        table_name: "general".to_string(),
+        tx_id: format!("0x{}", "ab".repeat(32)),
+        signer: Some("0x1111111111111111111111111111111111111111".to_string()),
+        block_time: Some(1_765_000_000),
+        row_json: "{\"body\":\"never pruned\"}".to_string(),
+    };
+    store.record_durable_row(&durable, "general", "never pruned")?;
+
+    // Write 4 blobs of 800 bytes each (3200 bytes > 2048 max_bytes ceiling)
+    for i in 0..4_u8 {
+        let payload = vec![b'a' + i; 800];
+        let id = format!("blob-{i}");
+        store.write_unless_denied(CacheEntryType::Data, &id, &id, &payload)?;
+    }
+
+    let stats = store.stats()?;
+    assert!(stats.total_bytes <= 2048);
+    assert_eq!(stats.durable_rows, 1);
+
+    let rows = store.list_durable_rows("sepolia", "iqchan", "general", 10)?;
+    assert_eq!(rows.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn test_manifest_v1_gateway_and_iqoogle_formats_and_path_traversal_guard() -> TestResult {
+    let gw_v1 = parse_manifest(&json!({
+        "index": { "path": "home.html" },
+        "paths": {
+            "home.html": { "id": "sig-home" },
+            "style.css": { "id": "sig-css" }
+        }
+    }))?;
+    assert_eq!(gw_v1.version, 1);
+    assert_eq!(gw_v1.index_path, "home.html");
+    assert_eq!(gw_v1.files.len(), 2);
+
+    let iqoogle_v1 = parse_manifest(&json!({
+        "index.html": { "txId": "sig-idx" },
+        "app.js": { "txId": "sig-js" }
+    }))?;
+    assert_eq!(iqoogle_v1.version, 1);
+    assert_eq!(iqoogle_v1.files.len(), 2);
+
+    assert!(is_safe_site_path("index.html"));
+    assert!(is_safe_site_path("assets/logo.svg"));
+    assert!(!is_safe_site_path("../etc/passwd"));
+    assert!(!is_safe_site_path("foo/%2e%2e/secret"));
+    assert!(!is_safe_site_path("a\\b"));
+    assert!(!is_safe_site_path("//evil.com/x"));
+    assert!(!is_safe_site_path("javascript:alert(1)"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_sse_live_notify_push_and_site_path_traversal_400() -> TestResult {
+    let pda = make_sol_pubkey(95);
+    let signer = make_sol_pubkey(96);
+    let tx_sig = make_sol_sig(95);
+
+    let tx_sig_clone = tx_sig.clone();
+    let pda_clone = pda.clone();
+    let signer_clone = signer.clone();
+    let mock_router = Router::new().route(
+        "/sol",
+        post(
+            move |AxumState(()): AxumState<()>, Json(req): Json<Value>| {
+                let tx_sig = tx_sig_clone.clone();
+                let pda = pda_clone.clone();
+                let signer = signer_clone.clone();
+                async move {
+                    let id = req.get("id").cloned().unwrap_or_else(|| json!(1));
+                    let sig = req
+                        .pointer("/params/0")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let result = if sig == tx_sig {
+                        json!({
+                            "slot": 1_u64,
+                            "blockTime": 1_765_000_000_i64,
+                            "meta": { "err": Value::Null },
+                            "transaction": {
+                                "message": {
+                                    "accountKeys": [
+                                        { "pubkey": signer, "signer": true },
+                                        { "pubkey": pda, "signer": false }
+                                    ],
+                                    "instructions": []
+                                }
+                            },
+                            "iq": { "data": "{\"msg\":\"live sse hello\"}", "metadata": "" }
+                        })
+                    } else {
+                        Value::Null
+                    };
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "jsonrpc": "2.0", "id": id, "result": result })),
+                    )
+                        .into_response()
+                }
+            },
+        ),
+    );
+
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mock_addr = mock_listener.local_addr()?;
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_router).await;
+    });
+
+    let tmp_dir = tempfile::tempdir()?;
+    let cfg = GatewayConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        cache_dir: tmp_dir.path().to_path_buf(),
+        max_cache_bytes: 8 * 1024 * 1024,
+        admin_token: Some("tok".to_string()),
+        site_sandbox_domain: None,
+        solana_rpc_endpoints: vec![format!("http://{mock_addr}/sol")],
+        evm_rpc_endpoints: BTreeMap::new(),
+        evm_contract_overrides: BTreeMap::new(),
+        default_evm_network: NetworkMode::Sepolia,
+        sse_max_per_table: 4,
+        sse_max_global: 16,
+        version: "2.0.0-test".to_string(),
+        ..GatewayConfig::default()
+    };
+
+    let state = AppState::new(cfg).await?;
+    let app = build_router(state);
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let gw_addr = gw_listener.local_addr()?;
+    tokio::spawn(async move {
+        let _ = axum::serve(gw_listener, app).await;
+    });
+
+    let client = Client::builder().timeout(Duration::from_secs(5)).build()?;
+
+    // 1. Encoded traversal and backslash paths on /site/:sig/* return 400
+    let trav_resp = client
+        .get(format!(
+            "http://{gw_addr}/site/{tx_sig}/assets/%252e%252e/secret"
+        ))
+        .send()
+        .await?;
+    assert_eq!(trav_resp.status(), StatusCode::BAD_REQUEST);
+
+    let backslash_resp = client
+        .get(format!("http://{gw_addr}/site/{tx_sig}/assets%5Csecret"))
+        .send()
+        .await?;
+    assert_eq!(backslash_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Open SSE stream, read hello event, trigger /notify, receive live row event!
+    let mut sse_resp = client
+        .get(format!("http://{gw_addr}/table/{pda}/subscribe"))
+        .send()
+        .await?;
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+
+    let first_chunk = sse_resp.chunk().await?.ok_or("missing sse hello chunk")?;
+    let first_text = std::str::from_utf8(&first_chunk)?;
+    assert!(first_text.contains("event: hello"));
+
+    let notify_resp = client
+        .post(format!("http://{gw_addr}/table/{pda}/notify"))
+        .json(&json!({ "txSignature": tx_sig }))
+        .send()
+        .await?;
+    assert_eq!(notify_resp.status(), StatusCode::OK);
+
+    let row_chunk = tokio::time::timeout(Duration::from_secs(3), sse_resp.chunk())
+        .await??
+        .ok_or("missing sse row chunk")?;
+    let row_text = std::str::from_utf8(&row_chunk)?;
+    assert!(row_text.contains("event: row"));
+    assert!(row_text.contains("live sse hello"));
+    Ok(())
+}
