@@ -460,7 +460,11 @@ impl TxAllowlistFilter {
         Ok(validated)
     }
 
-    fn validate_v1(&self, raw: &[u8], verify_signatures: bool) -> Result<ValidatedTx, FilterRejection> {
+    fn validate_v1(
+        &self,
+        raw: &[u8],
+        verify_signatures: bool,
+    ) -> Result<ValidatedTx, FilterRejection> {
         if raw.len() < 42 {
             return Err(FilterRejection::malformed("txv1 truncated header"));
         }
@@ -635,7 +639,9 @@ impl TxAllowlistFilter {
         }
 
         if offset + 3 > raw.len() {
-            return Err(FilterRejection::malformed("truncated legacy message header"));
+            return Err(FilterRejection::malformed(
+                "truncated legacy message header",
+            ));
         }
         let num_required_signatures = raw[offset];
         let num_readonly_signed_accounts = raw[offset + 1];
@@ -871,7 +877,9 @@ fn verify_ed25519_signatures(
             .try_into()
             .map_err(|_| FilterRejection::malformed("invalid signature slice"))?;
         let vk = VerifyingKey::from_bytes(&pk_bytes).map_err(|_| {
-            FilterRejection::invalid_signature(format!("signer {s} public key is not valid Ed25519"))
+            FilterRejection::invalid_signature(format!(
+                "signer {s} public key is not valid Ed25519"
+            ))
         })?;
         let sig = Signature::from_bytes(&sig_bytes);
         vk.verify(message_bytes, &sig).map_err(|_| {
@@ -1100,9 +1108,9 @@ impl ChunkStageStore {
             if g.entries.len().saturating_add(need_files) > self.max_files
                 || g.total_bytes.saturating_add(need_bytes) > self.max_bytes
             {
-                let should_reclaim = g
-                    .last_reclaim
-                    .is_none_or(|prev| now.saturating_duration_since(prev) >= STAGE_RECLAIM_INTERVAL);
+                let should_reclaim = g.last_reclaim.is_none_or(|prev| {
+                    now.saturating_duration_since(prev) >= STAGE_RECLAIM_INTERVAL
+                });
                 if !should_reclaim {
                     return Ok(false);
                 }
@@ -1260,7 +1268,9 @@ impl ChunkStageStore {
                 Some(entry) if entry.seq != front_seq => {
                     tracker.order.pop_front();
                 }
-                Some(entry) if now.saturating_duration_since(entry.staged_at) >= STAGE_STALE_TTL => {
+                Some(entry)
+                    if now.saturating_duration_since(entry.staged_at) >= STAGE_STALE_TTL =>
+                {
                     tracker.order.pop_front();
                     if let Some(removed) = tracker.entries.remove(&front_key) {
                         tracker.total_bytes = tracker.total_bytes.saturating_sub(removed.bytes);

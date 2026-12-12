@@ -145,42 +145,44 @@ async fn test_sse_live_notify_push_and_site_path_traversal_400() -> TestResult {
     let signer_clone = signer.clone();
     let mock_router = Router::new().route(
         "/sol",
-        post(move |AxumState(()): AxumState<()>, Json(req): Json<Value>| {
-            let tx_sig = tx_sig_clone.clone();
-            let pda = pda_clone.clone();
-            let signer = signer_clone.clone();
-            async move {
-                let id = req.get("id").cloned().unwrap_or_else(|| json!(1));
-                let sig = req
-                    .pointer("/params/0")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let result = if sig == tx_sig {
-                    json!({
-                        "slot": 1_u64,
-                        "blockTime": 1_765_000_000_i64,
-                        "meta": { "err": Value::Null },
-                        "transaction": {
-                            "message": {
-                                "accountKeys": [
-                                    { "pubkey": signer, "signer": true },
-                                    { "pubkey": pda, "signer": false }
-                                ],
-                                "instructions": []
-                            }
-                        },
-                        "iq": { "data": "{\"msg\":\"live sse hello\"}", "metadata": "" }
-                    })
-                } else {
-                    Value::Null
-                };
-                (
-                    StatusCode::OK,
-                    Json(json!({ "jsonrpc": "2.0", "id": id, "result": result })),
-                )
-                    .into_response()
-            }
-        }),
+        post(
+            move |AxumState(()): AxumState<()>, Json(req): Json<Value>| {
+                let tx_sig = tx_sig_clone.clone();
+                let pda = pda_clone.clone();
+                let signer = signer_clone.clone();
+                async move {
+                    let id = req.get("id").cloned().unwrap_or_else(|| json!(1));
+                    let sig = req
+                        .pointer("/params/0")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let result = if sig == tx_sig {
+                        json!({
+                            "slot": 1_u64,
+                            "blockTime": 1_765_000_000_i64,
+                            "meta": { "err": Value::Null },
+                            "transaction": {
+                                "message": {
+                                    "accountKeys": [
+                                        { "pubkey": signer, "signer": true },
+                                        { "pubkey": pda, "signer": false }
+                                    ],
+                                    "instructions": []
+                                }
+                            },
+                            "iq": { "data": "{\"msg\":\"live sse hello\"}", "metadata": "" }
+                        })
+                    } else {
+                        Value::Null
+                    };
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "jsonrpc": "2.0", "id": id, "result": result })),
+                    )
+                        .into_response()
+                }
+            },
+        ),
     );
 
     let mock_listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -219,7 +221,9 @@ async fn test_sse_live_notify_push_and_site_path_traversal_400() -> TestResult {
 
     // 1. Encoded traversal and backslash paths on /site/:sig/* return 400
     let trav_resp = client
-        .get(format!("http://{gw_addr}/site/{tx_sig}/assets/%252e%252e/secret"))
+        .get(format!(
+            "http://{gw_addr}/site/{tx_sig}/assets/%252e%252e/secret"
+        ))
         .send()
         .await?;
     assert_eq!(trav_resp.status(), StatusCode::BAD_REQUEST);

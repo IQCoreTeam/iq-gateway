@@ -3,6 +3,7 @@ set -euo pipefail
 
 export XDG_DATA_HOME="${XDG_DATA_HOME:-/data}"
 export XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-/config}"
+export UPSTREAM_ORIGIN="${UPSTREAM_ORIGIN:-https://gateway.solanainternet.com}"
 
 caddy run --config /etc/caddy/Caddyfile --adapter caddyfile &
 CADDY_PID=$!

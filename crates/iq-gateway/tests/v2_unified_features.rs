@@ -10,7 +10,6 @@ use axum::http::{Request, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::{Json, Router};
-use tower::ServiceExt;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use ed25519_dalek::{Signer, SigningKey};
@@ -29,6 +28,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
+use tower::ServiceExt;
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
@@ -246,12 +246,22 @@ async fn mock_rpc_handler(
         "getTransaction" => {
             mock.get_tx_calls.fetch_add(1, Ordering::SeqCst);
             let sig = params.first().and_then(Value::as_str).unwrap_or("");
-            mock.txs.lock().await.get(sig).cloned().unwrap_or(Value::Null)
+            mock.txs
+                .lock()
+                .await
+                .get(sig)
+                .cloned()
+                .unwrap_or(Value::Null)
         }
         "eth_getTransactionByHash" => {
             mock.get_tx_calls.fetch_add(1, Ordering::SeqCst);
             let hash = params.first().and_then(Value::as_str).unwrap_or("");
-            mock.txs.lock().await.get(hash).cloned().unwrap_or(Value::Null)
+            mock.txs
+                .lock()
+                .await
+                .get(hash)
+                .cloned()
+                .unwrap_or(Value::Null)
         }
         "eth_getTransactionReceipt" => {
             let hash = params.first().and_then(Value::as_str).unwrap_or("");
@@ -394,7 +404,10 @@ fn test_program_id_constants_cli_safety_gate_and_prewarm_bounds() -> TestResult 
         "256".to_string(),
     ])?;
     assert_eq!(cfg.max_media_mib, 256);
-    assert_eq!(cfg.staged_chunk_dir, Some(PathBuf::from("/tmp/iq-stage-test")));
+    assert_eq!(
+        cfg.staged_chunk_dir,
+        Some(PathBuf::from("/tmp/iq-stage-test"))
+    );
     assert!(matches!(
         cfg.tpu.mode,
         TpuMode::Mainnet {
@@ -453,7 +466,10 @@ fn test_program_id_constants_cli_safety_gate_and_prewarm_bounds() -> TestResult 
     assert_eq!(q.stats().active, 2);
     assert_eq!(q.stats().pending, 8);
     assert_eq!(q.stats().dropped, 1);
-    assert_eq!(q.finish_and_next("sig0", true, false), Some("sig2".to_string()));
+    assert_eq!(
+        q.finish_and_next("sig0", true, false),
+        Some("sig2".to_string())
+    );
     Ok(())
 }
 
@@ -462,22 +478,48 @@ async fn test_inprocess_tpu_quic_blast_filter_403_dedup_disabled_and_dryrun() ->
     // 1. Disabled mode returns 501 Not Implemented on /tpu/health and /tpu/blast.
     let h_off = spawn_unified(TpuMode::Disabled, false, 100, None).await?;
     assert_eq!(
-        h_off.client.get(format!("{}/tpu/health", h_off.base_url)).send().await?.status(),
+        h_off
+            .client
+            .get(format!("{}/tpu/health", h_off.base_url))
+            .send()
+            .await?
+            .status(),
         StatusCode::NOT_IMPLEMENTED
     );
     assert_eq!(
-        h_off.client.post(format!("{}/tpu/blast", h_off.base_url)).send().await?.status(),
+        h_off
+            .client
+            .post(format!("{}/tpu/blast", h_off.base_url))
+            .send()
+            .await?
+            .status(),
         StatusCode::NOT_IMPLEMENTED
     );
 
     // 2. LocalMock in-process QUIC mode (ZERO sidecar hop!).
     let h = spawn_unified(TpuMode::LocalMock { validators: 2 }, true, 100, None).await?;
-    let health_resp = h.client.get(format!("{}/tpu/health", h.base_url)).send().await?;
+    let health_resp = h
+        .client
+        .get(format!("{}/tpu/health", h.base_url))
+        .send()
+        .await?;
     assert_eq!(health_resp.status(), StatusCode::OK);
     let health_json: Value = health_resp.json().await?;
-    assert_eq!(health_json.get("mode").and_then(Value::as_str), Some("local-mock"));
-    assert_eq!(health_json.get("inProcess").and_then(Value::as_bool), Some(true));
-    assert!(health_json.get("leaders_warmed").and_then(Value::as_u64).unwrap_or(0) >= 2);
+    assert_eq!(
+        health_json.get("mode").and_then(Value::as_str),
+        Some("local-mock")
+    );
+    assert_eq!(
+        health_json.get("inProcess").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert!(
+        health_json
+            .get("leaders_warmed")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            >= 2
+    );
 
     let signer = SigningKey::from_bytes(&[42u8; 32]);
     let payer = signer.verifying_key().to_bytes();
@@ -487,9 +529,17 @@ async fn test_inprocess_tpu_quic_blast_filter_403_dedup_disabled_and_dryrun() ->
     let chunk0_data = build_post_chunk_data(0, "hello-v1-chunk");
     let (v1_tx, _) = build_signed_v1_tx(
         &signer,
-        &[payer, session, IQLABS_PROGRAM_ID_BYTES, COMPUTE_BUDGET_PROGRAM_ID_BYTES],
+        &[
+            payer,
+            session,
+            IQLABS_PROGRAM_ID_BYTES,
+            COMPUTE_BUDGET_PROGRAM_ID_BYTES,
+        ],
         2,
-        &[(3, &[], &[2, 0x40, 0x0d, 0x03, 0x00]), (2, &[0, 1], &chunk0_data)],
+        &[
+            (3, &[], &[2, 0x40, 0x0d, 0x03, 0x00]),
+            (2, &[0, 1], &chunk0_data),
+        ],
     );
     // Valid legacy post_chunk
     let chunk1_data = build_post_chunk_data(1, "hello-legacy-chunk");
@@ -512,7 +562,13 @@ async fn test_inprocess_tpu_quic_blast_filter_403_dedup_disabled_and_dryrun() ->
     let ok_json: Value = ok_resp.json().await?;
     assert_eq!(ok_json.get("txs_blasted").and_then(Value::as_u64), Some(2));
     assert_eq!(ok_json.get("txs_staged").and_then(Value::as_u64), Some(2));
-    assert!(ok_json.get("mock_leaders_received").and_then(Value::as_u64).unwrap_or(0) >= 4);
+    assert!(
+        ok_json
+            .get("mock_leaders_received")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            >= 4
+    );
 
     // Immediate duplicate resend -> suppressed by RecentSigDedup (txs_deduped == 2, txs_blasted == 0).
     let dup_resp = h
@@ -528,12 +584,8 @@ async fn test_inprocess_tpu_quic_blast_filter_403_dedup_disabled_and_dryrun() ->
     assert_eq!(dup_json.get("txs_blasted").and_then(Value::as_u64), Some(0));
 
     // Reject SystemProgram transfer with 403 Forbidden
-    let (sys_tx, _) = build_signed_legacy_tx(
-        &signer,
-        &[payer, [0u8; 32]],
-        1,
-        &[(1, &[0], &[2, 0, 0, 0])],
-    );
+    let (sys_tx, _) =
+        build_signed_legacy_tx(&signer, &[payer, [0u8; 32]], 1, &[(1, &[0], &[2, 0, 0, 0])]);
     let sys_resp = h
         .client
         .post(format!("{}/tpu/blast", h.base_url))
@@ -611,7 +663,10 @@ async fn test_inprocess_tpu_quic_blast_filter_403_dedup_disabled_and_dryrun() ->
         .await?;
     assert_eq!(json_ok.status(), StatusCode::OK);
     let json_ok_body: Value = json_ok.json().await?;
-    assert_eq!(json_ok_body.get("txs_blasted").and_then(Value::as_u64), Some(1));
+    assert_eq!(
+        json_ok_body.get("txs_blasted").and_then(Value::as_u64),
+        Some(1)
+    );
 
     // Reject tampered Ed25519 signature with 403 Forbidden
     let mut bad_sig_tx = v1_tx.clone();
@@ -651,7 +706,9 @@ async fn test_inprocess_tpu_quic_blast_filter_403_dedup_disabled_and_dryrun() ->
         .json()
         .await?;
     assert_eq!(
-        health_after.get("total_mock_invalid").and_then(Value::as_u64),
+        health_after
+            .get("total_mock_invalid")
+            .and_then(Value::as_u64),
         Some(0)
     );
 
@@ -680,7 +737,10 @@ async fn test_inprocess_tpu_quic_blast_filter_403_dedup_disabled_and_dryrun() ->
         .await?;
     assert_eq!(dry_ok.status(), StatusCode::OK);
     let dry_json: Value = dry_ok.json().await?;
-    assert_eq!(dry_json.get("mode").and_then(Value::as_str), Some("mainnet-dry-run"));
+    assert_eq!(
+        dry_json.get("mode").and_then(Value::as_str),
+        Some("mainnet-dry-run")
+    );
     assert_eq!(dry_json.get("txs_blasted").and_then(Value::as_u64), Some(0));
     assert_eq!(dry_json.get("txs_staged").and_then(Value::as_u64), Some(0));
     if let Some(ref tpu) = h_dry.state.tpu {
@@ -701,13 +761,18 @@ async fn test_end_to_end_tpu_stage_notify_prewarm_zero_chunk_reads_media_206_ded
 
     // Build a realistic binary MP4 payload (> 2 KiB) split across 4 signed chunks (2 v1 + 2 legacy).
     let mut mp4_bytes = Vec::with_capacity(2400);
-    mp4_bytes.extend_from_slice(&[0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', b'm', b'p', b'4', b'2']);
+    mp4_bytes.extend_from_slice(&[
+        0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', b'm', b'p', b'4', b'2',
+    ]);
     for i in 0..2388u32 {
         mp4_bytes.push((i % 251) as u8);
     }
     let expected_sha256 = hex::encode(Sha256::digest(&mp4_bytes));
     let expected_repr_digest = rfc9530_sha256_digest(&mp4_bytes);
-    let data_url = format!("data:video/mp4;name=clip.mp4;base64,{}", BASE64_STD.encode(&mp4_bytes));
+    let data_url = format!(
+        "data:video/mp4;name=clip.mp4;base64,{}",
+        BASE64_STD.encode(&mp4_bytes)
+    );
 
     let part_size = data_url.len().div_ceil(4);
     let mut chunk_txs = Vec::new();
@@ -747,7 +812,10 @@ async fn test_end_to_end_tpu_stage_notify_prewarm_zero_chunk_reads_media_206_ded
         .await?;
     assert_eq!(blast_resp.status(), StatusCode::OK);
     let blast_json: Value = blast_resp.json().await?;
-    assert_eq!(blast_json.get("txs_staged").and_then(Value::as_u64), Some(4));
+    assert_eq!(
+        blast_json.get("txs_staged").and_then(Value::as_u64),
+        Some(4)
+    );
 
     // 2. Register finalized code_in header tx + confirm 3 chunk sigs in gSFA and 1 via getSignatureStatuses fallback!
     let src_sig = make_sol_sig(111);
@@ -821,25 +889,40 @@ async fn test_end_to_end_tpu_stage_notify_prewarm_zero_chunk_reads_media_206_ded
         .send()
         .await?;
     assert_eq!(r200.status(), StatusCode::OK);
-    assert_eq!(r200.headers().get("content-type").and_then(|v| v.to_str().ok()), Some("video/mp4"));
     assert_eq!(
-        r200.headers().get("repr-digest").and_then(|v| v.to_str().ok()),
+        r200.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("video/mp4")
+    );
+    assert_eq!(
+        r200.headers()
+            .get("repr-digest")
+            .and_then(|v| v.to_str().ok()),
         Some(expected_repr_digest.as_str())
     );
     assert_eq!(
-        r200.headers().get("content-digest").and_then(|v| v.to_str().ok()),
+        r200.headers()
+            .get("content-digest")
+            .and_then(|v| v.to_str().ok()),
         Some(expected_repr_digest.as_str())
     );
     assert_eq!(
-        r200.headers().get("x-iq-digest").and_then(|v| v.to_str().ok()),
+        r200.headers()
+            .get("x-iq-digest")
+            .and_then(|v| v.to_str().ok()),
         Some(format!("sha256={expected_sha256}").as_str())
     );
     assert_eq!(
-        r200.headers().get("content-security-policy").and_then(|v| v.to_str().ok()),
+        r200.headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok()),
         Some("default-src 'none'; sandbox")
     );
     assert_eq!(
-        r200.headers().get("x-content-type-options").and_then(|v| v.to_str().ok()),
+        r200.headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
         Some("nosniff")
     );
     assert_eq!(r200.bytes().await?.as_ref(), mp4_bytes.as_slice());
@@ -854,11 +937,15 @@ async fn test_end_to_end_tpu_stage_notify_prewarm_zero_chunk_reads_media_206_ded
         .await?;
     assert_eq!(r206.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(
-        r206.headers().get("content-range").and_then(|v| v.to_str().ok()),
+        r206.headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok()),
         Some(format!("bytes 0-63/{}", mp4_bytes.len()).as_str())
     );
     assert_eq!(
-        r206.headers().get("repr-digest").and_then(|v| v.to_str().ok()),
+        r206.headers()
+            .get("repr-digest")
+            .and_then(|v| v.to_str().ok()),
         Some(expected_repr_digest.as_str())
     );
     assert!(r206.headers().get("content-digest").is_none());
@@ -874,13 +961,17 @@ async fn test_end_to_end_tpu_stage_notify_prewarm_zero_chunk_reads_media_206_ded
         .await?;
     assert_eq!(r416.status(), StatusCode::RANGE_NOT_SATISFIABLE);
     assert_eq!(
-        r416.headers().get("repr-digest").and_then(|v| v.to_str().ok()),
+        r416.headers()
+            .get("repr-digest")
+            .and_then(|v| v.to_str().ok()),
         Some(expected_repr_digest.as_str())
     );
     assert!(r416.headers().get("content-digest").is_none());
     assert!(r416.headers().get("x-iq-digest").is_none());
     assert_eq!(
-        r416.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+        r416.headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
         Some("no-store")
     );
 
@@ -907,8 +998,14 @@ async fn test_end_to_end_tpu_stage_notify_prewarm_zero_chunk_reads_media_206_ded
     assert_eq!(d200.status(), StatusCode::OK);
     let d200_json: Value = d200.json().await?;
     assert_eq!(d200_json.get("found").and_then(Value::as_bool), Some(true));
-    assert_eq!(d200_json.get("txSig").and_then(Value::as_str), Some(src_sig.as_str()));
-    assert_eq!(d200_json.get("mime").and_then(Value::as_str), Some("video/mp4"));
+    assert_eq!(
+        d200_json.get("txSig").and_then(Value::as_str),
+        Some(src_sig.as_str())
+    );
+    assert_eq!(
+        d200_json.get("mime").and_then(Value::as_str),
+        Some("video/mp4")
+    );
     assert_eq!(
         d200_json.get("byteLength").and_then(Value::as_u64),
         Some(u64::try_from(mp4_bytes.len()).unwrap_or(0))
@@ -922,7 +1019,10 @@ async fn test_end_to_end_tpu_stage_notify_prewarm_zero_chunk_reads_media_206_ded
         .await?;
     assert_eq!(poster_resp.status(), StatusCode::OK);
     assert_eq!(
-        poster_resp.headers().get("content-type").and_then(|v| v.to_str().ok()),
+        poster_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
         Some("image/png")
     );
     assert_eq!(poster_resp.bytes().await?.as_ref(), png_bytes);
@@ -947,14 +1047,20 @@ async fn test_end_to_end_tpu_stage_notify_prewarm_zero_chunk_reads_media_206_ded
         .await?;
     assert_eq!(bad_poster_resp.status(), StatusCode::OK);
     assert_ne!(
-        bad_poster_resp.headers().get("content-type").and_then(|v| v.to_str().ok()),
+        bad_poster_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
         Some("image/png")
     );
 
     // Invalid network parameter on /dedup/:sha256 -> 400 Bad Request
     let d_bad_net = h
         .client
-        .get(format!("{}/dedup/{expected_sha256}?network=__proto__", h.base_url))
+        .get(format!(
+            "{}/dedup/{expected_sha256}?network=__proto__",
+            h.base_url
+        ))
         .send()
         .await?;
     assert_eq!(d_bad_net.status(), StatusCode::BAD_REQUEST);
@@ -996,7 +1102,10 @@ async fn test_staged_ingest_rejects_tampered_and_unlanded_chunks_without_poisoni
     let session_bytes = [66u8; 32];
     let session_pda = bs58::encode(session_bytes).into_string();
 
-    let payload = format!("data:video/mp4;base64,{}", BASE64_STD.encode(b"valid-video-bytes"));
+    let payload = format!(
+        "data:video/mp4;base64,{}",
+        BASE64_STD.encode(b"valid-video-bytes")
+    );
     let ix_data = build_post_chunk_data(0, &payload);
     let (mut raw_tx, tx_sig) = build_signed_v1_tx(
         &signer,
@@ -1006,7 +1115,12 @@ async fn test_staged_ingest_rejects_tampered_and_unlanded_chunks_without_poisoni
     );
 
     // 1. Tamper 1 byte in staged chunk on disk -> MUST reject (rejected_tampered >= 1) and NOT cache!
-    let stage_root = h.state.config.staged_chunk_dir.as_ref().ok_or("missing stage dir")?;
+    let stage_root = h
+        .state
+        .config
+        .staged_chunk_dir
+        .as_ref()
+        .ok_or("missing stage dir")?;
     let sess_dir = stage_root.join(&session_pda);
     std::fs::create_dir_all(&sess_dir)?;
     if let Some(last) = raw_tx.last_mut() {
@@ -1041,7 +1155,11 @@ async fn test_staged_ingest_rejects_tampered_and_unlanded_chunks_without_poisoni
         &[(2, &[0, 1], &ix_data)],
     );
     std::fs::write(sess_dir.join("0.tx"), &good_tx)?;
-    h.mock.sigs_for_addr.lock().await.insert(session_pda.clone(), Vec::new());
+    h.mock
+        .sigs_for_addr
+        .lock()
+        .await
+        .insert(session_pda.clone(), Vec::new());
 
     let src_unlanded = make_sol_sig(141);
     h.mock.txs.lock().await.insert(
@@ -1115,7 +1233,13 @@ async fn test_staged_ingest_rejects_tampered_and_unlanded_chunks_without_poisoni
 async fn test_compact_codecs_hls_media_limits_and_disk_head_page_refresh() -> TestResult {
     // Use 1 MiB max media limit to test configurable IQ_MAX_MEDIA_MIB enforcement.
     let shared_cache = tempfile::tempdir()?;
-    let h = spawn_unified(TpuMode::Disabled, false, 1, Some(shared_cache.path().to_path_buf())).await?;
+    let h = spawn_unified(
+        TpuMode::Disabled,
+        false,
+        1,
+        Some(shared_cache.path().to_path_buf()),
+    )
+    .await?;
     let signer = make_sol_pubkey(160);
 
     // 1. base128 video/mp4
@@ -1150,7 +1274,13 @@ async fn test_compact_codecs_hls_media_limits_and_disk_head_page_refresh() -> Te
         .send()
         .await?;
     assert_eq!(r_z85.status(), StatusCode::OK);
-    assert_eq!(r_z85.headers().get("content-type").and_then(|v| v.to_str().ok()), Some("audio/mpeg"));
+    assert_eq!(
+        r_z85
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("audio/mpeg")
+    );
     assert_eq!(r_z85.bytes().await?.as_ref(), raw_z85);
 
     // 3. Passive HLS (.m3u8 + .ts) with strict sandbox CSP + nosniff + Range 206
@@ -1159,7 +1289,10 @@ async fn test_compact_codecs_hls_media_limits_and_disk_head_page_refresh() -> Te
     h.mock.txs.lock().await.insert(
         sig_m3u8.clone(),
         sol_ok_tx(
-            &format!("data:application/vnd.apple.mpegurl;base64,{}", BASE64_STD.encode(m3u8_body)),
+            &format!(
+                "data:application/vnd.apple.mpegurl;base64,{}",
+                BASE64_STD.encode(m3u8_body)
+            ),
             &[&signer],
         ),
     );
@@ -1170,11 +1303,17 @@ async fn test_compact_codecs_hls_media_limits_and_disk_head_page_refresh() -> Te
         .await?;
     assert_eq!(r_m3u8.status(), StatusCode::OK);
     assert_eq!(
-        r_m3u8.headers().get("content-type").and_then(|v| v.to_str().ok()),
+        r_m3u8
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
         Some("application/vnd.apple.mpegurl")
     );
     assert_eq!(
-        r_m3u8.headers().get("content-security-policy").and_then(|v| v.to_str().ok()),
+        r_m3u8
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok()),
         Some("default-src 'none'; sandbox")
     );
     assert_eq!(r_m3u8.bytes().await?.as_ref(), m3u8_body);
@@ -1195,7 +1334,12 @@ async fn test_compact_codecs_hls_media_limits_and_disk_head_page_refresh() -> Te
         .send()
         .await?;
     assert_eq!(r_ts.status(), StatusCode::PARTIAL_CONTENT);
-    assert_eq!(r_ts.headers().get("content-type").and_then(|v| v.to_str().ok()), Some("video/mp2t"));
+    assert_eq!(
+        r_ts.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("video/mp2t")
+    );
     assert!(r_ts.headers().get("repr-digest").is_some());
     assert!(r_ts.headers().get("content-digest").is_none());
     assert_eq!(r_ts.bytes().await?.len(), 188);
@@ -1210,7 +1354,11 @@ async fn test_compact_codecs_hls_media_limits_and_disk_head_page_refresh() -> Te
         ),
     );
     assert_eq!(
-        h.client.get(format!("{}/media/{sig_svg}", h.base_url)).send().await?.status(),
+        h.client
+            .get(format!("{}/media/{sig_svg}", h.base_url))
+            .send()
+            .await?
+            .status(),
         StatusCode::UNSUPPORTED_MEDIA_TYPE
     );
 
@@ -1224,7 +1372,11 @@ async fn test_compact_codecs_hls_media_limits_and_disk_head_page_refresh() -> Te
         ),
     );
     assert_eq!(
-        h.client.get(format!("{}/media/{sig_big}", h.base_url)).send().await?.status(),
+        h.client
+            .get(format!("{}/media/{sig_big}", h.base_url))
+            .send()
+            .await?
+            .status(),
         StatusCode::PAYLOAD_TOO_LARGE
     );
 
@@ -1235,7 +1387,11 @@ async fn test_compact_codecs_hls_media_limits_and_disk_head_page_refresh() -> Te
         sol_ok_tx("data:video/mp4;base64,AB==", &[&signer]),
     );
     assert_eq!(
-        h.client.get(format!("{}/media/{sig_noncanon}", h.base_url)).send().await?.status(),
+        h.client
+            .get(format!("{}/media/{sig_noncanon}", h.base_url))
+            .send()
+            .await?
+            .status(),
         StatusCode::UNPROCESSABLE_ENTITY
     );
 
@@ -1250,7 +1406,9 @@ async fn test_compact_codecs_hls_media_limits_and_disk_head_page_refresh() -> Te
     );
     h.mock.sigs_for_addr.lock().await.insert(
         table_pda.clone(),
-        vec![json!({ "signature": row1_sig, "err": Value::Null, "confirmationStatus": "finalized" })],
+        vec![
+            json!({ "signature": row1_sig, "err": Value::Null, "confirmationStatus": "finalized" }),
+        ],
     );
 
     let rows_initial: Value = h
@@ -1263,10 +1421,19 @@ async fn test_compact_codecs_hls_media_limits_and_disk_head_page_refresh() -> Te
     assert_eq!(rows_initial.get("count").and_then(Value::as_u64), Some(1));
 
     // Boot fresh gateway instance on same disk cache dir (empty L1 memory, head page on disk!).
-    let h2 = spawn_unified(TpuMode::Disabled, false, 100, Some(shared_cache.path().to_path_buf())).await?;
+    let h2 = spawn_unified(
+        TpuMode::Disabled,
+        false,
+        100,
+        Some(shared_cache.path().to_path_buf()),
+    )
+    .await?;
     h2.mock.txs.lock().await.insert(
         row2_sig.clone(),
-        sol_ok_tx("{\"title\":\"row-two-without-notify\"}", &[&signer, &table_pda]),
+        sol_ok_tx(
+            "{\"title\":\"row-two-without-notify\"}",
+            &[&signer, &table_pda],
+        ),
     );
     h2.mock.sigs_for_addr.lock().await.insert(
         table_pda.clone(),
@@ -1302,7 +1469,10 @@ async fn test_compact_codecs_hls_media_limits_and_disk_head_page_refresh() -> Te
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(saw_two, "disk-promoted head page failed to catch up unseen on-chain row");
+    assert!(
+        saw_two,
+        "disk-promoted head page failed to catch up unseen on-chain row"
+    );
 
     // 6. Verify /health exposes media, prewarm, stagedIngest, and tpu metadata cleanly.
     let health: Value = h2
@@ -1335,7 +1505,8 @@ fn split_misaligned_chunks(input: &str, sizes: &[usize]) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn test_incremental_chunked_streaming_base64_z85_base128_split_headers_and_451() -> TestResult {
+async fn test_incremental_chunked_streaming_base64_z85_base128_split_headers_and_451() -> TestResult
+{
     // 1. Multi-chunk streaming across base64, z85, and base128 with > 48 KiB payloads,
     //    split headers ("da", "ta:video/", ...), and deliberately misaligned prime chunk sizes.
     let h = spawn_unified(TpuMode::LocalMock { validators: 2 }, true, 1, None).await?;
@@ -1415,7 +1586,8 @@ async fn test_incremental_chunked_streaming_base64_z85_base128_split_headers_and
     let writer_bytes = signer.verifying_key().to_bytes();
     let writer_bs58 = bs58::encode(writer_bytes).into_string();
 
-    for (codec_idx, &(enc_name, seed_byte)) in [("z85", 190u8), ("base128", 191u8)].iter().enumerate()
+    for (codec_idx, &(enc_name, seed_byte)) in
+        [("z85", 190u8), ("base128", 191u8)].iter().enumerate()
     {
         let session_bytes = [seed_byte; 32];
         let session_pda = bs58::encode(session_bytes).into_string();
@@ -1424,7 +1596,10 @@ async fn test_incremental_chunked_streaming_base64_z85_base128_split_headers_and
             .collect();
         let expected_sha = hex::encode(Sha256::digest(&payload_bytes));
         let data_url = if enc_name == "z85" {
-            format!("data:video/mp4;name=staged.mp4;z85,{}", encode_z85(&payload_bytes))
+            format!(
+                "data:video/mp4;name=staged.mp4;z85,{}",
+                encode_z85(&payload_bytes)
+            )
         } else {
             format!(
                 "data:video/mp4;name=staged.mp4;base128,{}",
@@ -1522,7 +1697,10 @@ async fn test_incremental_chunked_streaming_base64_z85_base128_split_headers_and
         .send()
         .await?;
     assert_eq!(block_resp.status(), StatusCode::CREATED);
-    let denied_url = format!("data:video/mp4;base64,{}", BASE64_STD.encode(b"blocked-video"));
+    let denied_url = format!(
+        "data:video/mp4;base64,{}",
+        BASE64_STD.encode(b"blocked-video")
+    );
     let denied_res = stream_media_chunks_to_disk(
         &h.state.cache,
         "solana",
@@ -1552,7 +1730,8 @@ async fn test_content_dedup_composite_pk_solana_evm_coexistence_legacy_migration
     let legacy_dir = tempfile::tempdir()?;
     let db_path = legacy_dir.path().join("cache.db");
     let legacy_sha_sol = hex::encode(Sha256::digest(b"legacy-solana-blob"));
-    let legacy_sha_evm_upper = hex::encode(Sha256::digest(b"legacy-sepolia-blob")).to_ascii_uppercase();
+    let legacy_sha_evm_upper =
+        hex::encode(Sha256::digest(b"legacy-sepolia-blob")).to_ascii_uppercase();
     let legacy_sha_evm = legacy_sha_evm_upper.to_ascii_lowercase();
     let legacy_sol_sig = make_sol_sig(210);
     let legacy_evm_hash = format!("0x{}", "ab".repeat(32));
@@ -1593,7 +1772,13 @@ async fn test_content_dedup_composite_pk_solana_evm_coexistence_legacy_migration
     }
 
     // 2. Boot gateway on the legacy DB -> automatic atomic migration to PRIMARY KEY (sha256, network).
-    let h = spawn_unified(TpuMode::Disabled, false, 100, Some(legacy_dir.path().to_path_buf())).await?;
+    let h = spawn_unified(
+        TpuMode::Disabled,
+        false,
+        100,
+        Some(legacy_dir.path().to_path_buf()),
+    )
+    .await?;
 
     {
         let conn = rusqlite::Connection::open(&db_path)?;
@@ -1608,7 +1793,10 @@ async fn test_content_dedup_composite_pk_solana_evm_coexistence_legacy_migration
     // Legacy rows survived migration losslessly (including uppercase -> lowercase normalization).
     let leg_sol: Value = h
         .client
-        .get(format!("{}/dedup/{legacy_sha_sol}?network=solana", h.base_url))
+        .get(format!(
+            "{}/dedup/{legacy_sha_sol}?network=solana",
+            h.base_url
+        ))
         .send()
         .await?
         .json()
@@ -1620,7 +1808,10 @@ async fn test_content_dedup_composite_pk_solana_evm_coexistence_legacy_migration
     );
     let leg_evm: Value = h
         .client
-        .get(format!("{}/dedup/{legacy_sha_evm}?network=sepolia", h.base_url))
+        .get(format!(
+            "{}/dedup/{legacy_sha_evm}?network=sepolia",
+            h.base_url
+        ))
         .send()
         .await?
         .json()
@@ -1678,7 +1869,10 @@ async fn test_content_dedup_composite_pk_solana_evm_coexistence_legacy_migration
         .await?;
     assert_eq!(d_sol.status(), StatusCode::OK);
     let d_sol_json: Value = d_sol.json().await?;
-    assert_eq!(d_sol_json.get("network").and_then(Value::as_str), Some("solana"));
+    assert_eq!(
+        d_sol_json.get("network").and_then(Value::as_str),
+        Some("solana")
+    );
     assert_eq!(
         d_sol_json.get("txSig").and_then(Value::as_str),
         Some(sol_sig.as_str())
@@ -1796,10 +1990,19 @@ async fn test_content_dedup_composite_pk_solana_evm_coexistence_legacy_migration
     );
 
     // 5. Re-open gateway on the migrated DB to prove migration check is idempotent.
-    let h2 = spawn_unified(TpuMode::Disabled, false, 100, Some(legacy_dir.path().to_path_buf())).await?;
+    let h2 = spawn_unified(
+        TpuMode::Disabled,
+        false,
+        100,
+        Some(legacy_dir.path().to_path_buf()),
+    )
+    .await?;
     assert_eq!(
         h2.client
-            .get(format!("{}/dedup/{legacy_sha_sol}?network=solana", h2.base_url))
+            .get(format!(
+                "{}/dedup/{legacy_sha_sol}?network=solana",
+                h2.base_url
+            ))
             .send()
             .await?
             .status(),
@@ -1919,7 +2122,9 @@ async fn resigned_unlanded_chunk_selective_rpc_fallback() -> TestResult {
         .await?;
     assert_eq!(r206.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(
-        r206.headers().get("content-range").and_then(|v| v.to_str().ok()),
+        r206.headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok()),
         Some(format!("bytes 0-15/{}", payload.len()).as_str())
     );
     assert_eq!(r206.bytes().await?.as_ref(), &payload[..16]);
@@ -1953,7 +2158,11 @@ async fn inflight_client_drop_does_not_wedge() -> TestResult {
     )
     .await;
     assert!(timed_out.is_err(), "caller future should time out and drop");
-    assert_eq!(inflight.active_count().await, 1, "detached leader still running");
+    assert_eq!(
+        inflight.active_count().await,
+        1,
+        "detached leader still running"
+    );
 
     // Wait for detached leader to finish; slot must clear cleanly and never stay wedged.
     for _ in 0..50 {
@@ -1966,7 +2175,7 @@ async fn inflight_client_drop_does_not_wedge() -> TestResult {
     assert_eq!(inflight.active_count().await, 0);
 
     // Subsequent request for the same key must execute cleanly (not hang on a dead slot).
-    let (val, was_coalesced) = inflight.run("media:qwen", || async { 99u64 }).await;
+    let (val, was_coalesced) = inflight.run("media:qwen", || async { 99u64 }).await?;
     assert_eq!(val, 99);
     assert!(!was_coalesced);
     assert_eq!(inflight.active_count().await, 0);
@@ -1974,7 +2183,8 @@ async fn inflight_client_drop_does_not_wedge() -> TestResult {
 }
 
 #[tokio::test]
-async fn iq_session_patch_v1_overlays_missing_staged_chunks_and_fails_closed_on_sha256_mismatch() -> TestResult {
+async fn iq_session_patch_v1_overlays_missing_staged_chunks_and_fails_closed_on_sha256_mismatch()
+-> TestResult {
     use sha2::{Digest, Sha256};
 
     let h = spawn_unified(TpuMode::Disabled, true, 100, None).await?;
@@ -1985,8 +2195,8 @@ async fn iq_session_patch_v1_overlays_missing_staged_chunks_and_fails_closed_on_
     let base_session_pda = bs58::encode(base_session_bytes).into_string();
 
     // Build a 4-chunk base session where chunk 2 failed to land on Solana (missing from chain + disk).
-    let raw_binary: Vec<u8> = b"GGUF\x03\x00\x00\x00patched-qwen35-model-weights-payload-verified-100pct"
-        .to_vec();
+    let raw_binary: Vec<u8> =
+        b"GGUF\x03\x00\x00\x00patched-qwen35-model-weights-payload-verified-100pct".to_vec();
     let expected_sha256 = hex::encode(Sha256::digest(&raw_binary));
     let full_data_url = format!(
         "data:application/octet-stream;name=Huihui-Qwen3.5-0.8B-abliterated.Q4_K_M.gguf;base64,{}",
@@ -1996,11 +2206,16 @@ async fn iq_session_patch_v1_overlays_missing_staged_chunks_and_fails_closed_on_
     let chunks: Vec<String> = full_data_url
         .as_bytes()
         .chunks(chunk_size)
-        .map(|c| String::from_utf8(c.to_vec()).unwrap())
-        .collect();
+        .map(|c| String::from_utf8(c.to_vec()))
+        .collect::<Result<Vec<_>, _>>()?;
     assert_eq!(chunks.len(), 4);
 
-    let stage_root = h.state.config.staged_chunk_dir.as_ref().ok_or("missing stage dir")?;
+    let stage_root = h
+        .state
+        .config
+        .staged_chunk_dir
+        .as_ref()
+        .ok_or("missing stage dir")?;
     let base_sess_dir = stage_root.join(&base_session_pda);
     std::fs::create_dir_all(&base_sess_dir)?;
 
@@ -2081,7 +2296,10 @@ async fn iq_session_patch_v1_overlays_missing_staged_chunks_and_fails_closed_on_
         .await?;
     assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(
-        res.headers().get("content-range").unwrap().to_str()?,
+        res.headers()
+            .get("content-range")
+            .ok_or("missing content-range")?
+            .to_str()?,
         format!("bytes 0-15/{}", raw_binary.len())
     );
     let body = res.bytes().await?;
@@ -2139,10 +2357,7 @@ async fn iq_session_patch_v1_overlays_missing_staged_chunks_and_fails_closed_on_
     // 3. Multi-chunk staged session wrapped in `data:application/octet-stream;name=patch.json;base64,...`
     //    AND `data:application/json;name=patch.json;base64,...` MUST trigger `iq-session-patch-v1`
     //    BEFORE `stream_media_chunks_to_disk` commits the raw JSON!
-    for (idx_case, mime_prefix) in [
-        (0u8, "application/octet-stream"),
-        (1u8, "application/json"),
-    ] {
+    for (idx_case, mime_prefix) in [(0u8, "application/octet-stream"), (1u8, "application/json")] {
         let patch_sess_bytes = [120u8 + idx_case; 32];
         let patch_sess_pda = bs58::encode(patch_sess_bytes).into_string();
         let patch_sess_dir = stage_root.join(&patch_sess_pda);
@@ -2156,8 +2371,8 @@ async fn iq_session_patch_v1_overlays_missing_staged_chunks_and_fails_closed_on_
         let p_chunks: Vec<String> = wrapped_staged
             .as_bytes()
             .chunks(p_chunk_size)
-            .map(|c| String::from_utf8(c.to_vec()).unwrap())
-            .collect();
+            .map(|c| String::from_utf8(c.to_vec()))
+            .collect::<Result<Vec<_>, _>>()?;
         let mut p_landed = Vec::new();
         for (ci, c_text) in p_chunks.iter().enumerate() {
             let ix_data = build_post_chunk_data(ci as u32, c_text);
@@ -2193,7 +2408,11 @@ async fn iq_session_patch_v1_overlays_missing_staged_chunks_and_fails_closed_on_
             .await?;
         assert_eq!(res_staged.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(
-            res_staged.headers().get("content-range").unwrap().to_str()?,
+            res_staged
+                .headers()
+                .get("content-range")
+                .ok_or("missing content-range")?
+                .to_str()?,
             format!("bytes 0-15/{}", raw_binary.len())
         );
         let body_staged = res_staged.bytes().await?;
@@ -2232,7 +2451,11 @@ async fn iq_session_patch_v1_overlays_missing_staged_chunks_and_fails_closed_on_
         .await?;
     assert_eq!(res_healed.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(
-        res_healed.headers().get("content-range").unwrap().to_str()?,
+        res_healed
+            .headers()
+            .get("content-range")
+            .ok_or("missing content-range")?
+            .to_str()?,
         format!("bytes 0-15/{}", raw_binary.len())
     );
     let body_healed = res_healed.bytes().await?;

@@ -160,7 +160,8 @@ pub fn parse_manifest(raw: &Value) -> Result<SiteManifest, &'static str> {
         }
     }
 
-    let (fallback, fallback_path) = if let Some(fb) = obj.get("fallback").and_then(Value::as_object) {
+    let (fallback, fallback_path) = if let Some(fb) = obj.get("fallback").and_then(Value::as_object)
+    {
         let fb_id = fb
             .get("id")
             .or_else(|| fb.get("txId"))
@@ -197,7 +198,11 @@ pub fn parse_manifest(raw: &Value) -> Result<SiteManifest, &'static str> {
     }
 
     Ok(SiteManifest {
-        version: if version >= 2 || fallback.is_some() { 2 } else { 1 },
+        version: if version >= 2 || fallback.is_some() {
+            2
+        } else {
+            1
+        },
         index_path,
         files,
         fallback,
@@ -279,11 +284,7 @@ pub fn is_safe_site_path(path: &str) -> bool {
 }
 
 pub fn mime_type_for_path(path: &str) -> &'static str {
-    let ext = path
-        .rsplit('.')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
         "html" | "htm" => "text/html; charset=utf-8",
         "css" => "text/css; charset=utf-8",
@@ -329,7 +330,10 @@ pub fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return Some("image/webp");
     }
-    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" && (&bytes[8..12] == b"avif" || &bytes[8..12] == b"avis") {
+    if bytes.len() >= 12
+        && &bytes[4..8] == b"ftyp"
+        && (&bytes[8..12] == b"avif" || &bytes[8..12] == b"avis")
+    {
         return Some("image/avif");
     }
     if is_svg_payload(bytes) {
@@ -461,22 +465,58 @@ pub fn normalize_host_header(raw: Option<&str>) -> Option<String> {
     if raw_str.is_empty() || raw_str.len() > 255 {
         return None;
     }
-    // Reject any characters that could break URL or HTML attribute parsing.
-    if !raw_str.bytes().all(|b| {
-        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']')
-    }) {
+    // Reject any characters that could break URL, header, or HTML attribute parsing.
+    if !raw_str
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
+    {
         return None;
     }
     let lower = raw_str.to_ascii_lowercase();
-    if lower.starts_with('[') {
-        if !lower.contains(']') {
-            return None;
+    if let Some(after_open) = lower.strip_prefix('[') {
+        let (addr_str, rest) = after_open.split_once(']')?;
+        addr_str.parse::<std::net::Ipv6Addr>().ok()?;
+        if !rest.is_empty() {
+            let port_str = rest.strip_prefix(':')?;
+            let port: u16 = port_str.parse().ok()?;
+            if port == 0 || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
         }
         return Some(lower);
     }
-    let host_only = lower.split(':').next().unwrap_or("");
-    if host_only.is_empty() || host_only.starts_with('.') || host_only.ends_with('.') || host_only.contains("..") {
+    if lower.contains('[') || lower.contains(']') {
         return None;
+    }
+    let (host_only, port_opt) = match lower.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (lower.as_str(), None),
+    };
+    if let Some(port_str) = port_opt {
+        let port: u16 = port_str.parse().ok()?;
+        if port == 0 || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    if host_only.is_empty()
+        || host_only.len() > 253
+        || host_only.starts_with('.')
+        || host_only.ends_with('.')
+        || host_only.contains("..")
+    {
+        return None;
+    }
+    for label in host_only.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return None;
+        }
     }
     Some(lower)
 }

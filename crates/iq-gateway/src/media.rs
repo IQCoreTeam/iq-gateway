@@ -119,7 +119,10 @@ fn is_valid_name_param(val: &str) -> bool {
             continue;
         }
         if !(b.is_ascii_alphanumeric()
-            || matches!(b, b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')' | b'-'))
+            || matches!(
+                b,
+                b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')' | b'-'
+            ))
         {
             return false;
         }
@@ -166,7 +169,9 @@ pub fn parse_data_url_header_prefix(header: &str) -> Option<(String, MediaEncodi
 /// short header prefix (`<= 4096` bytes) without allocating or regex backtracking.
 pub fn parse_data_url_header(raw: &str) -> Option<(String, MediaEncoding, &str)> {
     let probe_end = raw.len().min(MAX_DATA_URL_HEADER_LEN);
-    let comma_idx = raw.as_bytes()[..probe_end].iter().position(|&b| b == b',')?;
+    let comma_idx = raw.as_bytes()[..probe_end]
+        .iter()
+        .position(|&b| b == b',')?;
     let header = raw.get(..comma_idx)?;
     let (mime, encoding) = parse_data_url_header_prefix(header)?;
     let payload = raw.get(comma_idx + 1..)?;
@@ -268,9 +273,9 @@ impl<W: Write> StreamingCodecDecoder<W> {
         }
         let slice = &self.out_buf[..self.out_pos];
         self.hasher.update(slice);
-        self.writer
-            .write_all(slice)
-            .map_err(|e| MediaError::new(StatusCode::BAD_GATEWAY, format!("disk write error: {e}")))?;
+        self.writer.write_all(slice).map_err(|e| {
+            MediaError::new(StatusCode::BAD_GATEWAY, format!("disk write error: {e}"))
+        })?;
         self.total_written += self.out_pos;
         self.out_pos = 0;
         Ok(())
@@ -291,10 +296,7 @@ impl<W: Write> StreamingCodecDecoder<W> {
         Ok(())
     }
 
-    fn decode_b64_quantum(
-        &mut self,
-        q: [u8; 4],
-    ) -> Result<(bool, bool), MediaError> {
+    fn decode_b64_quantum(&mut self, q: [u8; 4]) -> Result<(bool, bool), MediaError> {
         let v0 = b64_val(q[0]);
         let v1 = b64_val(q[1]);
         let v2 = b64_val(q[2]);
@@ -428,7 +430,10 @@ impl<W: Write> StreamingCodecDecoder<W> {
                     pending_noncanon_pad,
                 };
             }
-            CodecState::Z85 { mut rem, mut rem_len } => {
+            CodecState::Z85 {
+                mut rem,
+                mut rem_len,
+            } => {
                 let min_decoded = (self.total_input_bytes / 5)
                     .saturating_mul(4)
                     .saturating_add((self.total_input_bytes % 5).saturating_sub(1));
@@ -772,7 +777,8 @@ where
                         )
                     })?;
                     let writer = factory()?;
-                    let mut codec = StreamingCodecDecoder::new(encoding, self.max_media_bytes, writer);
+                    let mut codec =
+                        StreamingCodecDecoder::new(encoding, self.max_media_bytes, writer);
                     let remainder = &input[rel_comma + 1..];
                     if !remainder.is_empty() {
                         codec.push_bytes(remainder)?;
@@ -1340,7 +1346,9 @@ pub fn parse_session_patch_v1(
         if idx >= total_chunks {
             return Some(Err(MediaError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
-                format!("iq-session-patch-v1 patch chunk index {idx} >= totalChunks {total_chunks}"),
+                format!(
+                    "iq-session-patch-v1 patch chunk index {idx} >= totalChunks {total_chunks}"
+                ),
             )));
         }
         let Some(chunk_str) = val.as_str() else {
@@ -1375,7 +1383,16 @@ pub fn stream_media_chunks_to_disk<I>(
 where
     I: IntoIterator<Item = Result<String, MediaError>>,
 {
-    stream_media_chunks_to_disk_verified(cache, network, id, chunks, max_media_bytes, None, None, None)
+    stream_media_chunks_to_disk_verified(
+        cache,
+        network,
+        id,
+        chunks,
+        max_media_bytes,
+        None,
+        None,
+        None,
+    )
 }
 
 /// Like `stream_media_chunks_to_disk`, with optional fail-closed SHA-256 verification,
@@ -1394,9 +1411,9 @@ pub fn stream_media_chunks_to_disk_verified<I>(
 where
     I: IntoIterator<Item = Result<String, MediaError>>,
 {
-    let target = cache
-        .prepare_media_write(network, id)
-        .map_err(|e| MediaError::new(StatusCode::BAD_GATEWAY, format!("prepare media write: {e}")))?;
+    let target = cache.prepare_media_write(network, id).map_err(|e| {
+        MediaError::new(StatusCode::BAD_GATEWAY, format!("prepare media write: {e}"))
+    })?;
 
     let tmp_path = target.bin_tmp_path.clone();
     let decode_res = (|| -> Result<(String, u64, String), MediaError> {
@@ -1407,9 +1424,9 @@ where
                 })?;
                 Ok(BufWriter::with_capacity(64 * 1024, file))
             })?;
-        writer
-            .flush()
-            .map_err(|e| MediaError::new(StatusCode::BAD_GATEWAY, format!("flush tmp file: {e}")))?;
+        writer.flush().map_err(|e| {
+            MediaError::new(StatusCode::BAD_GATEWAY, format!("flush tmp file: {e}"))
+        })?;
         Ok((mime, byte_length, sha256))
     })();
 
@@ -1491,18 +1508,19 @@ pub fn stream_media_to_disk(
         ));
     }
 
-    let target = cache
-        .prepare_media_write(network, id)
-        .map_err(|e| MediaError::new(StatusCode::BAD_GATEWAY, format!("prepare media write: {e}")))?;
+    let target = cache.prepare_media_write(network, id).map_err(|e| {
+        MediaError::new(StatusCode::BAD_GATEWAY, format!("prepare media write: {e}"))
+    })?;
 
     let decode_res = (|| -> Result<(u64, String), MediaError> {
-        let file = File::create(&target.bin_tmp_path)
-            .map_err(|e| MediaError::new(StatusCode::BAD_GATEWAY, format!("create tmp file: {e}")))?;
+        let file = File::create(&target.bin_tmp_path).map_err(|e| {
+            MediaError::new(StatusCode::BAD_GATEWAY, format!("create tmp file: {e}"))
+        })?;
         let mut writer = BufWriter::with_capacity(64 * 1024, file);
         let pair = decode_into_writer(encoding, payload, max_media_bytes, &mut writer)?;
-        writer
-            .flush()
-            .map_err(|e| MediaError::new(StatusCode::BAD_GATEWAY, format!("flush tmp file: {e}")))?;
+        writer.flush().map_err(|e| {
+            MediaError::new(StatusCode::BAD_GATEWAY, format!("flush tmp file: {e}"))
+        })?;
         Ok(pair)
     })();
 
@@ -1541,10 +1559,19 @@ pub fn media_prewarm_src(row: &Value, tx_sig: &str) -> Option<String> {
         return None;
     }
     let is_media_row = obj.get("poster").and_then(Value::as_str).is_some()
-        || obj.get("dur").and_then(Value::as_f64).is_some_and(f64::is_finite)
-        || obj.get("res").and_then(Value::as_f64).is_some_and(f64::is_finite)
+        || obj
+            .get("dur")
+            .and_then(Value::as_f64)
+            .is_some_and(f64::is_finite)
+        || obj
+            .get("res")
+            .and_then(Value::as_f64)
+            .is_some_and(f64::is_finite)
         || obj.get("res").and_then(Value::as_str).is_some()
-        || obj.get("size").and_then(Value::as_f64).is_some_and(f64::is_finite);
+        || obj
+            .get("size")
+            .and_then(Value::as_f64)
+            .is_some_and(f64::is_finite);
     is_media_row.then(|| src.to_string())
 }
 

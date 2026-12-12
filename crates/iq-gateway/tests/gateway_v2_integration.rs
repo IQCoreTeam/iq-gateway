@@ -475,7 +475,10 @@ async fn test_notify_64k_cap_returns_413_without_hitting_rpc() -> TestResult {
 
     let evm_resp = h
         .client
-        .post(format!("{}/table/myroot/posts/notify?network=sepolia", h.base_url))
+        .post(format!(
+            "{}/table/myroot/posts/notify?network=sepolia",
+            h.base_url
+        ))
         .header("content-type", "application/json")
         .body(big_body)
         .send()
@@ -656,7 +659,10 @@ async fn test_evm_token_address_gate_and_bigint_u128_thresholds() -> TestResult 
         .await?;
     assert_eq!(rich_resp.status(), StatusCode::OK);
     let rich_json: Value = rich_resp.json().await?;
-    assert_eq!(rich_json.get("meetsGate").and_then(Value::as_bool), Some(true));
+    assert_eq!(
+        rich_json.get("meetsGate").and_then(Value::as_bool),
+        Some(true)
+    );
     assert_eq!(
         rich_json.get("tokenAddress").and_then(Value::as_str),
         Some(VALID_EVM_TOKEN)
@@ -676,7 +682,10 @@ async fn test_evm_token_address_gate_and_bigint_u128_thresholds() -> TestResult 
         .await?;
     assert_eq!(poor_resp.status(), StatusCode::OK);
     let poor_json: Value = poor_resp.json().await?;
-    assert_eq!(poor_json.get("meetsGate").and_then(Value::as_bool), Some(false));
+    assert_eq!(
+        poor_json.get("meetsGate").and_then(Value::as_bool),
+        Some(false)
+    );
     assert_eq!(
         poor_json.get("gateResult").and_then(Value::as_str),
         Some("GateDenied")
@@ -765,7 +774,10 @@ async fn test_solana_and_evm_notify_fail_closed_and_index_fts5() -> TestResult {
     let good_sig = make_sol_sig(32);
     h.mock.sol_txs.lock().await.insert(
         good_sig.clone(),
-        sol_ok_tx("{\"body\":\"verified quantum beacon\"}", &[&signer, &target_pda]),
+        sol_ok_tx(
+            "{\"body\":\"verified quantum beacon\"}",
+            &[&signer, &target_pda],
+        ),
     );
     let r_ok = h
         .client
@@ -815,7 +827,10 @@ async fn test_solana_and_evm_notify_fail_closed_and_index_fts5() -> TestResult {
         .insert(evm_reverted.clone(), json!({ "status": "0x0" }));
     let evm_r_400 = h
         .client
-        .post(format!("{}/table/app1/chat/notify?network=sepolia", h.base_url))
+        .post(format!(
+            "{}/table/app1/chat/notify?network=sepolia",
+            h.base_url
+        ))
         .json(&json!({ "txHash": evm_reverted }))
         .send()
         .await?;
@@ -837,7 +852,10 @@ async fn test_solana_and_evm_notify_fail_closed_and_index_fts5() -> TestResult {
         .insert(evm_wrong_to.clone(), json!({ "status": "0x1" }));
     let evm_r_403 = h
         .client
-        .post(format!("{}/table/app1/chat/notify?network=sepolia", h.base_url))
+        .post(format!(
+            "{}/table/app1/chat/notify?network=sepolia",
+            h.base_url
+        ))
         .json(&json!({ "txHash": evm_wrong_to }))
         .send()
         .await?;
@@ -859,14 +877,20 @@ async fn test_solana_and_evm_notify_fail_closed_and_index_fts5() -> TestResult {
         .insert(evm_good.clone(), json!({ "status": "0x1" }));
     let evm_r_200 = h
         .client
-        .post(format!("{}/table/app1/chat/notify?network=sepolia", h.base_url))
+        .post(format!(
+            "{}/table/app1/chat/notify?network=sepolia",
+            h.base_url
+        ))
         .json(&json!({ "txHash": evm_good }))
         .send()
         .await?;
     assert_eq!(evm_r_200.status(), StatusCode::OK);
     let rows_resp = h
         .client
-        .get(format!("{}/table/app1/chat/rows?network=sepolia", h.base_url))
+        .get(format!(
+            "{}/table/app1/chat/rows?network=sepolia",
+            h.base_url
+        ))
         .send()
         .await?;
     assert_eq!(rows_resp.status(), StatusCode::OK);
@@ -887,11 +911,10 @@ async fn test_zero_transient_error_poisoning_and_single_flight_coalescing() -> T
         .lock()
         .await
         .insert(transient_sig.clone(), 1);
-    h.mock
-        .sol_txs
-        .lock()
-        .await
-        .insert(transient_sig.clone(), sol_ok_tx("healed payload", &[&signer]));
+    h.mock.sol_txs.lock().await.insert(
+        transient_sig.clone(),
+        sol_ok_tx("healed payload", &[&signer]),
+    );
 
     let first = h
         .client
@@ -1022,7 +1045,10 @@ async fn test_manifest_v2_404_fallback_422_range_206_416_and_mime_types() -> Tes
     // 1. .md MIME + valid SHA-256 verification
     let md_resp = h
         .client
-        .get(format!("{}/site/{manifest_with_fb_sig}/readme.md", h.base_url))
+        .get(format!(
+            "{}/site/{manifest_with_fb_sig}/readme.md",
+            h.base_url
+        ))
         .send()
         .await?;
     assert_eq!(md_resp.status(), StatusCode::OK);
@@ -1064,7 +1090,10 @@ async fn test_manifest_v2_404_fallback_422_range_206_416_and_mime_types() -> Tes
     // 3. SVG in /site carries sandboxed CSP
     let svg_resp = h
         .client
-        .get(format!("{}/site/{manifest_with_fb_sig}/icon.svg", h.base_url))
+        .get(format!(
+            "{}/site/{manifest_with_fb_sig}/icon.svg",
+            h.base_url
+        ))
         .send()
         .await?;
     assert_eq!(svg_resp.status(), StatusCode::OK);
@@ -1079,7 +1108,10 @@ async fn test_manifest_v2_404_fallback_422_range_206_416_and_mime_types() -> Tes
     // 4. SHA-256 mismatch -> 422 Unprocessable Entity
     let corrupt_resp = h
         .client
-        .get(format!("{}/site/{manifest_with_fb_sig}/corrupt.txt", h.base_url))
+        .get(format!(
+            "{}/site/{manifest_with_fb_sig}/corrupt.txt",
+            h.base_url
+        ))
         .send()
         .await?;
     assert_eq!(corrupt_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
@@ -1094,7 +1126,10 @@ async fn test_manifest_v2_404_fallback_422_range_206_416_and_mime_types() -> Tes
     // 5. Manifest v2 fallback.id -> 200 with X-IQ-Fallback: true
     let fb_resp = h
         .client
-        .get(format!("{}/site/{manifest_with_fb_sig}/missing/route", h.base_url))
+        .get(format!(
+            "{}/site/{manifest_with_fb_sig}/missing/route",
+            h.base_url
+        ))
         .send()
         .await?;
     assert_eq!(fb_resp.status(), StatusCode::OK);
@@ -1110,7 +1145,10 @@ async fn test_manifest_v2_404_fallback_422_range_206_416_and_mime_types() -> Tes
     // 6. Manifest v2 WITHOUT fallback -> 404 Not Found
     let miss_resp = h
         .client
-        .get(format!("{}/site/{manifest_no_fb_sig}/does-not-exist", h.base_url))
+        .get(format!(
+            "{}/site/{manifest_no_fb_sig}/does-not-exist",
+            h.base_url
+        ))
         .send()
         .await?;
     assert_eq!(miss_resp.status(), StatusCode::NOT_FOUND);
@@ -1118,7 +1156,10 @@ async fn test_manifest_v2_404_fallback_422_range_206_416_and_mime_types() -> Tes
     // 7. RFC 7233 Range 206 + Repr-Digest (full file) & Content-Digest (slice)
     let r206 = h
         .client
-        .get(format!("{}/site/{manifest_with_fb_sig}/readme.md", h.base_url))
+        .get(format!(
+            "{}/site/{manifest_with_fb_sig}/readme.md",
+            h.base_url
+        ))
         .header("range", "bytes=0-4")
         .send()
         .await?;
@@ -1141,7 +1182,10 @@ async fn test_manifest_v2_404_fallback_422_range_206_416_and_mime_types() -> Tes
     // 8. Unsatisfiable Range -> 416 Range Not Satisfiable + no-store
     let r416 = h
         .client
-        .get(format!("{}/site/{manifest_with_fb_sig}/readme.md", h.base_url))
+        .get(format!(
+            "{}/site/{manifest_with_fb_sig}/readme.md",
+            h.base_url
+        ))
         .header("range", "bytes=999-1005")
         .send()
         .await?;
@@ -1287,7 +1331,10 @@ async fn test_origin_sandbox_302_pre_redirect_451_and_well_known_bypass() -> Tes
 
     {
         let mut txs = h.mock.sol_txs.lock().await;
-        txs.insert(page_sig.clone(), sol_ok_tx("<h1>sandboxed</h1>", &[&signer]));
+        txs.insert(
+            page_sig.clone(),
+            sol_ok_tx("<h1>sandboxed</h1>", &[&signer]),
+        );
         let manifest = json!({
             "version": 2,
             "index": { "path": "index.html" },
@@ -1334,7 +1381,10 @@ async fn test_origin_sandbox_302_pre_redirect_451_and_well_known_bypass() -> Tes
     assert_eq!(wk_root.status(), StatusCode::OK);
     let wk_site = h
         .client
-        .get(format!("{}/site/{site_sig}/.well-known/security.txt", h.base_url))
+        .get(format!(
+            "{}/site/{site_sig}/.well-known/security.txt",
+            h.base_url
+        ))
         .header("host", "gateway.iq.local")
         .send()
         .await?;
@@ -1401,7 +1451,10 @@ async fn test_metrics_server_timing_search_caps_and_bounded_sse_hub() -> TestRes
         .await?;
     assert_eq!(r_long.status(), StatusCode::BAD_REQUEST);
 
-    let too_many_tokens = (0..17).map(|i| format!("tok{i}")).collect::<Vec<_>>().join("+");
+    let too_many_tokens = (0..17)
+        .map(|i| format!("tok{i}"))
+        .collect::<Vec<_>>()
+        .join("+");
     let r_tokens = h
         .client
         .get(format!("{}/search?q={too_many_tokens}", h.base_url))
@@ -1472,14 +1525,20 @@ async fn test_all_four_gen_rust_state_machines_conformance() -> TestResult {
         ],
     )?;
     assert_eq!(sol_ok.phase, VerifiedReadPhase::ReadReassembled);
-    assert_eq!(sol_ok.alt_resolution, VerifiedLookupResolution::AltResolvedComplete);
+    assert_eq!(
+        sol_ok.alt_resolution,
+        VerifiedLookupResolution::AltResolvedComplete
+    );
     assert_eq!(
         sol_ok.cache_disposition,
         VerifiedCacheWriteDisposition::CacheStoreVerified
     );
 
     let sol_missing_alt = v.verify_solana_read_walk(1, true, false, &[])?;
-    assert_eq!(sol_missing_alt.phase, VerifiedReadPhase::ReadFailedTransient);
+    assert_eq!(
+        sol_missing_alt.phase,
+        VerifiedReadPhase::ReadFailedTransient
+    );
     assert_eq!(
         sol_missing_alt.alt_resolution,
         VerifiedLookupResolution::AltMissingLookups
@@ -1562,7 +1621,10 @@ async fn test_all_four_gen_rust_state_machines_conformance() -> TestResult {
         asset_size: 10,
     })?;
     assert_eq!(r206.http_status, 206);
-    assert_eq!(r206.range_outcome, VerifiedRangeOutcome::RangeSatisfiable206);
+    assert_eq!(
+        r206.range_outcome,
+        VerifiedRangeOutcome::RangeSatisfiable206
+    );
     assert_eq!(r206.csp_header, VerifiedCspPolicy::CspSvgSandbox);
 
     let (_view_st, safe_proto) = v.evaluate_view_console(Some("javascript:alert(1)"))?;
@@ -1570,20 +1632,17 @@ async fn test_all_four_gen_rust_state_machines_conformance() -> TestResult {
 
     // 4. notify_and_index_machine: 413 cap, unverified rejection, verified ingest, cursor preservation
     let n413 = v.evaluate_notify_oversize(70_000)?;
-    assert_eq!(n413.last_decision, VerifiedNotifyDecision::NotifyRejected413);
+    assert_eq!(
+        n413.last_decision,
+        VerifiedNotifyDecision::NotifyRejected413
+    );
     assert_eq!(n413.last_http_status, 413);
 
     let scan = v.record_table_page_scan(VerifiedIngestChain::IngestSolana, 5, 2, true)?;
     assert!(scan.next_cursor_present);
 
-    let ingested = v.evaluate_notify_chain_proof(
-        VerifiedIngestChain::IngestEvm,
-        256,
-        true,
-        true,
-        true,
-        true,
-    )?;
+    let ingested =
+        v.evaluate_notify_chain_proof(VerifiedIngestChain::IngestEvm, 256, true, true, true, true)?;
     assert_eq!(
         ingested.last_decision,
         VerifiedNotifyDecision::NotifyAcceptedIndexed

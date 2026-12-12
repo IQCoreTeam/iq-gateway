@@ -62,6 +62,11 @@ func handle(client net.Conn, btTarget, tlsTarget string) {
 	wg.Wait()
 }
 
+const (
+	maxConcurrentConns = 1024
+	acceptErrorBackoff = 50 * time.Millisecond
+)
+
 func main() {
 	listenAddr := envOr("MUX_LISTEN", "0.0.0.0:443")
 	btTarget := envOr("MUX_BT_TARGET", "127.0.0.1:6889")
@@ -71,14 +76,25 @@ func main() {
 	if err != nil {
 		log.Fatalf("bt-tls-mux listen %s: %v", listenAddr, err)
 	}
-	log.Printf("bt-tls-mux listening on %s (0x13 -> %s, default -> %s)", listenAddr, btTarget, tlsTarget)
+	log.Printf("bt-tls-mux listening on %s (0x13 -> %s, default -> %s, max_conns=%d)", listenAddr, btTarget, tlsTarget, maxConcurrentConns)
+
+	sem := make(chan struct{}, maxConcurrentConns)
 
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			log.Printf("bt-tls-mux accept error: %v", err)
+			time.Sleep(acceptErrorBackoff)
 			continue
 		}
-		go handle(conn, btTarget, tlsTarget)
+		select {
+		case sem <- struct{}{}:
+			go func(c net.Conn) {
+				defer func() { <-sem }()
+				handle(c, btTarget, tlsTarget)
+			}(conn)
+		default:
+			_ = conn.Close()
+		}
 	}
 }

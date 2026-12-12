@@ -100,7 +100,10 @@ pub struct VerifiedTorrentManifest {
 /// Decodes raw manifest bytes from an on-chain `ChainAsset` payload.
 /// Supports plain UTF-8 JSON, `data:...;base64,...` data URLs, `iqgit-blob:` payloads,
 /// and raw base64-encoded JSON (as written by Forever Magnet v7 manifests).
-pub fn decode_manifest_json_bytes(data: &str, metadata: Option<&str>) -> Result<Vec<u8>, TorrentError> {
+pub fn decode_manifest_json_bytes(
+    data: &str,
+    metadata: Option<&str>,
+) -> Result<Vec<u8>, TorrentError> {
     let primary = decode_asset_bytes_with_metadata(data, metadata)
         .map_err(|e| TorrentError::InvalidJson(e.to_string()))?;
 
@@ -174,7 +177,9 @@ pub fn safe_ascii_torrent_download_name(name: &str) -> String {
 
 /// Parses and fail-closed verifies a Forever Magnet v7 JSON manifest, returning the
 /// canonical BitTorrent v1 bencoded `info` dictionary bytes after verifying `SHA-1(info) == info_hash`.
-pub fn parse_and_verify_v7_manifest(json_bytes: &[u8]) -> Result<VerifiedTorrentManifest, TorrentError> {
+pub fn parse_and_verify_v7_manifest(
+    json_bytes: &[u8],
+) -> Result<VerifiedTorrentManifest, TorrentError> {
     let raw: RawForeverMagnetV7 =
         serde_json::from_slice(json_bytes).map_err(|e| TorrentError::InvalidJson(e.to_string()))?;
 
@@ -194,9 +199,7 @@ pub fn parse_and_verify_v7_manifest(json_bytes: &[u8]) -> Result<VerifiedTorrent
     }
 
     let info_hash_trimmed = raw.torrent.info_hash.trim();
-    if info_hash_trimmed.len() != 40
-        || !info_hash_trimmed.bytes().all(|b| b.is_ascii_hexdigit())
-    {
+    if info_hash_trimmed.len() != 40 || !info_hash_trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(TorrentError::InvalidInfoHash);
     }
     let expected_info_hash = info_hash_trimmed.to_ascii_lowercase();
@@ -227,12 +230,8 @@ pub fn parse_and_verify_v7_manifest(json_bytes: &[u8]) -> Result<VerifiedTorrent
         });
     }
 
-    let info_bytes = encode_bencoded_info_dict(
-        raw.bytes,
-        &raw.name,
-        raw.torrent.piece_length,
-        &pieces,
-    );
+    let info_bytes =
+        encode_bencoded_info_dict(raw.bytes, &raw.name, raw.torrent.piece_length, &pieces);
     let actual_info_hash = hex::encode(sha1_digest(&info_bytes));
     if actual_info_hash != expected_info_hash {
         return Err(TorrentError::InfoHashMismatch {
@@ -401,7 +400,9 @@ pub fn build_web_seed_urls(
             .is_some_and(|h| h.eq_ignore_ascii_case("gateway.iqlabs.dev"));
 
     if bytes <= IQLABS_SECONDARY_WEB_SEED_MAX_BYTES && !is_local && !is_iqlabs {
-        urls.push(format!("{IQLABS_SECONDARY_WEB_SEED_ORIGIN}/media/{source_sig}"));
+        urls.push(format!(
+            "{IQLABS_SECONDARY_WEB_SEED_ORIGIN}/media/{source_sig}"
+        ));
     }
     urls
 }
@@ -678,9 +679,9 @@ pub fn derive_universal_torrent_filename(
     }
 
     if let Some(name) = candidate {
-        let has_ext = name
-            .rsplit_once('.')
-            .is_some_and(|(stem, suffix)| !stem.is_empty() && !suffix.is_empty() && suffix.len() <= 10);
+        let has_ext = name.rsplit_once('.').is_some_and(|(stem, suffix)| {
+            !stem.is_empty() && !suffix.is_empty() && suffix.len() <= 10
+        });
         if has_ext {
             name
         } else {
@@ -755,8 +756,13 @@ pub struct BtLookupResponse {
 }
 
 impl BtLookupResponse {
-    /// Verifies `SHA-1(info_bytes) == expected_info_hash` and converts into a `TorrentMeta`.
+    /// Verifies `SHA-1(info_bytes) == expected_info_hash`, cross-checks `length`,
+    /// `piece_length`, and `pieces` against the bencoded `info` dictionary, and
+    /// validates `source_sig` as a valid Solana signature before converting into `TorrentMeta`.
     pub fn into_verified_meta(self, expected_info_hash: &[u8; 20]) -> Option<TorrentMeta> {
+        if !is_valid_solana_signature(&self.source_sig) {
+            return None;
+        }
         let info_bytes = BASE64_STD.decode(self.info_bytes_base64.as_bytes()).ok()?;
         let actual_hash = sha1_digest(&info_bytes);
         if &actual_hash != expected_info_hash {
@@ -767,6 +773,21 @@ impl BtLookupResponse {
             return None;
         }
         if self.length == 0 || self.piece_length == 0 {
+            return None;
+        }
+        let (parsed_info, trailing) = decode_bencode_prefix(&info_bytes)?;
+        if !trailing.is_empty() {
+            return None;
+        }
+        let info_length = u64::try_from(parsed_info.dict_get_int(b"length")?).ok()?;
+        let info_piece_length = u64::try_from(parsed_info.dict_get_int(b"piece length")?).ok()?;
+        if info_length != self.length || info_piece_length != self.piece_length {
+            return None;
+        }
+        let expected_pieces_len =
+            usize::try_from(self.length.div_ceil(self.piece_length).checked_mul(20)?).ok()?;
+        let info_pieces = parsed_info.dict_get_bytes(b"pieces")?;
+        if info_pieces.len() != expected_pieces_len {
             return None;
         }
         Some(TorrentMeta {
@@ -930,6 +951,30 @@ impl BtRegistry {
         guard.by_sig.get(sig).cloned()
     }
 
+    pub fn remove_by_sig(&self, target: &str) -> usize {
+        let Ok(mut guard) = self.inner.write() else {
+            return 0;
+        };
+        let matching_hashes: Vec<[u8; 20]> = guard
+            .by_hash
+            .iter()
+            .filter(|(_, meta)| meta.sig == target || meta.source_sig == target)
+            .map(|(hash, _)| *hash)
+            .collect();
+        if matching_hashes.is_empty() {
+            return 0;
+        }
+        for hash in &matching_hashes {
+            if let Some(meta) = guard.by_hash.remove(hash) {
+                guard.by_sig.remove(&meta.sig);
+            }
+        }
+        guard
+            .order
+            .retain(|(hash, sig)| !matching_hashes.contains(hash) && sig != target);
+        matching_hashes.len()
+    }
+
     pub fn len(&self) -> usize {
         self.inner.read().map_or(0, |g| g.by_hash.len())
     }
@@ -1087,12 +1132,14 @@ impl BtPublicAddrResolver {
             }
         }
 
-        let mut guard = self.cache.write().await;
-        *guard = Some(CachedPublicPeers {
-            resolved_at: Instant::now(),
-            v4,
-            v6,
-        });
+        if v4.is_some() || v6.is_some() {
+            let mut guard = self.cache.write().await;
+            *guard = Some(CachedPublicPeers {
+                resolved_at: Instant::now(),
+                v4,
+                v6,
+            });
+        }
         (v4, v6)
     }
 }
@@ -1192,7 +1239,10 @@ fn decode_bencode_depth(input: &[u8], depth: usize) -> Option<(BencodeValue, &[u
             if end > input.len() {
                 return None;
             }
-            Some((BencodeValue::Bytes(input[start..end].to_vec()), &input[end..]))
+            Some((
+                BencodeValue::Bytes(input[start..end].to_vec()),
+                &input[end..],
+            ))
         }
         _ => None,
     }
@@ -1206,7 +1256,11 @@ mod tests {
         bs58::encode([7u8; 64]).into_string()
     }
 
-    fn build_valid_manifest_json(name: &str, payload: &[u8], piece_length: u64) -> (Vec<u8>, String) {
+    fn build_valid_manifest_json(
+        name: &str,
+        payload: &[u8],
+        piece_length: u64,
+    ) -> (Vec<u8>, String) {
         let mut pieces = Vec::new();
         for chunk in payload.chunks(usize::try_from(piece_length).unwrap_or(1)) {
             pieces.extend_from_slice(&sha1_digest(chunk));
@@ -1225,10 +1279,7 @@ mod tests {
                 "pieces": BASE64_STD.encode(&pieces),
             }
         });
-        (
-            serde_json::to_vec(&manifest).unwrap_or_default(),
-            info_hash,
-        )
+        (serde_json::to_vec(&manifest).unwrap_or_default(), info_hash)
     }
 
     #[test]
@@ -1259,7 +1310,10 @@ mod tests {
         assert_eq!(verified.bytes, payload.len() as u64);
         assert_eq!(verified.info_hash, expected_hash);
         assert_eq!(verified.pieces.len(), 40);
-        assert_eq!(hex::encode(sha1_digest(&verified.info_bytes)), expected_hash);
+        assert_eq!(
+            hex::encode(sha1_digest(&verified.info_bytes)),
+            expected_hash
+        );
 
         let seeds = build_web_seed_urls(
             "https://gateway.solanainternet.com",
@@ -1270,7 +1324,10 @@ mod tests {
         assert_eq!(seeds.len(), 2);
         assert_eq!(
             seeds[0],
-            format!("https://gateway.solanainternet.com/media/{}", verified.source_sig)
+            format!(
+                "https://gateway.solanainternet.com/media/{}",
+                verified.source_sig
+            )
         );
         assert_eq!(
             seeds[1],
@@ -1278,7 +1335,11 @@ mod tests {
         );
 
         let torrent_bytes = encode_bep19_torrent(&verified.info_bytes, &seeds);
-        assert!(torrent_bytes.starts_with(b"d4:infod6:lengthi32e4:name9:hello.bin12:piece lengthi16e6:pieces40:"));
+        assert!(
+            torrent_bytes.starts_with(
+                b"d4:infod6:lengthi32e4:name9:hello.bin12:piece lengthi16e6:pieces40:"
+            )
+        );
         assert!(torrent_bytes.ends_with(b"ee"));
         Ok(())
     }
@@ -1389,7 +1450,10 @@ mod tests {
         assert_eq!(choose_piece_length(16 * 1024 * 1024), 256 * 1024);
         assert_eq!(choose_piece_length(17_350_656), 512 * 1024);
         assert_eq!(choose_piece_length(500 * 1024 * 1024), 8 * 1024 * 1024);
-        assert_eq!(choose_piece_length(4 * 1024 * 1024 * 1024), 32 * 1024 * 1024);
+        assert_eq!(
+            choose_piece_length(4 * 1024 * 1024 * 1024),
+            32 * 1024 * 1024
+        );
     }
 
     #[test]
@@ -1432,12 +1496,7 @@ mod tests {
             "GameCube Startup Screen.mp4"
         );
         assert_eq!(
-            derive_universal_torrent_filename(
-                &sig,
-                Some("../../evil/clip.mp4"),
-                None,
-                "video/mp4"
-            ),
+            derive_universal_torrent_filename(&sig, Some("../../evil/clip.mp4"), None, "video/mp4"),
             "clip.mp4"
         );
         assert_eq!(

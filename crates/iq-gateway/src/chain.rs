@@ -107,14 +107,14 @@ impl VerifiedStagedSession {
             .get(index)
             .and_then(|opt| opt.as_ref())
             .ok_or_else(|| {
-                MediaError::new(
-                    StatusCode::BAD_GATEWAY,
-                    "staged chunk index out of range",
-                )
+                MediaError::new(StatusCode::BAD_GATEWAY, "staged chunk index out of range")
             })?;
         let path = self.session_dir.join(format!("{index}.tx"));
         let meta = fs::symlink_metadata(&path).map_err(|_| {
-            MediaError::new(StatusCode::BAD_GATEWAY, "staged chunk missing during stream")
+            MediaError::new(
+                StatusCode::BAD_GATEWAY,
+                "staged chunk missing during stream",
+            )
         })?;
         let len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
         if meta.file_type().is_symlink()
@@ -127,9 +127,8 @@ impl VerifiedStagedSession {
                 "staged chunk metadata invalid during stream",
             ));
         }
-        let raw = fs::read(&path).map_err(|_| {
-            MediaError::new(StatusCode::BAD_GATEWAY, "failed reading staged chunk")
-        })?;
+        let raw = fs::read(&path)
+            .map_err(|_| MediaError::new(StatusCode::BAD_GATEWAY, "failed reading staged chunk"))?;
         let actual_hash: [u8; 32] = Sha256::digest(&raw).into();
         if actual_hash != *expected_hash {
             return Err(MediaError::new(
@@ -204,7 +203,9 @@ impl EvmTableGateMeta {
             .filter(|s| !s.is_empty())
             .or_else(|| self.mint.as_deref().filter(|s| !s.is_empty()))?;
         let trimmed = candidate.trim();
-        let hex_part = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X"))?;
+        let hex_part = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))?;
         if hex_part.len() != 40 || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
@@ -306,7 +307,8 @@ impl ChainClient {
     }
 
     pub fn hedge_health(&self) -> Value {
-        let enabled = self.config.solana_backup_rpc_url.is_some() && self.config.rpc_hedge_delay_ms > 0;
+        let enabled =
+            self.config.solana_backup_rpc_url.is_some() && self.config.rpc_hedge_delay_ms > 0;
         json!({
             "enabled": enabled,
             "delayMs": if enabled { self.config.rpc_hedge_delay_ms } else { 0 },
@@ -354,7 +356,12 @@ impl ChainClient {
         }
     }
 
-    async fn solana_rpc_single(&self, url: &str, method: &str, params: &Value) -> Result<Value, String> {
+    async fn solana_rpc_single(
+        &self,
+        url: &str,
+        method: &str,
+        params: &Value,
+    ) -> Result<Value, String> {
         self.metrics.rpc_calls_total.fetch_add(1, Ordering::Relaxed);
         let payload = json!({
             "jsonrpc": "2.0",
@@ -369,20 +376,28 @@ impl ChainClient {
             .send()
             .await
             .map_err(|e| {
-                self.metrics.rpc_errors_total.fetch_add(1, Ordering::Relaxed);
+                self.metrics
+                    .rpc_errors_total
+                    .fetch_add(1, Ordering::Relaxed);
                 format!("solana rpc transport error: {e}")
             })?;
         let status = resp.status();
         if status.as_u16() == 429 || status.is_server_error() {
-            self.metrics.rpc_errors_total.fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .rpc_errors_total
+                .fetch_add(1, Ordering::Relaxed);
             return Err(format!("solana rpc http {}", status.as_u16()));
         }
         let body = resp.json::<Value>().await.map_err(|e| {
-            self.metrics.rpc_errors_total.fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .rpc_errors_total
+                .fetch_add(1, Ordering::Relaxed);
             format!("solana rpc json decode error: {e}")
         })?;
         if let Some(err) = body.get("error") {
-            self.metrics.rpc_errors_total.fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .rpc_errors_total
+                .fetch_add(1, Ordering::Relaxed);
             return Err(format!("solana rpc error: {err}"));
         }
         Ok(body.get("result").cloned().unwrap_or(Value::Null))
@@ -463,7 +478,12 @@ impl ChainClient {
         }
     }
 
-    async fn evm_rpc(&self, net: NetworkMode, method: &str, params: Value) -> Result<Value, String> {
+    async fn evm_rpc(
+        &self,
+        net: NetworkMode,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, String> {
         let url = self
             .config
             .evm_rpc_url(net)
@@ -482,20 +502,28 @@ impl ChainClient {
             .send()
             .await
             .map_err(|e| {
-                self.metrics.rpc_errors_total.fetch_add(1, Ordering::Relaxed);
+                self.metrics
+                    .rpc_errors_total
+                    .fetch_add(1, Ordering::Relaxed);
                 format!("evm rpc transport error: {e}")
             })?;
         let status = resp.status();
         if status.as_u16() == 429 || status.is_server_error() {
-            self.metrics.rpc_errors_total.fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .rpc_errors_total
+                .fetch_add(1, Ordering::Relaxed);
             return Err(format!("evm rpc http {}", status.as_u16()));
         }
         let body = resp.json::<Value>().await.map_err(|e| {
-            self.metrics.rpc_errors_total.fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .rpc_errors_total
+                .fetch_add(1, Ordering::Relaxed);
             format!("evm rpc json decode error: {e}")
         })?;
         if let Some(err) = body.get("error") {
-            self.metrics.rpc_errors_total.fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .rpc_errors_total
+                .fetch_add(1, Ordering::Relaxed);
             return Err(format!("evm rpc error: {err}"));
         }
         Ok(body.get("result").cloned().unwrap_or(Value::Null))
@@ -645,7 +673,9 @@ impl ChainClient {
         }
 
         match self.resolve_solana_header_to_asset(sig, header).await {
-            ReadOutcome::Found(asset) => ReadOutcome::Found(SolanaMediaSource::InlineOrAssembled(asset)),
+            ReadOutcome::Found(asset) => {
+                ReadOutcome::Found(SolanaMediaSource::InlineOrAssembled(asset))
+            }
             ReadOutcome::PermanentMiss => ReadOutcome::PermanentMiss,
             ReadOutcome::TransientError(e) => ReadOutcome::TransientError(e),
         }
@@ -699,7 +729,9 @@ impl ChainClient {
             .await
         {
             ReadOutcome::Found(n) if n == expected_total_chunks => n,
-            ReadOutcome::Found(_) | ReadOutcome::PermanentMiss => return ReadOutcome::PermanentMiss,
+            ReadOutcome::Found(_) | ReadOutcome::PermanentMiss => {
+                return ReadOutcome::PermanentMiss;
+            }
             ReadOutcome::TransientError(e) => return ReadOutcome::TransientError(e),
         };
 
@@ -745,20 +777,18 @@ impl ChainClient {
                 .pointer("/transaction/message/addressTableLookups")
                 .and_then(Value::as_array)
                 .is_some_and(|a| !a.is_empty());
-        let has_loaded_alt = tx.pointer("/meta/loadedAddresses").is_some_and(|v| !v.is_null());
+        let has_loaded_alt = tx
+            .pointer("/meta/loadedAddresses")
+            .is_some_and(|v| !v.is_null());
 
         if is_v0 && !has_loaded_alt {
-            let _ = self
-                .verified
-                .verify_solana_read_walk(1, true, false, &[]);
+            let _ = self.verified.verify_solana_read_walk(1, true, false, &[]);
             return ReadOutcome::TransientError(
                 "versioned Solana transaction missing meta.loadedAddresses".to_string(),
             );
         }
 
-        let has_err = tx
-            .pointer("/meta/err")
-            .is_some_and(|e| !e.is_null());
+        let has_err = tx.pointer("/meta/err").is_some_and(|e| !e.is_null());
         if has_err {
             let _ = self.verified.verify_solana_read_walk(
                 1,
@@ -776,8 +806,14 @@ impl ChainClient {
             &[VerifiedTxExecOutcome::TxConfirmedOk],
         );
         match walk {
-            Ok(state) if state.cache_disposition == VerifiedCacheWriteDisposition::CacheStoreVerified => {}
-            _ => return ReadOutcome::TransientError("txv1 verification did not reach reassembled".to_string()),
+            Ok(state)
+                if state.cache_disposition == VerifiedCacheWriteDisposition::CacheStoreVerified => {
+            }
+            _ => {
+                return ReadOutcome::TransientError(
+                    "txv1 verification did not reach reassembled".to_string(),
+                );
+            }
         }
 
         let code_in = extract_solana_code_in_tx(&tx);
@@ -794,7 +830,11 @@ impl ChainClient {
         })
     }
 
-    async fn read_solana_asset(&self, sig: &str, slot_hint: Option<u64>) -> ReadOutcome<ChainAsset> {
+    async fn read_solana_asset(
+        &self,
+        sig: &str,
+        slot_hint: Option<u64>,
+    ) -> ReadOutcome<ChainAsset> {
         if let (Some(bz), Some(slot)) = (&self.blockzilla, slot_hint)
             && let Some(asset) = bz.fetch_asset_at_slot(slot, sig).await
         {
@@ -1083,9 +1123,9 @@ impl ChainClient {
         let found_indices = Arc::new(std::sync::Mutex::new(present));
         let done_flag = Arc::new(AtomicBool::new(false));
         let had_rpc_error = Arc::new(AtomicBool::new(false));
-        let pending_batch = Arc::new(std::sync::Mutex::new(Vec::<SessionChunkRecord>::with_capacity(
-            SESSION_RPC_BATCH_FLUSH,
-        )));
+        let pending_batch = Arc::new(std::sync::Mutex::new(
+            Vec::<SessionChunkRecord>::with_capacity(SESSION_RPC_BATCH_FLUSH),
+        ));
 
         stream::iter(sigs)
             .map(|sig| {
@@ -1249,7 +1289,11 @@ impl ChainClient {
                 opts["paginationToken"] = Value::String(tok.clone());
             }
             let Ok(res) = self
-                .solana_rpc_single(helius_url, "getTransactionsForAddress", &json!([session_pda, opts]))
+                .solana_rpc_single(
+                    helius_url,
+                    "getTransactionsForAddress",
+                    &json!([session_pda, opts]),
+                )
                 .await
             else {
                 return;
@@ -1414,11 +1458,9 @@ impl ChainClient {
         }
 
         let fn_kind = classify_evm_call(&tx);
-        let walk = self.verified.verify_evm_read_walk(
-            1,
-            fn_kind,
-            &[VerifiedTxExecOutcome::TxConfirmedOk],
-        );
+        let walk =
+            self.verified
+                .verify_evm_read_walk(1, fn_kind, &[VerifiedTxExecOutcome::TxConfirmedOk]);
         let Ok((state, _path_idx, data_idx)) = walk else {
             return ReadOutcome::PermanentMiss;
         };
@@ -1429,7 +1471,10 @@ impl ChainClient {
         let Some(data) = extract_evm_tx_payload(&tx, usize::try_from(data_idx).unwrap_or(3)) else {
             return ReadOutcome::PermanentMiss;
         };
-        let signer = tx.get("from").and_then(Value::as_str).map(ToOwned::to_owned);
+        let signer = tx
+            .get("from")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
         let slot = receipt
             .get("blockNumber")
             .and_then(Value::as_str)
@@ -1470,7 +1515,9 @@ impl ChainClient {
             return NotifyVerification::Unindexed;
         }
         if tx.pointer("/meta/err").is_some_and(|e| !e.is_null()) {
-            return NotifyVerification::FailedOnChain("solana transaction failed (meta.err != null)".to_string());
+            return NotifyVerification::FailedOnChain(
+                "solana transaction failed (meta.err != null)".to_string(),
+            );
         }
 
         let keys = collect_solana_account_keys(&tx);
@@ -1487,7 +1534,10 @@ impl ChainClient {
             slot: tx.get("slot").and_then(Value::as_u64),
             tx,
         };
-        let (payload_str, signer, block_time) = match self.resolve_solana_header_to_asset(tx_sig, header).await {
+        let (payload_str, signer, block_time) = match self
+            .resolve_solana_header_to_asset(tx_sig, header)
+            .await
+        {
             ReadOutcome::Found(asset) if !asset.data.is_empty() => {
                 (asset.data, asset.signer, asset.block_time)
             }
@@ -1504,7 +1554,10 @@ impl ChainClient {
             _ => json!({ "body": payload_str }),
         };
         if let Value::Object(ref mut map) = row {
-            map.insert("__txSignature".to_string(), Value::String(tx_sig.to_string()));
+            map.insert(
+                "__txSignature".to_string(),
+                Value::String(tx_sig.to_string()),
+            );
             if let Some(ref s) = signer {
                 map.insert("__signer".to_string(), Value::String(s.clone()));
             }
@@ -1558,7 +1611,9 @@ impl ChainClient {
             .and_then(Value::as_str)
             .is_some_and(|s| parse_u128_decimal_or_hex(s) == Some(1));
         if !status_ok {
-            return NotifyVerification::FailedOnChain("evm transaction reverted (receipt.status != 1)".to_string());
+            return NotifyVerification::FailedOnChain(
+                "evm transaction reverted (receipt.status != 1)".to_string(),
+            );
         }
 
         if let Some(expected_contract) = self.config.evm_contract_address(net) {
@@ -1572,7 +1627,10 @@ impl ChainClient {
 
         if let Some(iq_obj) = tx.get("iq") {
             let tx_root = iq_obj.get("dbRootId").and_then(Value::as_str).unwrap_or("");
-            let tx_table = iq_obj.get("tableName").and_then(Value::as_str).unwrap_or("");
+            let tx_table = iq_obj
+                .get("tableName")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             if tx_root != db_root || tx_table != table_name {
                 return NotifyVerification::ForeignTable(format!(
                     "transaction belongs to ({tx_root}/{tx_table}), not ({db_root}/{table_name})"
@@ -1589,14 +1647,18 @@ impl ChainClient {
         }
 
         let fn_kind = classify_evm_call(&tx);
-        let data_idx = usize::try_from(
-            iq_gateway_rust_gen::txv1_read::evm_data_arg_index(fn_kind).max(3),
-        )
-        .unwrap_or(3);
+        let data_idx =
+            usize::try_from(iq_gateway_rust_gen::txv1_read::evm_data_arg_index(fn_kind).max(3))
+                .unwrap_or(3);
         let Some(payload_str) = extract_evm_tx_payload(&tx, data_idx) else {
-            return NotifyVerification::FailedOnChain("evm transaction contains no decodable IQ row".to_string());
+            return NotifyVerification::FailedOnChain(
+                "evm transaction contains no decodable IQ row".to_string(),
+            );
         };
-        let signer = tx.get("from").and_then(Value::as_str).map(ToOwned::to_owned);
+        let signer = tx
+            .get("from")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
 
         let mut row = match serde_json::from_str::<Value>(&payload_str) {
             Ok(Value::Object(map)) => Value::Object(map),
@@ -1718,9 +1780,7 @@ impl ChainClient {
             return Ok(None);
         }
 
-        let lamports_res = self
-            .solana_rpc("getBalance", json!([wallet]))
-            .await?;
+        let lamports_res = self.solana_rpc("getBalance", json!([wallet])).await?;
         let lamports = lamports_res
             .get("value")
             .and_then(Value::as_u64)
@@ -1736,7 +1796,12 @@ impl ChainClient {
                 token_address: None,
                 token_balance: "0".to_string(),
                 required_amount: "0".to_string(),
-                gate_result: if meets_sol { "GateAllowed" } else { "GateDenied" }.to_string(),
+                gate_result: if meets_sol {
+                    "GateAllowed"
+                } else {
+                    "GateDenied"
+                }
+                .to_string(),
             }));
         };
 
@@ -1782,17 +1847,23 @@ impl ChainClient {
     }
 
     /// Scans recent confirmed Solana signatures for `table_pda` via `getSignaturesForAddress`
-    /// and verifies any unseen rows via `verify_solana_notify_tx` (used by head-page disk refresh).
+    /// (optionally older than `before`) and verifies any unseen rows via `verify_solana_notify_tx`.
     pub async fn fetch_recent_solana_table_rows(
         &self,
         table_pda: &str,
         limit: usize,
+        before: Option<&str>,
         known_tx_ids: &HashSet<String>,
     ) -> Result<Vec<(String, Value, Option<String>, Option<i64>)>, String> {
+        let mut cfg = serde_json::Map::new();
+        cfg.insert("limit".to_string(), json!(limit.clamp(1, 100)));
+        if let Some(before_sig) = before.map(str::trim).filter(|s| !s.is_empty()) {
+            cfg.insert("before".to_string(), json!(before_sig));
+        }
         let res = self
             .solana_rpc(
                 "getSignaturesForAddress",
-                json!([table_pda, { "limit": limit.clamp(1, 100) }]),
+                json!([table_pda, Value::Object(cfg)]),
             )
             .await?;
         let Some(entries) = res.as_array() else {
@@ -1892,8 +1963,11 @@ impl ChainClient {
         })
         .await;
 
-        let (tx_sigs, mut chunk_sha256s) = match verified_chunks {
-            Ok(Ok(pair)) => pair,
+        let VerifiedStagedDiskChunks {
+            tx_sigs,
+            mut chunk_sha256s,
+        } = match verified_chunks {
+            Ok(Ok(chunks)) => chunks,
             Ok(Err(StagedDiskReject::Missing)) => {
                 self.staged_stats
                     .missing_chunk_fallbacks
@@ -1930,8 +2004,8 @@ impl ChainClient {
         let mut sig_address_pages = 0usize;
         let mut status_batches = 0usize;
 
-        let max_pages =
-            pointer.total_chunks.div_ceil(SIGS_FOR_ADDRESS_PAGE_SIZE) + SIGS_FOR_ADDRESS_EXTRA_PAGES;
+        let max_pages = pointer.total_chunks.div_ceil(SIGS_FOR_ADDRESS_PAGE_SIZE)
+            + SIGS_FOR_ADDRESS_EXTRA_PAGES;
         let mut before: Option<String> = None;
         for _ in 0..max_pages {
             if remaining_staged.is_empty() && !has_missing_on_disk {
@@ -1944,7 +2018,10 @@ impl ChainClient {
             let mut page_res = None;
             for attempt in 0..4usize {
                 match self
-                    .solana_rpc("getSignaturesForAddress", json!([pointer.session_pda, opts]))
+                    .solana_rpc(
+                        "getSignaturesForAddress",
+                        json!([pointer.session_pda, opts]),
+                    )
                     .await
                 {
                     Ok(val) => {
@@ -2062,8 +2139,7 @@ impl ChainClient {
         }
 
         let mut needed_indices: HashSet<usize> = HashSet::new();
-        let mut matched_staged_sigs: HashSet<String> =
-            HashSet::with_capacity(pointer.total_chunks);
+        let mut matched_staged_sigs: HashSet<String> = HashSet::with_capacity(pointer.total_chunks);
         for (idx, maybe_sig) in tx_sigs.iter().enumerate() {
             if patches.is_some_and(|p| p.contains_key(&idx)) {
                 continue;
@@ -2115,7 +2191,7 @@ impl ChainClient {
             self.staged_stats
                 .get_transaction_chunk_reads
                 .fetch_add(selective_rpc_reads, Ordering::Relaxed);
-            let fetched_txs: Vec<Option<Value>> = stream::iter(unmatched_landed_sigs.into_iter())
+            let fetched_txs: Vec<Option<Value>> = stream::iter(unmatched_landed_sigs)
                 .map(|sig| async move {
                     for attempt in 0..CHUNK_RPC_MAX_RETRIES {
                         match self
@@ -2182,7 +2258,10 @@ impl ChainClient {
         // Fail closed if even 1 chunk index 0..total_chunks is missing from both staged NVMe and overlays.
         for idx in 0..pointer.total_chunks {
             if !rpc_fallback_chunks.contains_key(&idx)
-                && chunk_sha256s.get(idx).and_then(|opt| opt.as_ref()).is_none()
+                && chunk_sha256s
+                    .get(idx)
+                    .and_then(|opt| opt.as_ref())
+                    .is_none()
             {
                 self.reject_staged(&self.staged_stats.rejected_unlanded);
                 return None;
@@ -2190,9 +2269,10 @@ impl ChainClient {
         }
 
         self.staged_stats.verified.fetch_add(1, Ordering::Relaxed);
-        self.staged_stats
-            .total_chunks_verified
-            .fetch_add(u64::try_from(pointer.total_chunks).unwrap_or(0), Ordering::Relaxed);
+        self.staged_stats.total_chunks_verified.fetch_add(
+            u64::try_from(pointer.total_chunks).unwrap_or(0),
+            Ordering::Relaxed,
+        );
         self.metrics
             .staged_ingest_verified_total
             .fetch_add(1, Ordering::Relaxed);
@@ -2294,13 +2374,18 @@ enum StagedDiskReject {
     Tampered,
 }
 
+struct VerifiedStagedDiskChunks {
+    tx_sigs: Vec<Option<String>>,
+    chunk_sha256s: Vec<Option<[u8; 32]>>,
+}
+
 fn verify_staged_chunks_on_disk(
     session_dir: &std::path::Path,
     pointer: &FinalizedSessionPointer,
     patch_indices: &HashSet<usize>,
-) -> Result<(Vec<Option<String>>, Vec<Option<[u8; 32]>>), StagedDiskReject> {
-    let all_patched = pointer.total_chunks > 0
-        && (0..pointer.total_chunks).all(|i| patch_indices.contains(&i));
+) -> Result<VerifiedStagedDiskChunks, StagedDiskReject> {
+    let all_patched =
+        pointer.total_chunks > 0 && (0..pointer.total_chunks).all(|i| patch_indices.contains(&i));
     if !all_patched {
         let dir_meta = fs::symlink_metadata(session_dir).map_err(|_| StagedDiskReject::Missing)?;
         if !dir_meta.file_type().is_dir() || dir_meta.file_type().is_symlink() {
@@ -2380,7 +2465,10 @@ fn verify_staged_chunks_on_disk(
     if present_count == 0 && !all_patched {
         return Err(StagedDiskReject::Missing);
     }
-    Ok((tx_sigs, chunk_sha256s))
+    Ok(VerifiedStagedDiskChunks {
+        tx_sigs,
+        chunk_sha256s,
+    })
 }
 
 fn is_confirmed_rpc_status(entry: &Value) -> bool {
@@ -2397,13 +2485,11 @@ fn is_confirmed_rpc_status(entry: &Value) -> bool {
 }
 
 fn resolve_ix_program_id<'a>(ix: &'a Value, keys: &'a [String]) -> Option<&'a str> {
-    ix.get("programId")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            ix.get("programIdIndex")
-                .and_then(Value::as_u64)
-                .and_then(|idx| keys.get(usize::try_from(idx).ok()?).map(String::as_str))
-        })
+    ix.get("programId").and_then(Value::as_str).or_else(|| {
+        ix.get("programIdIndex")
+            .and_then(Value::as_u64)
+            .and_then(|idx| keys.get(usize::try_from(idx).ok()?).map(String::as_str))
+    })
 }
 
 fn resolve_ix_accounts(ix: &Value, keys: &[String]) -> Vec<String> {
@@ -2431,7 +2517,10 @@ fn extract_solana_tx_instructions(tx: &Value) -> Option<&Vec<Value>> {
 
 fn extract_solana_signers(tx: &Value, keys: &[String]) -> HashSet<String> {
     let mut signers = HashSet::new();
-    if let Some(arr) = tx.pointer("/transaction/message/accountKeys").and_then(Value::as_array) {
+    if let Some(arr) = tx
+        .pointer("/transaction/message/accountKeys")
+        .and_then(Value::as_array)
+    {
         let mut saw_obj = false;
         for item in arr {
             if item.is_object() {
@@ -2568,7 +2657,8 @@ fn extract_send_code_from_rpc_tx(tx: &Value) -> Option<DecodedSendCodeArgs> {
 /// on-chain `code_in` transaction (supporting Anchor Borsh instructions in Solana RPC JSON).
 pub fn extract_finalized_session_pointer(tx: &Value) -> Option<FinalizedSessionPointer> {
     let ci = extract_solana_code_in_tx(tx)?;
-    if !is_valid_solana_pubkey(&ci.decoded.on_chain_path) || !validate_code_in_session_accounts(&ci) {
+    if !is_valid_solana_pubkey(&ci.decoded.on_chain_path) || !validate_code_in_session_accounts(&ci)
+    {
         return None;
     }
     let total_chunks = ci.decoded.parse_total_chunks()?;
@@ -2584,7 +2674,10 @@ pub fn parse_u128_decimal_or_hex(raw: &str) -> Option<u128> {
     if trimmed.is_empty() {
         return None;
     }
-    if let Some(hex_str) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+    if let Some(hex_str) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
         if hex_str.is_empty() {
             return Some(0);
         }
@@ -2601,7 +2694,10 @@ pub fn parse_u128_decimal_or_hex(raw: &str) -> Option<u128> {
 
 fn collect_solana_account_keys(tx: &Value) -> Vec<String> {
     let mut keys = Vec::new();
-    if let Some(arr) = tx.pointer("/transaction/message/accountKeys").and_then(Value::as_array) {
+    if let Some(arr) = tx
+        .pointer("/transaction/message/accountKeys")
+        .and_then(Value::as_array)
+    {
         for item in arr {
             if let Some(s) = item.as_str() {
                 keys.push(s.to_string());
@@ -2610,7 +2706,10 @@ fn collect_solana_account_keys(tx: &Value) -> Vec<String> {
             }
         }
     }
-    for sub in ["/meta/loadedAddresses/writable", "/meta/loadedAddresses/readonly"] {
+    for sub in [
+        "/meta/loadedAddresses/writable",
+        "/meta/loadedAddresses/readonly",
+    ] {
         if let Some(arr) = tx.pointer(sub).and_then(Value::as_array) {
             for item in arr {
                 if let Some(s) = item.as_str() {
@@ -2632,13 +2731,19 @@ fn extract_solana_signer(tx: &Value) -> Option<String> {
         }
     }
     arr.first()
-        .and_then(|v| v.as_str().or_else(|| v.get("pubkey").and_then(Value::as_str)))
+        .and_then(|v| {
+            v.as_str()
+                .or_else(|| v.get("pubkey").and_then(Value::as_str))
+        })
         .map(ToOwned::to_owned)
 }
 
 fn extract_legacy_solana_tx_payload(tx: &Value) -> (Option<String>, String) {
     if let Some(iq) = tx.get("iq") {
-        let data = iq.get("data").and_then(Value::as_str).map(ToOwned::to_owned);
+        let data = iq
+            .get("data")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
         let metadata = iq
             .get("metadata")
             .and_then(Value::as_str)

@@ -165,7 +165,11 @@ impl VerifiedControllers {
 
     /// Evaluates a token gate threshold and balance using 128-bit arithmetic split
     /// across `(hi, lo)` limbs in the verified `txv1_read_machine`.
-    pub fn verify_bigint_token_gate(&self, threshold: u128, balance: u128) -> Result<GateCheckResult, &'static str> {
+    pub fn verify_bigint_token_gate(
+        &self,
+        threshold: u128,
+        balance: u128,
+    ) -> Result<GateCheckResult, &'static str> {
         let (amt_hi, amt_lo) = split_u128_safe_limbs(threshold);
         let (bal_hi, bal_lo) = split_u128_safe_limbs(balance);
         let spec = SplGateSpec {
@@ -291,7 +295,10 @@ impl VerifiedControllers {
             return Ok(state);
         }
 
-        let bounded_units = blob_units.clamp(1, iq_gateway_rust_gen::cache_lifecycle::prune_watermark_units());
+        let bounded_units = blob_units.clamp(
+            1,
+            iq_gateway_rust_gen::cache_lifecycle::prune_watermark_units(),
+        );
         let state = key_machine
             .send_complete_single_flight_write(reader, kind, bounded_units)
             .map_err(|_| "complete_single_flight_write rejected")?;
@@ -374,7 +381,10 @@ impl VerifiedControllers {
         Ok(served)
     }
 
-    pub fn evaluate_well_known_route(&self, host: HostClass) -> Result<SiteRoutingState, &'static str> {
+    pub fn evaluate_well_known_route(
+        &self,
+        host: HostClass,
+    ) -> Result<SiteRoutingState, &'static str> {
         let machine = site_routing_machine::Machine::new();
         let routed = machine
             .send_route_request(host, PathClass::PathWellKnown)
@@ -401,7 +411,10 @@ impl VerifiedControllers {
         Ok(served)
     }
 
-    pub fn evaluate_view_console(&self, raw_proto: Option<&str>) -> Result<(SiteRoutingState, &'static str), &'static str> {
+    pub fn evaluate_view_console(
+        &self,
+        raw_proto: Option<&str>,
+    ) -> Result<(SiteRoutingState, &'static str), &'static str> {
         let proto_header = match raw_proto.map(str::trim) {
             None | Some("") | Some("https") => ProtoHeader::ProtoHttps,
             Some("http") => ProtoHeader::ProtoHttp,
@@ -445,7 +458,10 @@ impl VerifiedControllers {
         }
     }
 
-    pub fn evaluate_notify_oversize(&self, actual_len: usize) -> Result<NotifyAndIndexState, &'static str> {
+    pub fn evaluate_notify_oversize(
+        &self,
+        actual_len: usize,
+    ) -> Result<NotifyAndIndexState, &'static str> {
         let mapped = Self::map_notify_body_bytes(actual_len);
         let state = self
             .notify_machine
@@ -455,7 +471,10 @@ impl VerifiedControllers {
         Ok(state)
     }
 
-    pub fn evaluate_notify_malformed(&self, actual_len: usize) -> Result<NotifyAndIndexState, &'static str> {
+    pub fn evaluate_notify_malformed(
+        &self,
+        actual_len: usize,
+    ) -> Result<NotifyAndIndexState, &'static str> {
         let mapped = Self::map_notify_body_bytes(actual_len);
         let state = self
             .notify_machine
@@ -529,7 +548,12 @@ impl VerifiedControllers {
         let clamped_decoded = i64::try_from(decoded_rows.min(scanned_sigs).min(limit)).unwrap_or(0);
         let state = self
             .notify_machine
-            .send_scan_table_page(chain, clamped_scanned, clamped_decoded, older_history_exists)
+            .send_scan_table_page(
+                chain,
+                clamped_scanned,
+                clamped_decoded,
+                older_history_exists,
+            )
             .map_err(|_| "scan_table_page rejected")?;
         self.metrics.inc_verified_transition();
         Ok(state)
@@ -542,8 +566,10 @@ pub fn split_u128_safe_limbs(v: u128) -> (i64, i64) {
     let hi_raw = v / SAFE_INT_MOD;
     let lo_raw = v % SAFE_INT_MOD;
     let max_safe = iq_gateway_rust_gen::_machine::SAFE_INT_MAX as u128;
-    let hi = i64::try_from(hi_raw.min(max_safe)).unwrap_or(iq_gateway_rust_gen::_machine::SAFE_INT_MAX);
-    let lo = i64::try_from(lo_raw.min(max_safe)).unwrap_or(iq_gateway_rust_gen::_machine::SAFE_INT_MAX);
+    let hi =
+        i64::try_from(hi_raw.min(max_safe)).unwrap_or(iq_gateway_rust_gen::_machine::SAFE_INT_MAX);
+    let lo =
+        i64::try_from(lo_raw.min(max_safe)).unwrap_or(iq_gateway_rust_gen::_machine::SAFE_INT_MAX);
     (hi, lo)
 }
 

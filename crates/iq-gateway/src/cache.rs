@@ -549,7 +549,12 @@ impl CacheStore {
                    reason = excluded.reason,
                    blocked_by = excluded.blocked_by,
                    blocked_at = excluded.blocked_at",
-                params![entry.target_id, entry.reason, entry.blocked_by, entry.blocked_at],
+                params![
+                    entry.target_id,
+                    entry.reason,
+                    entry.blocked_by,
+                    entry.blocked_at
+                ],
             )?;
 
             let mut stmt = conn.prepare(
@@ -579,10 +584,7 @@ impl CacheStore {
                 "DELETE FROM content_dedup WHERE tx_sig = ?1",
                 params![target_id],
             )?;
-            conn.execute(
-                "DELETE FROM ref_index WHERE sig = ?1",
-                params![target_id],
-            )?;
+            conn.execute("DELETE FROM ref_index WHERE sig = ?1", params![target_id])?;
             conn.execute(
                 "DELETE FROM session_chunks WHERE tx_sig = ?1 OR session_pda = ?1",
                 params![target_id],
@@ -663,7 +665,9 @@ impl CacheStore {
             } else {
                 return match entry.value {
                     MemValue::Bytes(bytes) => {
-                        self.metrics.cache_hits_total.fetch_add(1, Ordering::Relaxed);
+                        self.metrics
+                            .cache_hits_total
+                            .fetch_add(1, Ordering::Relaxed);
                         Ok(Some(ReadOutcome::Found(bytes)))
                     }
                     MemValue::PermanentMiss => {
@@ -711,12 +715,16 @@ impl CacheStore {
                         },
                     );
                 }
-                self.metrics.cache_hits_total.fetch_add(1, Ordering::Relaxed);
+                self.metrics
+                    .cache_hits_total
+                    .fetch_add(1, Ordering::Relaxed);
                 return Ok(Some(ReadOutcome::Found(bytes)));
             }
         }
 
-        self.metrics.cache_misses_total.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .cache_misses_total
+            .fetch_add(1, Ordering::Relaxed);
         Ok(None)
     }
 
@@ -1129,7 +1137,9 @@ impl CacheStore {
                 now,
             );
         }
-        self.metrics.cache_hits_total.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .cache_hits_total
+            .fetch_add(1, Ordering::Relaxed);
 
         Ok(Some(MediaDiskRecord {
             bin_path,
@@ -1186,7 +1196,12 @@ impl CacheStore {
 
     /// Writes a verified chain row into `durable_row_index` (which is NEVER pruned
     /// by LRU cache eviction) and into the `rowid`-keyed FTS5 search catalog.
-    pub fn record_durable_row(&self, record: &DurableRowRecord, title: &str, body: &str) -> Result<(), CacheError> {
+    pub fn record_durable_row(
+        &self,
+        record: &DurableRowRecord,
+        title: &str,
+        body: &str,
+    ) -> Result<(), CacheError> {
         let now = now_unix_secs();
         {
             let conn = self.conn.lock().map_err(|_| CacheError::LockPoisoned)?;
@@ -1208,7 +1223,10 @@ impl CacheStore {
                 ],
             )?;
 
-            let catalog_id = format!("{}:{}:{}:{}", record.network, record.dbroot, record.table_name, record.tx_id);
+            let catalog_id = format!(
+                "{}:{}:{}:{}",
+                record.network, record.dbroot, record.table_name, record.tx_id
+            );
             conn.execute(
                 "INSERT INTO catalog_entries(id, kind, network, title, body, tx_id, updated_at)
                  VALUES (?1, 'row', ?2, ?3, ?4, ?5, ?6)
@@ -1230,7 +1248,7 @@ impl CacheStore {
         table_name: &str,
         limit: usize,
     ) -> Result<Vec<DurableRowRecord>, CacheError> {
-        self.list_durable_rows_filtered(network, dbroot, table_name, None, limit)
+        self.list_durable_rows_filtered(network, dbroot, table_name, None, None, limit)
     }
 
     pub fn list_durable_rows_filtered(
@@ -1239,33 +1257,70 @@ impl CacheStore {
         dbroot: &str,
         table_name: &str,
         kind: Option<&str>,
+        before: Option<&str>,
         limit: usize,
     ) -> Result<Vec<DurableRowRecord>, CacheError> {
         let conn = self.conn.lock().map_err(|_| CacheError::LockPoisoned)?;
         let limit_i64 = i64::try_from(limit.min(10_000)).unwrap_or(100);
+        let kind_filter = kind.map(str::trim).filter(|s| !s.is_empty());
+        let before_sig = before.map(str::trim).filter(|s| !s.is_empty());
+
+        let cursor_pos: Option<(i64, String)> = if let Some(sig) = before_sig {
+            let found = conn
+                .query_row(
+                    "SELECT COALESCE(block_time, 0), tx_id
+                     FROM durable_row_index
+                     WHERE network = ?1 AND dbroot = ?2 AND table_name = ?3 AND tx_id = ?4
+                     LIMIT 1",
+                    params![network, dbroot, table_name, sig],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()?;
+            let Some(pos) = found else {
+                return Ok(Vec::new());
+            };
+            Some(pos)
+        } else {
+            None
+        };
+
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<DurableRowRecord> {
+            Ok(DurableRowRecord {
+                network: r.get(0)?,
+                dbroot: r.get(1)?,
+                table_name: r.get(2)?,
+                tx_id: r.get(3)?,
+                signer: r.get(4)?,
+                block_time: r.get(5)?,
+                row_json: r.get(6)?,
+            })
+        };
+
         let mut out = Vec::new();
-        if let Some(kind_filter) = kind.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((cursor_bt, cursor_tx)) = cursor_pos {
             let mut stmt = conn.prepare(
                 "SELECT network, dbroot, table_name, tx_id, signer, block_time, row_json
                  FROM durable_row_index
                  WHERE network = ?1 AND dbroot = ?2 AND table_name = ?3
-                   AND json_extract(row_json, '$.kind') = ?4
+                   AND (?4 IS NULL OR json_extract(row_json, '$.kind') = ?4)
+                   AND (
+                       COALESCE(block_time, 0) < ?5
+                       OR (COALESCE(block_time, 0) = ?5 AND tx_id < ?6)
+                   )
                  ORDER BY COALESCE(block_time, 0) DESC, tx_id DESC
-                 LIMIT ?5",
+                 LIMIT ?7",
             )?;
             let rows = stmt.query_map(
-                params![network, dbroot, table_name, kind_filter, limit_i64],
-                |r| {
-                    Ok(DurableRowRecord {
-                        network: r.get(0)?,
-                        dbroot: r.get(1)?,
-                        table_name: r.get(2)?,
-                        tx_id: r.get(3)?,
-                        signer: r.get(4)?,
-                        block_time: r.get(5)?,
-                        row_json: r.get(6)?,
-                    })
-                },
+                params![
+                    network,
+                    dbroot,
+                    table_name,
+                    kind_filter,
+                    cursor_bt,
+                    cursor_tx,
+                    limit_i64
+                ],
+                map_row,
             )?;
             for row in rows {
                 out.push(row?);
@@ -1275,20 +1330,14 @@ impl CacheStore {
                 "SELECT network, dbroot, table_name, tx_id, signer, block_time, row_json
                  FROM durable_row_index
                  WHERE network = ?1 AND dbroot = ?2 AND table_name = ?3
+                   AND (?4 IS NULL OR json_extract(row_json, '$.kind') = ?4)
                  ORDER BY COALESCE(block_time, 0) DESC, tx_id DESC
-                 LIMIT ?4",
+                 LIMIT ?5",
             )?;
-            let rows = stmt.query_map(params![network, dbroot, table_name, limit_i64], |r| {
-                Ok(DurableRowRecord {
-                    network: r.get(0)?,
-                    dbroot: r.get(1)?,
-                    table_name: r.get(2)?,
-                    tx_id: r.get(3)?,
-                    signer: r.get(4)?,
-                    block_time: r.get(5)?,
-                    row_json: r.get(6)?,
-                })
-            })?;
+            let rows = stmt.query_map(
+                params![network, dbroot, table_name, kind_filter, limit_i64],
+                map_row,
+            )?;
             for row in rows {
                 out.push(row?);
             }
@@ -1296,7 +1345,12 @@ impl CacheStore {
         Ok(out)
     }
 
-    pub fn record_sig_slot(&self, sig: &str, slot: u64, block_time: Option<i64>) -> Result<(), CacheError> {
+    pub fn record_sig_slot(
+        &self,
+        sig: &str,
+        slot: u64,
+        block_time: Option<i64>,
+    ) -> Result<(), CacheError> {
         let now = now_unix_secs();
         let slot_i64 = i64::try_from(slot).unwrap_or(i64::MAX);
         let conn = self.conn.lock().map_err(|_| CacheError::LockPoisoned)?;
@@ -1372,7 +1426,10 @@ impl CacheStore {
         Ok(())
     }
 
-    pub fn query_ref_index(&self, filter: &RefQueryFilter) -> Result<(Vec<RefIndexRecord>, Option<String>), CacheError> {
+    pub fn query_ref_index(
+        &self,
+        filter: &RefQueryFilter,
+    ) -> Result<(Vec<RefIndexRecord>, Option<String>), CacheError> {
         let mut clauses: Vec<String> = vec![
             "NOT EXISTS (SELECT 1 FROM blocked_content b WHERE b.target_id = r.sig)".to_string(),
         ];
@@ -1397,11 +1454,15 @@ impl CacheStore {
         add_in_clause("kind", &filter.kinds);
 
         if let Some(min_slot) = filter.slot_min {
-            bound.push(rusqlite::types::Value::Integer(i64::try_from(min_slot).unwrap_or(i64::MAX)));
+            bound.push(rusqlite::types::Value::Integer(
+                i64::try_from(min_slot).unwrap_or(i64::MAX),
+            ));
             clauses.push(format!("r.slot >= ?{}", bound.len()));
         }
         if let Some(max_slot) = filter.slot_max {
-            bound.push(rusqlite::types::Value::Integer(i64::try_from(max_slot).unwrap_or(i64::MAX)));
+            bound.push(rusqlite::types::Value::Integer(
+                i64::try_from(max_slot).unwrap_or(i64::MAX),
+            ));
             clauses.push(format!("r.slot <= ?{}", bound.len()));
         }
         if let Some(min_bt) = filter.block_time_min {
@@ -1452,7 +1513,11 @@ impl CacheStore {
                 kind: r.get(6)?,
                 slot: slot_raw.and_then(|s| u64::try_from(s).ok()),
                 block_time: r.get(8)?,
-                metadata_json: if filter.include_metadata { metadata_raw } else { None },
+                metadata_json: if filter.include_metadata {
+                    metadata_raw
+                } else {
+                    None
+                },
             })
         })?;
 
@@ -1486,7 +1551,8 @@ impl CacheStore {
     }
 
     pub fn record_session_chunk(&self, rec: &SessionChunkRecord) -> Result<bool, CacheError> {
-        let (stored, _blocked) = self.record_session_chunks_batch(std::slice::from_ref(rec), false)?;
+        let (stored, _blocked) =
+            self.record_session_chunks_batch(std::slice::from_ref(rec), false)?;
         Ok(stored > 0)
     }
 
@@ -1634,8 +1700,10 @@ impl CacheStore {
 
     pub fn ref_index_stats(&self) -> Result<RefQueryStats, CacheError> {
         let conn = self.conn.lock().map_err(|_| CacheError::LockPoisoned)?;
-        let total_items: i64 = conn.query_row("SELECT COUNT(*) FROM ref_index", [], |r| r.get(0))?;
-        let sig_slots_count: i64 = conn.query_row("SELECT COUNT(*) FROM sig_slots", [], |r| r.get(0))?;
+        let total_items: i64 =
+            conn.query_row("SELECT COUNT(*) FROM ref_index", [], |r| r.get(0))?;
+        let sig_slots_count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM sig_slots", [], |r| r.get(0))?;
         let distinct_writers: i64 = conn.query_row(
             "SELECT COUNT(DISTINCT writer) FROM ref_index WHERE writer IS NOT NULL",
             [],
@@ -1780,7 +1848,10 @@ impl CacheStore {
     ///   (ZERO `sh -c` and ZERO unsafe raw WAL copy fallback).
     /// - Packs `cache.db` + blob subdirectories via `tar::Builder` + `flate2::write::GzEncoder`.
     /// - Uses `tempfile::tempdir()` so staging cleanup is guaranteed on every exit path.
-    pub fn create_wal_safe_snapshot(&self, admin: &AdminOperatorSender) -> Result<Vec<u8>, CacheError> {
+    pub fn create_wal_safe_snapshot(
+        &self,
+        admin: &AdminOperatorSender,
+    ) -> Result<Vec<u8>, CacheError> {
         self.verified
             .try_begin_snapshot(admin, VACUUM_BUSY_TIMEOUT_MS)
             .map_err(|_| CacheError::SnapshotConflict)?;
@@ -1843,17 +1914,29 @@ impl CacheStore {
         Ok(())
     }
 
-    fn delete_entry_internal(&self, full_key: &str, rel_path: &str, size: i64) -> Result<(), CacheError> {
+    fn delete_entry_internal(
+        &self,
+        full_key: &str,
+        rel_path: &str,
+        size: i64,
+    ) -> Result<(), CacheError> {
         {
             let conn = self.conn.lock().map_err(|_| CacheError::LockPoisoned)?;
-            conn.execute("DELETE FROM cache_entries WHERE key = ?1", params![full_key])?;
+            conn.execute(
+                "DELETE FROM cache_entries WHERE key = ?1",
+                params![full_key],
+            )?;
         }
         remove_cache_file_and_meta(&self.cache_dir, rel_path);
         self.sub_tracked(1, u64::try_from(size).unwrap_or(0));
         Ok(())
     }
 
-    fn prune_if_needed_locked(&self, conn: &Connection, protected_key: &str) -> Result<(), CacheError> {
+    fn prune_if_needed_locked(
+        &self,
+        conn: &Connection,
+        protected_key: &str,
+    ) -> Result<(), CacheError> {
         let current = self.tracked_bytes.load(Ordering::Relaxed);
         if current <= self.max_bytes {
             return Ok(());
@@ -1869,7 +1952,11 @@ impl CacheStore {
                  ORDER BY last_accessed ASC",
             )?;
             let rows = stmt.query_map(params![protected_key], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
             })?;
             for row in rows {
                 if projected <= target_watermark {

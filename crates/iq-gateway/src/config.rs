@@ -117,7 +117,9 @@ pub fn evm_network_spec(network: NetworkMode) -> Option<EvmNetworkSpec> {
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum NetworkError {
-    #[error("invalid network '{0}': expected one of solana, sepolia, monad, monadTestnet, robinhood")]
+    #[error(
+        "invalid network '{0}': expected one of solana, sepolia, monad, monadTestnet, robinhood"
+    )]
     UnknownNetwork(String),
     #[error("network '{0}' is not an EVM network")]
     ExpectedEvmNetwork(String),
@@ -136,7 +138,10 @@ pub fn parse_network(raw: &str) -> Result<NetworkMode, NetworkError> {
     }
 }
 
-pub fn parse_evm_network(raw: Option<&str>, default_net: NetworkMode) -> Result<NetworkMode, NetworkError> {
+pub fn parse_evm_network(
+    raw: Option<&str>,
+    default_net: NetworkMode,
+) -> Result<NetworkMode, NetworkError> {
     let net = match raw {
         Some(value) if !value.is_empty() => parse_network(value)?,
         _ => default_net,
@@ -354,7 +359,11 @@ impl GatewayConfig {
         if let Some(mib_str) = std::env::var("IQ_MAX_MEDIA_MIB")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| std::env::var("MAX_MEDIA_MIB").ok().filter(|s| !s.trim().is_empty()))
+            .or_else(|| {
+                std::env::var("MAX_MEDIA_MIB")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
             && let Some(mib) = parse_media_mib(&mib_str)
         {
             cfg.max_media_mib = mib;
@@ -629,7 +638,8 @@ impl GatewayConfig {
                 }
                 "--tpu-mode" => {
                     let mode = iter.next().ok_or_else(|| {
-                        "--tpu-mode requires disabled|local-mock|mainnet|mainnet-dry-run".to_string()
+                        "--tpu-mode requires disabled|local-mock|mainnet|mainnet-dry-run"
+                            .to_string()
                     })?;
                     let normalized = mode.trim().to_ascii_lowercase();
                     match normalized.as_str() {

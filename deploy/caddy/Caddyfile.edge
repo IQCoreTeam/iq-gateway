@@ -1,6 +1,6 @@
 {
   on_demand_tls {
-    ask http://rumhoj8td5for16nv59al0cpi8.ingress.akash.radianceteam.com/sns/tls-check
+    ask {$UPSTREAM_ORIGIN}/sns/tls-check
   }
 }
 
@@ -13,7 +13,7 @@ https://:8443 {
   tls {
     on_demand
   }
-  reverse_proxy http://rumhoj8td5for16nv59al0cpi8.ingress.akash.radianceteam.com {
+  reverse_proxy {$UPSTREAM_ORIGIN} {
     header_up Host sns.solanainternet.com
     header_up X-IQ-Host {http.request.host}
     header_up X-Forwarded-Host {http.request.host}
