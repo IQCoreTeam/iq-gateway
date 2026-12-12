@@ -7,6 +7,19 @@ use tokio::sync::{Mutex, Notify};
 
 use crate::metrics::GatewayMetrics;
 
+/// Error returned to coalesced waiters when the single-flight leader task aborts
+/// (for example due to panic or runtime cancellation) instead of cascade-panicking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InflightAborted;
+
+impl std::fmt::Display for InflightAborted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("inflight leader task aborted")
+    }
+}
+
+impl std::error::Error for InflightAborted {}
+
 #[derive(Clone)]
 enum FlightOutcome<T> {
     Ready(T),
@@ -79,8 +92,9 @@ impl<T: Clone + Send + Sync + 'static> InflightFetches<T> {
     /// Executes `leader_fn` once per key in a detached task while callers await
     /// the leader's result. If a caller drops its future (e.g. HTTP/CDN timeout),
     /// the leader keeps running to completion and cleans up the slot cleanly.
-    /// Returns `(value, was_coalesced_waiter)`.
-    pub async fn run<F, Fut>(&self, key: &str, leader_fn: F) -> (T, bool)
+    /// Returns `Ok((value, was_coalesced_waiter))` or `Err(InflightAborted)` if the
+    /// leader task aborted without producing a result.
+    pub async fn run<F, Fut>(&self, key: &str, leader_fn: F) -> Result<(T, bool), InflightAborted>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = T> + Send + 'static,
@@ -134,8 +148,8 @@ impl<T: Clone + Send + Sync + 'static> InflightFetches<T> {
             notified.as_mut().enable();
             if let Some(outcome) = slot.result.lock().await.clone() {
                 match outcome {
-                    FlightOutcome::Ready(val) => return (val, was_coalesced),
-                    FlightOutcome::Aborted => panic!("inflight leader task aborted for key '{key}'"),
+                    FlightOutcome::Ready(val) => return Ok((val, was_coalesced)),
+                    FlightOutcome::Aborted => return Err(InflightAborted),
                 }
             }
             notified.await;

@@ -168,9 +168,19 @@ async fn chunked_site_streaming_range_head_tamper_and_policy() {
     seed_cached_solana_asset(&state, &sig_c1, &BASE64_STD.encode(&chunk1)).await;
     seed_cached_solana_asset(&state, &sig_c2, &BASE64_STD.encode(&chunk2)).await;
     seed_cached_solana_asset(&state, &sig_idx, &BASE64_STD.encode(&index_json)).await;
-    seed_cached_solana_asset(&state, &sig_policy, &String::from_utf8(policy_json).unwrap()).await;
+    seed_cached_solana_asset(
+        &state,
+        &sig_policy,
+        &String::from_utf8(policy_json).unwrap(),
+    )
+    .await;
     seed_cached_solana_asset(&state, &sig_index_html, "<html><body>SPA</body></html>").await;
-    seed_cached_solana_asset(&state, &sig_manifest, &String::from_utf8(manifest_json).unwrap()).await;
+    seed_cached_solana_asset(
+        &state,
+        &sig_manifest,
+        &String::from_utf8(manifest_json).unwrap(),
+    )
+    .await;
 
     let app = build_router(Arc::clone(&state));
 
@@ -189,19 +199,35 @@ async fn chunked_site_streaming_range_head_tamper_and_policy() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(
-        res.headers().get(header::CONTENT_LENGTH).unwrap().to_str().unwrap(),
+        res.headers()
+            .get(header::CONTENT_LENGTH)
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "38"
     );
     assert_eq!(
-        res.headers().get("accept-ranges").unwrap().to_str().unwrap(),
+        res.headers()
+            .get("accept-ranges")
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "bytes"
     );
     assert_eq!(
-        res.headers().get("access-control-allow-origin").unwrap().to_str().unwrap(),
+        res.headers()
+            .get("access-control-allow-origin")
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "https://forevermagnet.sol.site"
     );
     assert_eq!(
-        res.headers().get(header::CACHE_CONTROL).unwrap().to_str().unwrap(),
+        res.headers()
+            .get(header::CACHE_CONTROL)
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "public, max-age=86400"
     );
 
@@ -219,7 +245,11 @@ async fn chunked_site_streaming_range_head_tamper_and_policy() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(
-        res.headers().get(header::CONTENT_RANGE).unwrap().to_str().unwrap(),
+        res.headers()
+            .get(header::CONTENT_RANGE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "bytes 12-34/38"
     );
     let body = read_body_bytes(res).await;
@@ -270,8 +300,18 @@ async fn chunked_site_streaming_range_head_tamper_and_policy() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
-    assert_eq!(res.headers().get("x-iq-fallback").unwrap().to_str().unwrap(), "true");
-    assert_eq!(res.headers().get("vary").unwrap().to_str().unwrap(), "Origin");
+    assert_eq!(
+        res.headers()
+            .get("x-iq-fallback")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "true"
+    );
+    assert_eq!(
+        res.headers().get("vary").unwrap().to_str().unwrap(),
+        "Origin"
+    );
     let html = String::from_utf8(read_body_bytes(res).await).unwrap();
     assert!(html.contains("SPA"));
 }
@@ -283,7 +323,10 @@ async fn blockzilla_getblock_fallback_v1_query_and_kind_filter() {
     let sig = bs58::encode(sig_bytes).into_string();
     let signer = [7u8; 32];
     let writer = bs58::encode(signer).into_string();
-    let ix_data = encode_user_inventory_code_in("{\"kind\":\"video\",\"title\":\"hello-bz\"}", "{\"type\":\"soltube\"}");
+    let ix_data = encode_user_inventory_code_in(
+        "{\"kind\":\"video\",\"title\":\"hello-bz\"}",
+        "{\"type\":\"soltube\"}",
+    );
     let wire = build_legacy_iq_wire_tx(sig_bytes, signer, &ix_data);
     let wire_b64 = BASE64_STD.encode(&wire);
 
@@ -327,7 +370,10 @@ async fn blockzilla_getblock_fallback_v1_query_and_kind_filter() {
     };
 
     let state = AppState::new(cfg).await.unwrap();
-    state.cache.record_sig_slot(&sig, slot, Some(1_760_000_000)).unwrap();
+    state
+        .cache
+        .record_sig_slot(&sig, slot, Some(1_760_000_000))
+        .unwrap();
 
     let app = build_router(Arc::clone(&state));
     let res = app
@@ -511,11 +557,15 @@ async fn hedged_backup_rpc_wins_over_stalled_primary() {
 
     let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let slow_addr = l1.local_addr().unwrap();
-    tokio::spawn(async move { let _ = axum::serve(l1, slow_router).await; });
+    tokio::spawn(async move {
+        let _ = axum::serve(l1, slow_router).await;
+    });
 
     let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let fast_addr = l2.local_addr().unwrap();
-    tokio::spawn(async move { let _ = axum::serve(l2, fast_router).await; });
+    tokio::spawn(async move {
+        let _ = axum::serve(l2, fast_router).await;
+    });
 
     let dir = tempfile::tempdir().unwrap();
     let cfg = GatewayConfig {
@@ -543,7 +593,12 @@ async fn hedged_backup_rpc_wins_over_stalled_primary() {
     assert!(body.contains("hedged-backup-winner"), "body={body}");
 
     let health_res = app
-        .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     let health: Value = serde_json::from_slice(&read_body_bytes(health_res).await).unwrap();
@@ -565,9 +620,15 @@ async fn frontend_wizard_skill_openapi_and_admin_backfill_auth() {
     let checks: HashMap<&str, (&str, &str)> = HashMap::from([
         ("/", ("text/html", "deploy your own iq gateway")),
         ("/setup", ("text/html", "self-host setup wizard")),
-        ("/setup/SKILL.md", ("text/markdown", "name: iq-gateway-setup")),
+        (
+            "/setup/SKILL.md",
+            ("text/markdown", "name: iq-gateway-setup"),
+        ),
         ("/docs", ("text/html", "api reference")),
-        ("/openapi.json", ("application/json", "/admin/backfill/blockzilla")),
+        (
+            "/openapi.json",
+            ("application/json", "/admin/backfill/blockzilla"),
+        ),
     ]);
 
     for (path, (ct, needle)) in checks {
@@ -577,7 +638,12 @@ async fn frontend_wizard_skill_openapi_and_admin_backfill_auth() {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK, "failed route {path}");
-        let header_ct = res.headers().get(header::CONTENT_TYPE).unwrap().to_str().unwrap();
+        let header_ct = res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap();
         assert!(header_ct.contains(ct), "route {path} ct={header_ct}");
         let body = String::from_utf8(read_body_bytes(res).await).unwrap();
         assert!(body.contains(needle), "route {path} missing '{needle}'");
@@ -794,7 +860,9 @@ async fn anchor_borsh_inline_send_code_session_pda_meta_and_zero_rpc_chunks() {
 
     // 3. Multi-chunk session_pda (3 chunks via RPC, with 1 forged attacker chunk and 1 failed tx)
     let session_src_sig = fake_sig(220);
-    let mp4_bytes = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2mp41moov-test-video-payload-1234567890".to_vec();
+    let mp4_bytes =
+        b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2mp41moov-test-video-payload-1234567890"
+            .to_vec();
     let mp4_sha256 = hex::encode(Sha256::digest(&mp4_bytes));
     let mp4_data_url = format!("data:video/mp4;base64,{}", BASE64_STD.encode(&mp4_bytes));
     let split1 = 29;
@@ -809,7 +877,8 @@ async fn anchor_borsh_inline_send_code_session_pda_meta_and_zero_rpc_chunks() {
     let attacker_chunk_sig = fake_sig(224);
     let failed_chunk_sig = fake_sig(225);
 
-    let session_meta = r#"{"filetype":"video/mp4","method":0,"filename":"video.mp4","total_chunks":3}"#;
+    let session_meta =
+        r#"{"filetype":"video/mp4","method":0,"filename":"video.mp4","total_chunks":3}"#;
     let session_src_tx = make_rpc_iq_tx(
         479_500_010,
         &writer,
@@ -961,17 +1030,32 @@ async fn anchor_borsh_inline_send_code_session_pda_meta_and_zero_rpc_chunks() {
     // A. Inline user_inventory_code_in: /data, /meta, /img, /view, /media all return HTTP 200
     let res = app
         .clone()
-        .oneshot(Request::builder().uri(format!("/data/{inline_sig}")).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri(format!("/data/{inline_sig}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     let inline_data_json: Value = serde_json::from_slice(&read_body_bytes(res).await).unwrap();
     assert_eq!(inline_data_json["data"], png_data_url);
-    assert!(inline_data_json["metadata"].as_str().unwrap().contains("sprite.png"));
+    assert!(
+        inline_data_json["metadata"]
+            .as_str()
+            .unwrap()
+            .contains("sprite.png")
+    );
 
     let res = app
         .clone()
-        .oneshot(Request::builder().uri(format!("/meta/{inline_sig}.json")).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri(format!("/meta/{inline_sig}.json"))
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
@@ -981,7 +1065,12 @@ async fn anchor_borsh_inline_send_code_session_pda_meta_and_zero_rpc_chunks() {
 
     let res = app
         .clone()
-        .oneshot(Request::builder().uri(format!("/img/{inline_sig}.png")).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri(format!("/img/{inline_sig}.png"))
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
@@ -989,14 +1078,24 @@ async fn anchor_borsh_inline_send_code_session_pda_meta_and_zero_rpc_chunks() {
 
     let res = app
         .clone()
-        .oneshot(Request::builder().uri(format!("/view/{inline_sig}")).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri(format!("/view/{inline_sig}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
 
     let res = app
         .clone()
-        .oneshot(Request::builder().uri(format!("/media/{inline_sig}")).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri(format!("/media/{inline_sig}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
@@ -1005,7 +1104,12 @@ async fn anchor_borsh_inline_send_code_session_pda_meta_and_zero_rpc_chunks() {
     // B. db_code_in + 3-chunk send_code linked list: /data, /meta, /img (poster unwrap), /notify
     let res = app
         .clone()
-        .oneshot(Request::builder().uri(format!("/data/{row_sig}")).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri(format!("/data/{row_sig}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
@@ -1014,7 +1118,12 @@ async fn anchor_borsh_inline_send_code_session_pda_meta_and_zero_rpc_chunks() {
 
     let res = app
         .clone()
-        .oneshot(Request::builder().uri(format!("/img/{row_sig}")).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri(format!("/img/{row_sig}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
@@ -1027,7 +1136,9 @@ async fn anchor_borsh_inline_send_code_session_pda_meta_and_zero_rpc_chunks() {
                 .method("POST")
                 .uri(format!("/table/{table_pda}/notify"))
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(serde_json::to_vec(&json!({ "txSignature": row_sig })).unwrap()))
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "txSignature": row_sig })).unwrap(),
+                ))
                 .unwrap(),
         )
         .await
@@ -1071,7 +1182,11 @@ async fn anchor_borsh_inline_send_code_session_pda_meta_and_zero_rpc_chunks() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(
-        res.headers().get(header::CONTENT_TYPE).unwrap().to_str().unwrap(),
+        res.headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "video/mp4"
     );
     assert_eq!(read_body_bytes(res).await, mp4_bytes[..16]);
@@ -1088,7 +1203,12 @@ async fn anchor_borsh_inline_send_code_session_pda_meta_and_zero_rpc_chunks() {
         .unwrap();
     assert_eq!(full_res.status(), StatusCode::OK);
     assert_eq!(
-        full_res.headers().get("x-iq-digest").unwrap().to_str().unwrap(),
+        full_res
+            .headers()
+            .get("x-iq-digest")
+            .unwrap()
+            .to_str()
+            .unwrap(),
         format!("sha256={mp4_sha256}")
     );
     assert_eq!(read_body_bytes(full_res).await, mp4_bytes);
@@ -1199,7 +1319,12 @@ async fn hedged_backup_null_does_not_cancel_archival_primary() {
     assert!(body.contains("historical-primary-payload"), "body={body}");
 
     let health_res = app
-        .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     let health: Value = serde_json::from_slice(&read_body_bytes(health_res).await).unwrap();
@@ -1229,12 +1354,19 @@ async fn site_root_trailing_slash_get_and_head_match_cleanly() {
     .unwrap();
 
     seed_cached_solana_asset(&state, &sig_index, html_body).await;
-    seed_cached_solana_asset(&state, &sig_manifest, &String::from_utf8(manifest_json).unwrap())
-        .await;
+    seed_cached_solana_asset(
+        &state,
+        &sig_manifest,
+        &String::from_utf8(manifest_json).unwrap(),
+    )
+    .await;
 
     let app = build_router(Arc::clone(&state));
 
-    for uri in [format!("/site/{sig_manifest}"), format!("/site/{sig_manifest}/")] {
+    for uri in [
+        format!("/site/{sig_manifest}"),
+        format!("/site/{sig_manifest}/"),
+    ] {
         let get_res = app
             .clone()
             .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
@@ -1242,7 +1374,10 @@ async fn site_root_trailing_slash_get_and_head_match_cleanly() {
             .unwrap();
         assert_eq!(get_res.status(), StatusCode::OK, "GET failed for {uri}");
         let body = String::from_utf8(read_body_bytes(get_res).await).unwrap();
-        assert!(body.contains("Trailing Slash OK"), "GET body mismatch for {uri}");
+        assert!(
+            body.contains("Trailing Slash OK"),
+            "GET body mismatch for {uri}"
+        );
 
         let head_res = app
             .clone()
@@ -1317,7 +1452,12 @@ async fn media_octet_stream_512_mib_config_and_range_206() {
     let app = build_router(Arc::clone(&state));
     let health_res = app
         .clone()
-        .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     let health: Value = serde_json::from_slice(&read_body_bytes(health_res).await).unwrap();
@@ -1336,7 +1476,12 @@ async fn media_octet_stream_512_mib_config_and_range_206() {
         .unwrap();
     assert_eq!(range_res.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(
-        range_res.headers().get(header::CONTENT_TYPE).unwrap().to_str().unwrap(),
+        range_res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "application/octet-stream"
     );
     assert!(range_res.headers().get("repr-digest").is_some());
@@ -1372,8 +1517,8 @@ async fn media_octet_stream_512_mib_config_and_range_206() {
 
 #[tokio::test]
 async fn iqgit_blob_site_handler_decodes_base64_payloads() {
-    use iq_gateway::chain::{ChainAsset, decode_asset_bytes_with_metadata};
     use iq_gateway::cache::CacheEntryType;
+    use iq_gateway::chain::{ChainAsset, decode_asset_bytes_with_metadata};
 
     let html = b"<!doctype html><html><body><h1>IQ Git Pages</h1></body></html>";
     let encoded_html = BASE64_STD.encode(html);
@@ -1661,7 +1806,8 @@ fn sns_v2_pda_and_host_label_extraction_match_mainnet() {
     let fm_dom = bs58::encode(derive_sns_domain_pda("forevermagnet").unwrap()).into_string();
     assert_eq!(fm_dom, "9Lg24ZTmnLvUyHjKGfS5UueeHjrRWBsyfVezQBFUedsv");
 
-    let tree_sig = "XwF9AGvuWUKksKjQiyJqUinD8s12mTGRMsMMKv1SEEraQk3N4JkvMAoghRkkYkjSfatqVkPYvWgc7kRSJL7AP3R";
+    let tree_sig =
+        "XwF9AGvuWUKksKjQiyJqUinD8s12mTGRMsMMKv1SEEraQk3N4JkvMAoghRkkYkjSfatqVkPYvWgc7kRSJL7AP3R";
     let raw_txt = format!("{tree_sig}-");
     let mut raw = vec![0u8; 104];
     raw[100..104].copy_from_slice(&(raw_txt.len() as u32).to_le_bytes());
@@ -1678,10 +1824,16 @@ fn sns_v2_pda_and_host_label_extraction_match_mainnet() {
         extract_sns_host_label(Some("forevermagnet.sol.site:443")),
         Some("forevermagnet".to_string())
     );
-    assert_eq!(extract_sns_host_label(Some("gateway.solanainternet.com")), None);
+    assert_eq!(
+        extract_sns_host_label(Some("gateway.solanainternet.com")),
+        None
+    );
     assert_eq!(extract_sns_host_label(Some("www.solanainternet.com")), None);
     assert_eq!(extract_sns_host_label(Some("sns.solanainternet.com")), None);
-    assert_eq!(extract_sns_host_label(Some("staging.solanainternet.com")), None);
+    assert_eq!(
+        extract_sns_host_label(Some("staging.solanainternet.com")),
+        None
+    );
     assert_eq!(extract_sns_host_label(Some("localhost:3000")), None);
 }
 
@@ -1799,7 +1951,11 @@ async fn sns_tls_check_allows_valid_pointers_and_allowlist_and_fails_closed() {
             .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
             .await
             .unwrap();
-        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "expected 400 for {uri}");
+        assert_eq!(
+            res.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for {uri}"
+        );
     }
 }
 
@@ -1973,7 +2129,11 @@ async fn sns_host_and_x_forwarded_host_site_routing_and_gateway_bypass() {
             )
             .await
             .unwrap();
-        assert_eq!(res.status(), StatusCode::OK, "expected 200 /health on {host}");
+        assert_eq!(
+            res.status(),
+            StatusCode::OK,
+            "expected 200 /health on {host}"
+        );
         let body: Value = serde_json::from_slice(&read_body_bytes(res).await).unwrap();
         assert_eq!(body["status"], "ok");
     }
@@ -2062,9 +2222,10 @@ async fn table_index_returns_signatures_total_cached_and_rows() {
         .map(|v| v.as_str().unwrap().to_string())
         .collect();
     assert_eq!(sigs, vec![sig3.clone(), sig2.clone(), sig1.clone()]);
-    assert!(sigs
-        .iter()
-        .all(|s| iq_gateway::config::is_valid_solana_signature(s)));
+    assert!(
+        sigs.iter()
+            .all(|s| iq_gateway::config::is_valid_solana_signature(s))
+    );
     let rows = body["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 3);
     assert_eq!(rows[0]["seq"], 3);
@@ -2085,10 +2246,7 @@ async fn table_index_returns_signatures_total_cached_and_rows() {
     let lim_body: Value = serde_json::from_slice(&read_body_bytes(res_lim).await).unwrap();
     assert_eq!(lim_body["total"], 2);
     assert_eq!(lim_body["limit"], 2);
-    assert_eq!(
-        lim_body["signatures"],
-        json!([sig3.clone(), sig2.clone()])
-    );
+    assert_eq!(lim_body["signatures"], json!([sig3.clone(), sig2.clone()]));
 
     // 3. Kind filter applies consistently to signatures and rows
     let res_kind = app
@@ -2105,10 +2263,7 @@ async fn table_index_returns_signatures_total_cached_and_rows() {
     let kind_body: Value = serde_json::from_slice(&read_body_bytes(res_kind).await).unwrap();
     assert_eq!(kind_body["total"], 2);
     assert_eq!(kind_body["count"], 2);
-    assert_eq!(
-        kind_body["signatures"],
-        json!([sig3.clone(), sig1.clone()])
-    );
+    assert_eq!(kind_body["signatures"], json!([sig3.clone(), sig1.clone()]));
 
     // 4. ?fresh=1 bypasses cached page blob and reflects newly recorded durable rows
     let sig4 = fake_sig(214);
@@ -2289,7 +2444,7 @@ async fn og_parity_data_table_rows_and_sns_record() {
     assert_eq!(full_body["limit"], 2);
     assert_eq!(full_body["rows"].as_array().unwrap().len(), 2);
 
-    // Partial page (limit=5 of 3 rows) with before param: before echoed, nextCursor is null
+    // Partial page with before={rsig3}: returns strictly older rows (rsig2, rsig1), nextCursor is null
     let res_partial = app
         .clone()
         .oneshot(
@@ -2306,9 +2461,35 @@ async fn og_parity_data_table_rows_and_sns_record() {
     assert_eq!(partial_body["cached"], true);
     assert_eq!(partial_body["before"], rsig3);
     assert!(partial_body["nextCursor"].is_null());
-    assert_eq!(partial_body["count"], 3);
+    assert_eq!(partial_body["count"], 2);
     assert_eq!(partial_body["limit"], 5);
-    assert_eq!(partial_body["rows"].as_array().unwrap().len(), 3);
+    let partial_rows = partial_body["rows"].as_array().unwrap();
+    assert_eq!(partial_rows.len(), 2);
+    assert_eq!(partial_rows[0]["__txSignature"], rsig2);
+    assert_eq!(partial_rows[1]["__txSignature"], rsig1);
+
+    // Real cursor pagination: page 1 (limit=2) -> nextCursor (rsig2) -> page 2 returns strictly older rsig1
+    let page2_cursor = full_body["nextCursor"].as_str().unwrap();
+    let res_page2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/table/{table_pda}/rows?limit=2&before={page2_cursor}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_page2.status(), StatusCode::OK);
+    let page2_body: Value = serde_json::from_slice(&read_body_bytes(res_page2).await).unwrap();
+    assert_eq!(page2_body["before"], page2_cursor);
+    assert!(page2_body["nextCursor"].is_null());
+    assert_eq!(page2_body["count"], 1);
+    let page2_rows = page2_body["rows"].as_array().unwrap();
+    assert_eq!(page2_rows.len(), 1);
+    assert_eq!(page2_rows[0]["__txSignature"], rsig1);
 
     // 3. GET /sns/{domain}/record works for both bare label and .sol suffix
     let tree_sig = fake_sig(227);

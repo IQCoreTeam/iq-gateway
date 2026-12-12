@@ -51,9 +51,10 @@ impl Drop for SseSubscription {
                 guard.per_table_active.remove(&self.table_key);
                 guard.channels.remove(&self.table_key);
             }
-            self.metrics
-                .sse_connections_active
-                .store(u64::try_from(guard.global_active).unwrap_or(0), Ordering::Relaxed);
+            self.metrics.sse_connections_active.store(
+                u64::try_from(guard.global_active).unwrap_or(0),
+                Ordering::Relaxed,
+            );
         }
     }
 }
@@ -92,9 +93,10 @@ impl SseHub {
             .or_insert_with(|| broadcast::channel(64).0);
         let rx = sender.subscribe();
 
-        self.metrics
-            .sse_connections_active
-            .store(u64::try_from(guard.global_active).unwrap_or(0), Ordering::Relaxed);
+        self.metrics.sse_connections_active.store(
+            u64::try_from(guard.global_active).unwrap_or(0),
+            Ordering::Relaxed,
+        );
 
         Some(SseSubscription {
             table_key: table_key.to_string(),

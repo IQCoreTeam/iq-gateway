@@ -1,0 +1,816 @@
+use std::collections::HashSet;
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::Json;
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::cache::{CacheEntryType, CacheError, CacheStore, DurableRowRecord, ReadOutcome};
+use crate::chain::NotifyVerification;
+use crate::config::{
+    MAX_NOTIFY_BODY_BYTES_HTTP, NetworkMode, is_valid_evm_address, is_valid_evm_tx_hash,
+    is_valid_solana_pubkey, is_valid_solana_signature, parse_evm_network,
+};
+use crate::media::media_prewarm_src;
+use crate::routes::{AppState, NetworkQuery, blocked_451_response, json_error};
+use crate::routes_media::schedule_media_prewarm;
+use crate::verified::VerifiedIngestChain;
+
+const HEAD_REFRESH_THROTTLE: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Deserialize)]
+struct NotifyRequestBody {
+    #[serde(rename = "txSignature")]
+    tx_signature: Option<String>,
+    #[serde(rename = "txHash")]
+    tx_hash: Option<String>,
+}
+
+async fn read_capped_notify_body(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<Vec<u8>, Response> {
+    if let Some(cl_val) = headers.get(header::CONTENT_LENGTH)
+        && let Ok(cl_str) = cl_val.to_str()
+        && let Ok(cl) = cl_str.trim().parse::<usize>()
+        && cl > MAX_NOTIFY_BODY_BYTES_HTTP
+    {
+        let _ = state.verified.evaluate_notify_oversize(cl);
+        return Err(json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("notify body exceeds {MAX_NOTIFY_BODY_BYTES_HTTP} bytes"),
+        ));
+    }
+
+    match axum::body::to_bytes(body, MAX_NOTIFY_BODY_BYTES_HTTP).await {
+        Ok(bytes) => {
+            if bytes.len() > MAX_NOTIFY_BODY_BYTES_HTTP {
+                let _ = state.verified.evaluate_notify_oversize(bytes.len());
+                return Err(json_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!("notify body exceeds {MAX_NOTIFY_BODY_BYTES_HTTP} bytes"),
+                ));
+            }
+            Ok(bytes.to_vec())
+        }
+        Err(_) => {
+            let _ = state
+                .verified
+                .evaluate_notify_oversize(MAX_NOTIFY_BODY_BYTES_HTTP + 1);
+            Err(json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("notify body exceeds {MAX_NOTIFY_BODY_BYTES_HTTP} bytes"),
+            ))
+        }
+    }
+}
+
+pub(crate) async fn solana_notify_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(pda): Path<String>,
+    body: Body,
+) -> Response {
+    let raw_bytes = match read_capped_notify_body(&state, &headers, body).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+
+    if !is_valid_solana_pubkey(&pda) {
+        let _ = state.verified.evaluate_notify_malformed(raw_bytes.len());
+        return json_error(StatusCode::BAD_REQUEST, "invalid table PDA");
+    }
+
+    let parsed: NotifyRequestBody = match serde_json::from_slice(&raw_bytes) {
+        Ok(v) => v,
+        Err(_) => {
+            let _ = state.verified.evaluate_notify_malformed(raw_bytes.len());
+            return json_error(StatusCode::BAD_REQUEST, "invalid JSON body");
+        }
+    };
+    let Some(tx_sig) = parsed
+        .tx_signature
+        .or(parsed.tx_hash)
+        .filter(|s| is_valid_solana_signature(s))
+    else {
+        let _ = state.verified.evaluate_notify_malformed(raw_bytes.len());
+        return json_error(StatusCode::BAD_REQUEST, "valid txSignature required");
+    };
+
+    match state.chain.verify_solana_notify_tx(&pda, &tx_sig).await {
+        NotifyVerification::Verified {
+            row,
+            signer,
+            block_time,
+        } => {
+            let _ = state.verified.evaluate_notify_chain_proof(
+                VerifiedIngestChain::IngestSolana,
+                raw_bytes.len(),
+                true,
+                true,
+                true,
+                true,
+            );
+            let row_json = serde_json::to_string(&row).unwrap_or_else(|_| "{}".to_string());
+            let record = DurableRowRecord {
+                network: NetworkMode::Solana.as_str().to_string(),
+                dbroot: String::new(),
+                table_name: pda.clone(),
+                tx_id: tx_sig.clone(),
+                signer,
+                block_time,
+                row_json: row_json.clone(),
+            };
+            if let Err(err) = state.cache.record_durable_row(&record, &pda, &row_json) {
+                return json_error(StatusCode::SERVICE_UNAVAILABLE, err.to_string());
+            }
+            state
+                .cache
+                .invalidate_prefix(CacheEntryType::Rows, &format!("solana:{pda}"));
+            state.sse.publish_row(&format!("solana:{pda}"), &row);
+            if let Some(media_src) = media_prewarm_src(&row, &tx_sig) {
+                schedule_media_prewarm(Arc::clone(&state), media_src);
+            }
+            Json(json!({ "ok": true, "cached": true, "txSignature": tx_sig })).into_response()
+        }
+        NotifyVerification::Unindexed => {
+            let _ = state.verified.evaluate_notify_chain_proof(
+                VerifiedIngestChain::IngestSolana,
+                raw_bytes.len(),
+                false,
+                false,
+                false,
+                false,
+            );
+            state
+                .cache
+                .invalidate_prefix(CacheEntryType::Rows, &format!("solana:{pda}"));
+            Json(json!({ "ok": true, "cached": false })).into_response()
+        }
+        NotifyVerification::FailedOnChain(msg) => {
+            let _ = state.verified.evaluate_notify_chain_proof(
+                VerifiedIngestChain::IngestSolana,
+                raw_bytes.len(),
+                true,
+                false,
+                true,
+                true,
+            );
+            json_error(StatusCode::BAD_REQUEST, msg)
+        }
+        NotifyVerification::ForeignTable(msg) => {
+            let _ = state.verified.evaluate_notify_chain_proof(
+                VerifiedIngestChain::IngestSolana,
+                raw_bytes.len(),
+                true,
+                true,
+                true,
+                false,
+            );
+            json_error(StatusCode::FORBIDDEN, msg)
+        }
+        NotifyVerification::TransientRpcError(msg) => json_error(
+            StatusCode::BAD_GATEWAY,
+            format!("upstream rpc error: {msg}"),
+        ),
+    }
+}
+
+pub(crate) async fn evm_notify_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path((root, name)): Path<(String, String)>,
+    Query(query): Query<NetworkQuery>,
+    body: Body,
+) -> Response {
+    let raw_bytes = match read_capped_notify_body(&state, &headers, body).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+
+    let net = match parse_evm_network(query.network.as_deref(), state.config.default_evm_network) {
+        Ok(n) => n,
+        Err(err) => {
+            let _ = state.verified.evaluate_notify_malformed(raw_bytes.len());
+            return json_error(StatusCode::BAD_REQUEST, err.to_string());
+        }
+    };
+
+    let parsed: NotifyRequestBody = match serde_json::from_slice(&raw_bytes) {
+        Ok(v) => v,
+        Err(_) => {
+            let _ = state.verified.evaluate_notify_malformed(raw_bytes.len());
+            return json_error(StatusCode::BAD_REQUEST, "invalid JSON body");
+        }
+    };
+    let Some(tx_hash) = parsed
+        .tx_hash
+        .or(parsed.tx_signature)
+        .filter(|s| is_valid_evm_tx_hash(s))
+    else {
+        let _ = state.verified.evaluate_notify_malformed(raw_bytes.len());
+        return json_error(StatusCode::BAD_REQUEST, "valid txHash required");
+    };
+
+    match state
+        .chain
+        .verify_evm_notify_tx(net, &root, &name, &tx_hash)
+        .await
+    {
+        NotifyVerification::Verified {
+            row,
+            signer,
+            block_time,
+        } => {
+            let _ = state.verified.evaluate_notify_chain_proof(
+                VerifiedIngestChain::IngestEvm,
+                raw_bytes.len(),
+                true,
+                true,
+                true,
+                true,
+            );
+            let row_json = serde_json::to_string(&row).unwrap_or_else(|_| "{}".to_string());
+            let record = DurableRowRecord {
+                network: net.as_str().to_string(),
+                dbroot: root.clone(),
+                table_name: name.clone(),
+                tx_id: tx_hash.clone(),
+                signer,
+                block_time,
+                row_json: row_json.clone(),
+            };
+            if let Err(err) =
+                state
+                    .cache
+                    .record_durable_row(&record, &format!("{root}/{name}"), &row_json)
+            {
+                return json_error(StatusCode::SERVICE_UNAVAILABLE, err.to_string());
+            }
+            let table_key = format!("{}:{root}:{name}", net.as_str());
+            state
+                .cache
+                .invalidate_prefix(CacheEntryType::Rows, &table_key);
+            state.sse.publish_row(&table_key, &row);
+            Json(json!({ "ok": true, "cached": true, "network": net.as_str(), "txHash": tx_hash }))
+                .into_response()
+        }
+        NotifyVerification::Unindexed => {
+            let _ = state.verified.evaluate_notify_chain_proof(
+                VerifiedIngestChain::IngestEvm,
+                raw_bytes.len(),
+                false,
+                false,
+                false,
+                false,
+            );
+            let table_key = format!("{}:{root}:{name}", net.as_str());
+            state
+                .cache
+                .invalidate_prefix(CacheEntryType::Rows, &table_key);
+            Json(json!({ "ok": true, "cached": false, "network": net.as_str() })).into_response()
+        }
+        NotifyVerification::FailedOnChain(msg) => {
+            let _ = state.verified.evaluate_notify_chain_proof(
+                VerifiedIngestChain::IngestEvm,
+                raw_bytes.len(),
+                true,
+                false,
+                true,
+                true,
+            );
+            json_error(StatusCode::BAD_REQUEST, msg)
+        }
+        NotifyVerification::ForeignTable(msg) => {
+            let _ = state.verified.evaluate_notify_chain_proof(
+                VerifiedIngestChain::IngestEvm,
+                raw_bytes.len(),
+                true,
+                true,
+                false,
+                false,
+            );
+            json_error(StatusCode::FORBIDDEN, msg)
+        }
+        NotifyVerification::TransientRpcError(msg) => json_error(
+            StatusCode::BAD_GATEWAY,
+            format!("upstream rpc error: {msg}"),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct RowsQuery {
+    network: Option<String>,
+    kind: Option<String>,
+    before: Option<String>,
+    limit: Option<usize>,
+    fresh: Option<String>,
+}
+
+fn should_refresh_head(state: &AppState, key: &str) -> bool {
+    let now = Instant::now();
+    let mut map = state
+        .head_refresh_at
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(last) = map.get(key)
+        && now.saturating_duration_since(*last) < HEAD_REFRESH_THROTTLE
+    {
+        return false;
+    }
+    map.insert(key.to_string(), now);
+    true
+}
+
+fn persist_discovered_solana_rows(
+    cache: &CacheStore,
+    pda: &str,
+    discovered: Vec<(String, Value, Option<String>, Option<i64>)>,
+) {
+    for (tx_sig, row, signer, block_time) in discovered {
+        let row_json = serde_json::to_string(&row).unwrap_or_else(|_| "{}".to_string());
+        let record = DurableRowRecord {
+            network: NetworkMode::Solana.as_str().to_string(),
+            dbroot: String::new(),
+            table_name: pda.to_string(),
+            tx_id: tx_sig,
+            signer,
+            block_time,
+            row_json: row_json.clone(),
+        };
+        let _ = cache.record_durable_row(&record, pda, &row_json);
+    }
+}
+
+fn build_solana_table_payload(
+    pda: &str,
+    kind_filter: Option<&str>,
+    before_cursor: Option<&str>,
+    limit: usize,
+    records: &[DurableRowRecord],
+    include_index_fields: bool,
+) -> (Value, usize) {
+    let mut rows = Vec::with_capacity(records.len());
+    let mut signatures = Vec::new();
+    let mut seen_sigs = HashSet::new();
+
+    for rec in records {
+        let parsed_row = serde_json::from_str::<Value>(&rec.row_json).ok();
+        if include_index_fields {
+            let candidate = Some(rec.tx_id.trim())
+                .filter(|s| is_valid_solana_signature(s))
+                .or_else(|| {
+                    parsed_row
+                        .as_ref()
+                        .and_then(|v| v.get("__txSignature"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| is_valid_solana_signature(s))
+                });
+            if let Some(sig) = candidate
+                && seen_sigs.insert(sig.to_string())
+            {
+                signatures.push(sig.to_string());
+            }
+        }
+        if let Some(row) = parsed_row {
+            rows.push(row);
+        }
+    }
+
+    let row_count = rows.len();
+    let next_cursor: Option<String> = if row_count >= limit {
+        rows.last()
+            .and_then(|v| v.get("__txSignature"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                records
+                    .last()
+                    .map(|r| r.tx_id.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+    } else {
+        None
+    };
+
+    let payload = if include_index_fields {
+        json!({
+            "tablePda": pda,
+            "signatures": signatures,
+            "total": signatures.len(),
+            "cached": true,
+            "before": before_cursor,
+            "nextCursor": next_cursor,
+            "kind": kind_filter,
+            "count": row_count,
+            "limit": limit,
+            "rows": rows,
+        })
+    } else {
+        json!({
+            "tablePda": pda,
+            "cached": true,
+            "before": before_cursor,
+            "nextCursor": next_cursor,
+            "kind": kind_filter,
+            "count": row_count,
+            "limit": limit,
+            "rows": rows,
+        })
+    };
+    (payload, row_count)
+}
+
+fn spawn_solana_head_refresh(
+    state: Arc<AppState>,
+    pda: String,
+    page_key: String,
+    limit: usize,
+    include_index_fields: bool,
+) {
+    if !should_refresh_head(&state, &page_key) {
+        return;
+    }
+    tokio::spawn(async move {
+        let state_ref = Arc::clone(&state);
+        let pda_ref = pda.clone();
+        let page_key_ref = page_key.clone();
+        let _ = state
+            .inflight_head_refresh
+            .run(&page_key, move || async move {
+                let known: HashSet<String> = state_ref
+                    .cache
+                    .list_durable_rows("solana", "", &pda_ref, limit)
+                    .map(|recs| recs.into_iter().map(|r| r.tx_id).collect())
+                    .unwrap_or_default();
+                let Ok(discovered) = state_ref
+                    .chain
+                    .fetch_recent_solana_table_rows(&pda_ref, limit.min(100), None, &known)
+                    .await
+                else {
+                    return;
+                };
+                if discovered.is_empty() {
+                    return;
+                }
+                persist_discovered_solana_rows(&state_ref.cache, &pda_ref, discovered);
+                if let Ok(records) = state_ref
+                    .cache
+                    .list_durable_rows("solana", "", &pda_ref, limit)
+                {
+                    let (payload, _) = build_solana_table_payload(
+                        &pda_ref,
+                        None,
+                        None,
+                        limit,
+                        &records,
+                        include_index_fields,
+                    );
+                    if let Ok(bytes) = serde_json::to_vec(&payload) {
+                        let _ = state_ref.cache.write_unless_denied(
+                            CacheEntryType::Rows,
+                            &pda_ref,
+                            &page_key_ref,
+                            &bytes,
+                        );
+                    }
+                }
+            })
+            .await;
+    });
+}
+
+async fn serve_solana_table_page(
+    state: Arc<AppState>,
+    pda: String,
+    query: RowsQuery,
+    include_index_fields: bool,
+) -> Response {
+    if !is_valid_solana_pubkey(&pda) {
+        return json_error(StatusCode::BAD_REQUEST, "invalid table PDA");
+    }
+    let limit = if include_index_fields {
+        query.limit.unwrap_or(100).clamp(1, 10_000)
+    } else {
+        query.limit.unwrap_or(50).clamp(1, 100)
+    };
+    let fresh = matches!(query.fresh.as_deref(), Some("1" | "true"));
+    let kind_filter = query
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let before_cursor = if include_index_fields {
+        None
+    } else {
+        query
+            .before
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    let page_key = if include_index_fields {
+        match &kind_filter {
+            Some(k) => format!("solana:{pda}:index:kind={k}:limit={limit}"),
+            None => format!("solana:{pda}:index:limit={limit}"),
+        }
+    } else {
+        match (&kind_filter, &before_cursor) {
+            (Some(k), Some(b)) => format!("solana:{pda}:kind={k}:before={b}:limit={limit}"),
+            (Some(k), None) => format!("solana:{pda}:kind={k}:limit={limit}"),
+            (None, Some(b)) => format!("solana:{pda}:before={b}:limit={limit}"),
+            (None, None) => format!("solana:{pda}:limit={limit}"),
+        }
+    };
+
+    if !fresh {
+        match state.cache.get_blob(CacheEntryType::Rows, &pda, &page_key) {
+            Ok(Some(ReadOutcome::Found(bytes))) => {
+                if let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) {
+                    let cache_shape_ok = if include_index_fields {
+                        parsed.get("signatures").and_then(Value::as_array).is_some()
+                    } else {
+                        parsed.get("cached").is_some()
+                            && parsed.get("before").is_some()
+                            && parsed.get("nextCursor").is_some()
+                    };
+                    if cache_shape_ok {
+                        let row_count = parsed
+                            .get("rows")
+                            .and_then(Value::as_array)
+                            .map_or(0, Vec::len);
+                        let _ = state.verified.record_table_page_scan(
+                            VerifiedIngestChain::IngestSolana,
+                            row_count,
+                            row_count,
+                            row_count == limit,
+                        );
+                        if kind_filter.is_none() && before_cursor.is_none() {
+                            spawn_solana_head_refresh(
+                                Arc::clone(&state),
+                                pda,
+                                page_key,
+                                limit,
+                                include_index_fields,
+                            );
+                        }
+                        return Json(parsed).into_response();
+                    }
+                }
+            }
+            Err(CacheError::Blocked451(reason)) => return blocked_451_response(&pda, &reason),
+            _ => {}
+        }
+    }
+
+    let existing = match state.cache.list_durable_rows_filtered(
+        "solana",
+        "",
+        &pda,
+        None,
+        before_cursor.as_deref(),
+        limit,
+    ) {
+        Ok(r) => r,
+        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    };
+    let known: HashSet<String> = existing.iter().map(|r| r.tx_id.clone()).collect();
+    if let Ok(discovered) = state
+        .chain
+        .fetch_recent_solana_table_rows(&pda, limit.min(100), before_cursor.as_deref(), &known)
+        .await
+    {
+        persist_discovered_solana_rows(&state.cache, &pda, discovered);
+    }
+
+    match state.cache.list_durable_rows_filtered(
+        "solana",
+        "",
+        &pda,
+        kind_filter.as_deref(),
+        before_cursor.as_deref(),
+        limit,
+    ) {
+        Ok(records) => {
+            let (payload, row_count) = build_solana_table_payload(
+                &pda,
+                kind_filter.as_deref(),
+                before_cursor.as_deref(),
+                limit,
+                &records,
+                include_index_fields,
+            );
+            let _ = state.verified.record_table_page_scan(
+                VerifiedIngestChain::IngestSolana,
+                records.len(),
+                row_count,
+                records.len() == limit,
+            );
+            if let Ok(bytes) = serde_json::to_vec(&payload) {
+                let _ =
+                    state
+                        .cache
+                        .write_unless_denied(CacheEntryType::Rows, &pda, &page_key, &bytes);
+            }
+            Json(payload).into_response()
+        }
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+pub(crate) async fn solana_rows_handler(
+    State(state): State<Arc<AppState>>,
+    Path(pda): Path<String>,
+    Query(query): Query<RowsQuery>,
+) -> Response {
+    serve_solana_table_page(state, pda, query, false).await
+}
+
+pub(crate) async fn solana_table_index_handler(
+    State(state): State<Arc<AppState>>,
+    Path(pda): Path<String>,
+    Query(query): Query<RowsQuery>,
+) -> Response {
+    serve_solana_table_page(state, pda, query, true).await
+}
+
+pub(crate) async fn evm_rows_handler(
+    State(state): State<Arc<AppState>>,
+    Path((root, name)): Path<(String, String)>,
+    Query(query): Query<RowsQuery>,
+) -> Response {
+    let net = match parse_evm_network(query.network.as_deref(), state.config.default_evm_network) {
+        Ok(n) => n,
+        Err(err) => return json_error(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    let limit = query.limit.unwrap_or(50).clamp(1, 100);
+    match state
+        .cache
+        .list_durable_rows(net.as_str(), &root, &name, limit)
+    {
+        Ok(records) => {
+            let rows: Vec<Value> = records
+                .iter()
+                .filter_map(|r| serde_json::from_str::<Value>(&r.row_json).ok())
+                .collect();
+            let _ = state.verified.record_table_page_scan(
+                VerifiedIngestChain::IngestEvm,
+                records.len(),
+                rows.len(),
+                records.len() == limit,
+            );
+            Json(json!({
+                "network": net.as_str(),
+                "dbRootId": root,
+                "tableName": name,
+                "count": rows.len(),
+                "limit": limit,
+                "rows": rows,
+            }))
+            .into_response()
+        }
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+pub(crate) async fn solana_subscribe_handler(
+    State(state): State<Arc<AppState>>,
+    Path(pda): Path<String>,
+) -> Response {
+    if !is_valid_solana_pubkey(&pda) {
+        return json_error(StatusCode::BAD_REQUEST, "invalid table PDA");
+    }
+    let table_key = format!("solana:{pda}");
+    let hello = json!({ "type": "connected", "tablePda": pda }).to_string();
+    build_sse_response(&state, &table_key, hello)
+}
+
+pub(crate) async fn evm_subscribe_handler(
+    State(state): State<Arc<AppState>>,
+    Path((root, name)): Path<(String, String)>,
+    Query(query): Query<NetworkQuery>,
+) -> Response {
+    let net = match parse_evm_network(query.network.as_deref(), state.config.default_evm_network) {
+        Ok(n) => n,
+        Err(err) => return json_error(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    let table_key = format!("{}:{root}:{name}", net.as_str());
+    let hello =
+        json!({ "type": "connected", "network": net.as_str(), "dbRootId": root, "tableName": name })
+            .to_string();
+    build_sse_response(&state, &table_key, hello)
+}
+
+fn build_sse_response(state: &AppState, table_key: &str, hello_payload: String) -> Response {
+    let Some(sub) = state.sse.subscribe(table_key) else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SSE subscriber limit reached",
+        );
+    };
+
+    let stream =
+        futures_util::stream::unfold((Some(hello_payload), sub), |(first, mut sub)| async move {
+            if let Some(hello) = first {
+                return Some((
+                    Ok::<SseEvent, Infallible>(SseEvent::default().event("hello").data(hello)),
+                    (None, sub),
+                ));
+            }
+            loop {
+                match sub.recv().await {
+                    Ok(data) => {
+                        return Some((
+                            Ok::<SseEvent, Infallible>(SseEvent::default().event("row").data(data)),
+                            (None, sub),
+                        ));
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        });
+
+    Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(30))
+                .text("ping"),
+        )
+        .into_response()
+}
+
+pub(crate) async fn solana_gate_handler(
+    State(state): State<Arc<AppState>>,
+    Path((table_pda, wallet)): Path<(String, String)>,
+) -> Response {
+    if !is_valid_solana_pubkey(&table_pda) || !is_valid_solana_pubkey(&wallet) {
+        return json_error(StatusCode::BAD_REQUEST, "invalid Solana PDA or wallet");
+    }
+    match state.chain.check_solana_gate(&table_pda, &wallet).await {
+        Ok(Some(res)) => Json(json!({
+            "chain": "solana",
+            "tablePda": table_pda,
+            "wallet": wallet,
+            "meetsGate": res.meets_gate,
+            "nativeBalance": res.native_balance,
+            "tokenAddress": res.token_address,
+            "tokenBalance": res.token_balance,
+            "requiredAmount": res.required_amount,
+            "gateResult": res.gate_result,
+        }))
+        .into_response(),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "table not found"),
+        Err(err) => json_error(StatusCode::BAD_GATEWAY, format!("gate check failed: {err}")),
+    }
+}
+
+pub(crate) async fn evm_gate_handler(
+    State(state): State<Arc<AppState>>,
+    Path((root, table, wallet)): Path<(String, String, String)>,
+    Query(query): Query<NetworkQuery>,
+) -> Response {
+    let net = match parse_evm_network(query.network.as_deref(), state.config.default_evm_network) {
+        Ok(n) => n,
+        Err(err) => return json_error(StatusCode::BAD_REQUEST, err.to_string()),
+    };
+    if !is_valid_evm_address(&wallet) {
+        return json_error(StatusCode::BAD_REQUEST, "invalid EVM wallet address");
+    }
+    match state
+        .chain
+        .check_evm_gate(net, &root, &table, &wallet)
+        .await
+    {
+        Ok(Some(res)) => Json(json!({
+            "network": net.as_str(),
+            "dbRootId": root,
+            "tableName": table,
+            "wallet": wallet,
+            "meetsGate": res.meets_gate,
+            "nativeBalance": res.native_balance,
+            "tokenAddress": res.token_address,
+            "tokenBalance": res.token_balance,
+            "requiredAmount": res.required_amount,
+            "gateResult": res.gate_result,
+        }))
+        .into_response(),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "table not found"),
+        Err(err) => json_error(StatusCode::BAD_GATEWAY, format!("gate check failed: {err}")),
+    }
+}

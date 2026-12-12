@@ -49,7 +49,12 @@ impl GatewayMetrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn render_prometheus(&self, uptime_secs: u64, tracked_disk_bytes: u64, cached_entries: u64) -> String {
+    pub fn render_prometheus(
+        &self,
+        uptime_secs: u64,
+        tracked_disk_bytes: u64,
+        cached_entries: u64,
+    ) -> String {
         let mut out = String::with_capacity(2048);
         let push_counter = |buf: &mut String, name: &str, help: &str, val: u64| {
             buf.push_str("# HELP ");
@@ -286,7 +291,9 @@ pub async fn server_timing_middleware(
         .total_request_duration_us
         .fetch_add(micros, Ordering::Relaxed);
     if response.status().is_server_error() {
-        metrics.http_errors_5xx_total.fetch_add(1, Ordering::Relaxed);
+        metrics
+            .http_errors_5xx_total
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     let timing_header = format!("total;dur={dur_ms:.2}");

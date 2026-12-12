@@ -336,7 +336,9 @@ impl TpuQuicPool {
             if let Some(conn) = ep.conns.load().get(&peer)
                 && conn.close_reason().is_none()
             {
-                handles.push(tokio::spawn(async move { Ok::<(usize, Option<Connection>), ()>((idx, None)) }));
+                handles.push(tokio::spawn(async move {
+                    Ok::<(usize, Option<Connection>), ()>((idx, None))
+                }));
                 continue;
             }
             let endpoint = ep.endpoint.clone();
@@ -597,7 +599,11 @@ impl TopologySnapshot {
         let mut out = Vec::with_capacity(fanout);
         let mut seen = HashSet::with_capacity(fanout * 2);
         for &(tpu, fwd) in &self.leaders {
-            let addr = if prefer_forwards { fwd.or(tpu) } else { tpu.or(fwd) };
+            let addr = if prefer_forwards {
+                fwd.or(tpu)
+            } else {
+                tpu.or(fwd)
+            };
             if let Some(a) = addr
                 && seen.insert(a)
             {
@@ -658,11 +664,15 @@ async fn fetch_cluster_nodes(
     http: &reqwest::Client,
     rpc_url: &str,
 ) -> Result<HashMap<String, ValidatorContact>, String> {
-    let raw: Vec<RawClusterNode> = fetch_rpc_result(http, rpc_url, "getClusterNodes", json!([])).await?;
+    let raw: Vec<RawClusterNode> =
+        fetch_rpc_result(http, rpc_url, "getClusterNodes", json!([])).await?;
     let mut map = HashMap::with_capacity(raw.len());
     for node in raw {
         let tpu_quic = node.tpu_quic.as_deref().and_then(|s| s.parse().ok());
-        let tpu_forwards_quic = node.tpu_forwards_quic.as_deref().and_then(|s| s.parse().ok());
+        let tpu_forwards_quic = node
+            .tpu_forwards_quic
+            .as_deref()
+            .and_then(|s| s.parse().ok());
         map.insert(
             node.pubkey,
             ValidatorContact {
@@ -680,11 +690,20 @@ async fn refresh_topology(
     nodes: &HashMap<String, ValidatorContact>,
     lookahead_slots: u64,
 ) -> Result<TopologySnapshot, String> {
-    let slot: u64 =
-        fetch_rpc_result(http, rpc_url, "getSlot", json!([{"commitment": "processed"}])).await?;
-    let slot_leaders: Vec<String> =
-        fetch_rpc_result(http, rpc_url, "getSlotLeaders", json!([slot, lookahead_slots.max(4)]))
-            .await?;
+    let slot: u64 = fetch_rpc_result(
+        http,
+        rpc_url,
+        "getSlot",
+        json!([{"commitment": "processed"}]),
+    )
+    .await?;
+    let slot_leaders: Vec<String> = fetch_rpc_result(
+        http,
+        rpc_url,
+        "getSlotLeaders",
+        json!([slot, lookahead_slots.max(4)]),
+    )
+    .await?;
     let mut leaders = Vec::new();
     let mut prev: Option<&str> = None;
     for pubkey in &slot_leaders {
@@ -793,7 +812,10 @@ fn blast_error(
         reason: reason.into(),
         program_id,
     };
-    (status, serde_json::to_value(payload).unwrap_or_else(|_| json!({ "ok": false })))
+    (
+        status,
+        serde_json::to_value(payload).unwrap_or_else(|_| json!({ "ok": false })),
+    )
 }
 
 /// In-process native TPU QUIC relay mounted directly on Axum (`/tpu/blast`, `/tpu/health`)
@@ -871,9 +893,12 @@ impl TpuRelay {
                     .build()
                     .map_err(|e| format!("build TPU control HTTP client: {e}"))?;
 
-                let initial_nodes = fetch_cluster_nodes(&http, rpc_url).await.unwrap_or_default();
+                let initial_nodes = fetch_cluster_nodes(&http, rpc_url)
+                    .await
+                    .unwrap_or_default();
                 if !initial_nodes.is_empty()
-                    && let Ok(snap) = refresh_topology(&http, rpc_url, &initial_nodes, *lookahead_slots).await
+                    && let Ok(snap) =
+                        refresh_topology(&http, rpc_url, &initial_nodes, *lookahead_slots).await
                 {
                     let targets = snap.target_addrs(fanout + 2, *prefer_forwards);
                     topology.store(Arc::new(snap));
@@ -1068,7 +1093,10 @@ impl TpuRelay {
                     .unwrap_or(StatusCode::FORBIDDEN);
                 return blast_error(
                     status,
-                    format!("transaction {rejected_index} rejected: {}", rejection.message),
+                    format!(
+                        "transaction {rejected_index} rejected: {}",
+                        rejection.message
+                    ),
                     Some(rejected_index),
                     format!("{:?}", rejection.reason),
                     rejection.program_id,
@@ -1084,7 +1112,9 @@ impl TpuRelay {
                 ..
             }
         ) {
-            self.metrics.tpu_batches_total.fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .tpu_batches_total
+                .fetch_add(1, Ordering::Relaxed);
             return blast_empty(self.backend.mode_name(), 0);
         }
 
@@ -1104,7 +1134,9 @@ impl TpuRelay {
         }
 
         if to_dispatch.is_empty() {
-            self.metrics.tpu_batches_total.fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .tpu_batches_total
+                .fetch_add(1, Ordering::Relaxed);
             return blast_empty(self.backend.mode_name(), txs_deduped);
         }
 
@@ -1174,7 +1206,11 @@ impl TpuRelay {
                 let mock_leaders_received: u64 = validators
                     .iter()
                     .enumerate()
-                    .map(|(i, v)| v.valid_txs.load(Ordering::Relaxed).saturating_sub(before_valid[i]))
+                    .map(|(i, v)| {
+                        v.valid_txs
+                            .load(Ordering::Relaxed)
+                            .saturating_sub(before_valid[i])
+                    })
                     .sum();
 
                 self.record_blast_stats(txs_count, dispatch_tps);
@@ -1266,11 +1302,7 @@ impl TpuRelay {
         };
         let stage_items: Vec<(PostChunkPayload, Bytes)> = to_dispatch
             .iter()
-            .filter_map(|(raw, meta)| {
-                meta.post_chunk
-                    .as_ref()
-                    .map(|pc| (pc.clone(), raw.clone()))
-            })
+            .filter_map(|(raw, meta)| meta.post_chunk.as_ref().map(|pc| (pc.clone(), raw.clone())))
             .collect();
         if stage_items.is_empty() {
             return 0;
@@ -1310,7 +1342,9 @@ impl TpuRelay {
     }
 
     fn record_blast_stats(&self, txs_count: usize, dispatch_tps: f64) {
-        self.metrics.tpu_batches_total.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .tpu_batches_total
+            .fetch_add(1, Ordering::Relaxed);
         self.metrics
             .tpu_txs_blasted_total
             .fetch_add(u64::try_from(txs_count).unwrap_or(0), Ordering::Relaxed);

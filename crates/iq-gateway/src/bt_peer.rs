@@ -11,7 +11,8 @@ use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
 use crate::config::NetworkMode;
-use crate::routes::{AppState, load_media_read_through};
+use crate::routes::AppState;
+use crate::routes_media::load_media_read_through;
 use crate::torrent::{
     BtLookupResponse, BtRegistry, TorrentMeta, bencode_bytes, bencode_i64, bencode_u64,
     decode_bencode_prefix,
@@ -101,12 +102,11 @@ impl EdgeUpstream {
         }
 
         let remaining_in_file = meta.length.checked_sub(offset)?;
-        let fetch_len = remaining_in_file
-            .min(BT_EDGE_READAHEAD_BYTES.max(length as u64));
+        let fetch_len = remaining_in_file.min(BT_EDGE_READAHEAD_BYTES.max(length as u64));
         let end_inclusive = offset.checked_add(fetch_len)?.checked_sub(1)?;
         let url = format!("{}/media/{}", self.base_url, meta.source_sig);
         let range_header = format!("bytes={offset}-{end_inclusive}");
-        let resp = self
+        let mut resp = self
             .client
             .get(&url)
             .header(reqwest::header::RANGE, range_header)
@@ -114,29 +114,44 @@ impl EdgeUpstream {
             .await
             .ok()?;
 
-        let status = resp.status();
-        if status == reqwest::StatusCode::PARTIAL_CONTENT {
-            let bytes = resp.bytes().await.ok()?;
-            if bytes.len() < length {
+        if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+            return None;
+        }
+        let max_bytes = usize::try_from(fetch_len).ok()?;
+        if let Some(cl) = resp.content_length()
+            && cl > fetch_len
+        {
+            return None;
+        }
+        let mut buf = Vec::with_capacity(
+            resp.content_length()
+                .and_then(|cl| usize::try_from(cl).ok())
+                .unwrap_or(length)
+                .min(max_bytes),
+        );
+        while let Some(chunk) = resp.chunk().await.ok()? {
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
                 return None;
             }
-            let out = bytes[..length].to_vec();
-            *read_ahead = Some(EdgeReadAhead {
-                offset,
-                data: bytes.to_vec(),
-            });
-            return Some(out);
+            buf.extend_from_slice(&chunk);
         }
-        if status == reqwest::StatusCode::OK {
-            let bytes = resp.bytes().await.ok()?;
-            let start = usize::try_from(offset).ok()?;
-            let end = start.checked_add(length)?;
-            if end <= bytes.len() {
-                return Some(bytes[start..end].to_vec());
-            }
+        if buf.len() < length {
+            return None;
         }
-        None
+        let out = buf[..length].to_vec();
+        *read_ahead = Some(EdgeReadAhead { offset, data: buf });
+        Some(out)
     }
+}
+
+fn is_meta_blocked(state: &AppState, meta: &TorrentMeta) -> bool {
+    state.cache.is_blocked(&meta.sig).ok().flatten().is_some()
+        || state
+            .cache
+            .is_blocked(&meta.source_sig)
+            .ok()
+            .flatten()
+            .is_some()
 }
 
 #[derive(Clone)]
@@ -152,13 +167,19 @@ impl BtPeerBackend {
     async fn lookup_meta(&self, info_hash: &[u8; 20]) -> Option<Arc<TorrentMeta>> {
         match self {
             Self::Local { state, upstream } => {
-                if let Some(meta) = state.bt_registry.get_by_info_hash(info_hash) {
-                    return Some(meta);
+                let meta = if let Some(m) = state.bt_registry.get_by_info_hash(info_hash) {
+                    Some(m)
+                } else if let Some(up) = upstream {
+                    up.lookup_meta(info_hash).await
+                } else {
+                    None
+                }?;
+                if is_meta_blocked(state, &meta) {
+                    state.bt_registry.remove_by_sig(&meta.sig);
+                    state.bt_registry.remove_by_sig(&meta.source_sig);
+                    return None;
                 }
-                if let Some(up) = upstream {
-                    return up.lookup_meta(info_hash).await;
-                }
-                None
+                Some(meta)
             }
             Self::Edge(up) => up.lookup_meta(info_hash).await,
         }
@@ -198,6 +219,10 @@ async fn read_local_block(
     open_file: &mut Option<File>,
     allow_rpc_read_through: bool,
 ) -> Option<Vec<u8>> {
+    if is_meta_blocked(state, meta) {
+        *open_file = None;
+        return None;
+    }
     if open_file.is_none() {
         let net = if meta.source_sig.starts_with("0x") || meta.source_sig.starts_with("0X") {
             state.config.default_evm_network
@@ -276,6 +301,7 @@ impl BtPeerServer {
                         }
                         Err(err) => {
                             tracing::warn!("BitTorrent TCP accept error: {err}");
+                            tokio::time::sleep(Duration::from_millis(50)).await;
                         }
                     }
                 }
@@ -584,7 +610,13 @@ async fn handle_peer_connection(
                 }
 
                 let Some(block) = backend
-                    .read_block(&meta, offset, req_len as usize, &mut open_file, &mut read_ahead)
+                    .read_block(
+                        &meta,
+                        offset,
+                        req_len as usize,
+                        &mut open_file,
+                        &mut read_ahead,
+                    )
                     .await
                 else {
                     break;

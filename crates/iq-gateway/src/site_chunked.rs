@@ -61,7 +61,12 @@ pub fn parse_chunk_object_ref(input: &Value) -> Option<ChunkObjectRef> {
     let obj = input.as_object()?;
     let id = obj.get("id")?.as_str()?;
     let sha256 = obj.get("sha256")?.as_str()?;
-    if !is_valid_solana_signature(id) || sha256.len() != 64 || !sha256.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if !is_valid_solana_signature(id)
+        || sha256.len() != 64
+        || !sha256
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return None;
     }
     Some(ChunkObjectRef {
@@ -281,7 +286,12 @@ impl VerifiedObjectDiskCache {
         }
     }
 
-    fn trim_locked(&self, st: &mut VerifiedDiskState, incoming_bytes: u64, incoming_entries: usize) {
+    fn trim_locked(
+        &self,
+        st: &mut VerifiedDiskState,
+        incoming_bytes: u64,
+        incoming_entries: usize,
+    ) {
         while st.bytes.saturating_add(incoming_bytes) > self.max_bytes
             || st.order.len().saturating_add(incoming_entries) > self.max_entries
         {
@@ -335,21 +345,23 @@ where
     })?;
     let mut root_span = 1usize;
     while total_chunks.div_ceil(root_span) > CHUNK_INDEX_FANOUT {
-        root_span = root_span
-            .checked_mul(CHUNK_INDEX_FANOUT)
-            .ok_or_else(|| SiteChunkError::new(StatusCode::UNPROCESSABLE_ENTITY, "tree depth overflow"))?;
+        root_span = root_span.checked_mul(CHUNK_INDEX_FANOUT).ok_or_else(|| {
+            SiteChunkError::new(StatusCode::UNPROCESSABLE_ENTITY, "tree depth overflow")
+        })?;
     }
 
     let first_chunk = usize::try_from(start / chunk_size).unwrap_or(0);
     let last_chunk = usize::try_from(end_inclusive / chunk_size).unwrap_or(0);
-    let out_len = usize::try_from(end_inclusive - start + 1).map_err(|_| {
-        SiteChunkError::new(StatusCode::RANGE_NOT_SATISFIABLE, "range too large")
-    })?;
+    let out_len = usize::try_from(end_inclusive - start + 1)
+        .map_err(|_| SiteChunkError::new(StatusCode::RANGE_NOT_SATISFIABLE, "range too large"))?;
     let mut out = Vec::with_capacity(out_len);
 
     for chunk_idx in first_chunk..=last_chunk {
         let expected_chunk_len = usize::try_from(
-            chunk_size.min(file.bytes.saturating_sub(u64::try_from(chunk_idx).unwrap_or(0) * chunk_size)),
+            chunk_size.min(
+                file.bytes
+                    .saturating_sub(u64::try_from(chunk_idx).unwrap_or(0) * chunk_size),
+            ),
         )
         .unwrap_or(0);
 
@@ -364,10 +376,16 @@ where
                 SiteChunkError::new(StatusCode::UNPROCESSABLE_ENTITY, "chunk index is not UTF-8")
             })?;
             let parsed: Value = serde_json::from_str(text).map_err(|_| {
-                SiteChunkError::new(StatusCode::UNPROCESSABLE_ENTITY, "chunk index is not valid JSON")
+                SiteChunkError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "chunk index is not valid JSON",
+                )
             })?;
             let arr = parsed.as_array().ok_or_else(|| {
-                SiteChunkError::new(StatusCode::UNPROCESSABLE_ENTITY, "chunk index must be an array")
+                SiteChunkError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "chunk index must be an array",
+                )
             })?;
             if arr.len() != expected_nodes {
                 return Err(SiteChunkError::new(
@@ -377,10 +395,16 @@ where
             }
             let child_idx = remaining / span;
             let child_val = arr.get(child_idx).ok_or_else(|| {
-                SiteChunkError::new(StatusCode::UNPROCESSABLE_ENTITY, "chunk index child missing")
+                SiteChunkError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "chunk index child missing",
+                )
             })?;
             reference = parse_chunk_object_ref(child_val).ok_or_else(|| {
-                SiteChunkError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid chunk index entry")
+                SiteChunkError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid chunk index entry",
+                )
             })?;
             if span == 1 {
                 break;
@@ -429,9 +453,11 @@ where
     {
         return Ok(hit);
     }
-    let raw = fetch_raw_asset(reference.id.clone()).await?.ok_or_else(|| {
-        SiteChunkError::new(StatusCode::NOT_FOUND, "chunked site object not found")
-    })?;
+    let raw = fetch_raw_asset(reference.id.clone())
+        .await?
+        .ok_or_else(|| {
+            SiteChunkError::new(StatusCode::NOT_FOUND, "chunked site object not found")
+        })?;
     let bytes = decode_code_in_object(&raw)
         .map_err(|msg| SiteChunkError::new(StatusCode::UNPROCESSABLE_ENTITY, msg))?;
     let actual = hex::encode(Sha256::digest(&bytes));
@@ -565,7 +591,9 @@ fn sanitize_spa_fallback_path(raw: &str) -> Option<String> {
     if normalized.is_empty()
         || lower == ".well-known"
         || lower.starts_with(".well-known/")
-        || normalized.split('/').any(|s| s.is_empty() || s == "." || s == "..")
+        || normalized
+            .split('/')
+            .any(|s| s.is_empty() || s == "." || s == "..")
     {
         return None;
     }
@@ -581,7 +609,9 @@ fn normalize_https_origin(raw: &str) -> Option<String> {
     {
         return None;
     }
-    let rest = trimmed.strip_prefix("https://").or_else(|| trimmed.strip_prefix("HTTPS://"))?;
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("HTTPS://"))?;
     if rest.is_empty()
         || rest.contains('/')
         || rest.contains('?')
@@ -657,7 +687,10 @@ fn sanitize_csp(raw: &str) -> Option<String> {
                 if lower.contains('.') {
                     continue;
                 }
-                if !matches!(lower.as_str(), "https" | "wss" | "data" | "blob" | "mediastream") {
+                if !matches!(
+                    lower.as_str(),
+                    "https" | "wss" | "data" | "blob" | "mediastream"
+                ) {
                     return None;
                 }
                 if lower == "data" && no_data {

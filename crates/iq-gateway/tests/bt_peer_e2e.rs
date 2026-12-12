@@ -131,8 +131,8 @@ async fn download_over_bt_tcp(
     let (ext_id, ext_body) = read_bt_frame(&mut stream).await?;
     assert_eq!(ext_id, 20);
     assert_eq!(ext_body[0], 0);
-    let (ext_dict, _) = decode_bencode_prefix(&ext_body[1..])
-        .ok_or("invalid BEP 10 extended handshake bencode")?;
+    let (ext_dict, _) =
+        decode_bencode_prefix(&ext_body[1..]).ok_or("invalid BEP 10 extended handshake bencode")?;
     let server_ut_meta_id = ext_dict
         .as_dict()
         .and_then(|d| d.get(b"m".as_slice()))
@@ -165,9 +165,7 @@ async fn download_over_bt_tcp(
     let mut info_bytes = Vec::with_capacity(metadata_size);
     for piece_idx in 0..meta_piece_count {
         let mut req_payload = vec![u8::try_from(server_ut_meta_id)?];
-        req_payload.extend_from_slice(
-            format!("d8:msg_typei0e5:piecei{piece_idx}ee").as_bytes(),
-        );
+        req_payload.extend_from_slice(format!("d8:msg_typei0e5:piecei{piece_idx}ee").as_bytes());
         write_bt_frame(&mut stream, 20, &req_payload).await?;
 
         let (msg_id, body) = read_bt_frame(&mut stream).await?;
@@ -176,7 +174,10 @@ async fn download_over_bt_tcp(
         let (resp_dict, trailing) =
             decode_bencode_prefix(&body[1..]).ok_or("invalid ut_metadata response")?;
         assert_eq!(resp_dict.dict_get_int(b"msg_type"), Some(1));
-        assert_eq!(resp_dict.dict_get_int(b"piece"), Some(i64::try_from(piece_idx)?));
+        assert_eq!(
+            resp_dict.dict_get_int(b"piece"),
+            Some(i64::try_from(piece_idx)?)
+        );
         assert_eq!(
             resp_dict.dict_get_int(b"total_size"),
             Some(i64::try_from(metadata_size)?)
@@ -188,9 +189,8 @@ async fn download_over_bt_tcp(
 
     // Verify out-of-range ut_metadata piece returns msg_type = 2 (reject).
     let mut oob_req = vec![u8::try_from(server_ut_meta_id)?];
-    oob_req.extend_from_slice(
-        format!("d8:msg_typei0e5:piecei{}ee", meta_piece_count + 5).as_bytes(),
-    );
+    oob_req
+        .extend_from_slice(format!("d8:msg_typei0e5:piecei{}ee", meta_piece_count + 5).as_bytes());
     write_bt_frame(&mut stream, 20, &oob_req).await?;
     let (rej_id, rej_body) = read_bt_frame(&mut stream).await?;
     assert_eq!(rej_id, 20);
@@ -244,8 +244,8 @@ async fn download_over_bt_tcp(
             piece_buf.extend_from_slice(block);
             begin += req_len;
         }
-        let expected_piece_sha1 =
-            &pieces_hashes[usize::try_from(piece_idx * 20)?..usize::try_from((piece_idx + 1) * 20)?];
+        let expected_piece_sha1 = &pieces_hashes
+            [usize::try_from(piece_idx * 20)?..usize::try_from((piece_idx + 1) * 20)?];
         assert_eq!(sha1_digest(&piece_buf).as_slice(), expected_piece_sha1);
         downloaded.extend_from_slice(&piece_buf);
     }
@@ -266,7 +266,10 @@ async fn universal_torrent_announce_and_local_bt_peer_work_for_raw_media_and_v7_
     for (idx, b) in raw_mp4_bytes.iter_mut().enumerate() {
         *b = (idx.wrapping_mul(37) ^ (idx >> 2)) as u8;
     }
-    let data_url = format!("data:video/mp4;base64,{}", BASE64_STD.encode(&raw_mp4_bytes));
+    let data_url = format!(
+        "data:video/mp4;base64,{}",
+        BASE64_STD.encode(&raw_mp4_bytes)
+    );
     seed_cached_asset(
         &state,
         &raw_media_sig,
@@ -360,7 +363,9 @@ async fn universal_torrent_announce_and_local_bt_peer_work_for_raw_media_and_v7_
         Some(format!("http://127.0.0.1:18792/announce/{raw_media_sig}").as_bytes())
     );
 
-    let raw_info_hash: [u8; 20] = hex::decode(&raw_info_hash_hex)?.try_into().map_err(|_| "len")?;
+    let raw_info_hash: [u8; 20] = hex::decode(&raw_info_hash_hex)?
+        .try_into()
+        .map_err(|_| "len")?;
 
     // Verify GET /announce/{sig} with raw binary percent-encoded info_hash.
     let encoded_hash = percent_encode_raw_bytes(&raw_info_hash);
@@ -382,7 +387,10 @@ async fn universal_torrent_announce_and_local_bt_peer_work_for_raw_media_and_v7_
     let compact_peers = ann_dict.dict_get_bytes(b"peers").ok_or("missing peers")?;
     assert_eq!(compact_peers.len(), 6);
     assert_eq!(&compact_peers[0..4], &[127, 0, 0, 1]);
-    assert_eq!(u16::from_be_bytes([compact_peers[4], compact_peers[5]]), 16891);
+    assert_eq!(
+        u16::from_be_bytes([compact_peers[4], compact_peers[5]]),
+        16891
+    );
 
     // Mismatched info_hash returns bencoded tracker failure reason.
     let wrong_hash = percent_encode_raw_bytes(&[0xaa; 20]);
@@ -395,7 +403,8 @@ async fn universal_torrent_announce_and_local_bt_peer_work_for_raw_media_and_v7_
         )
         .await?;
     let mismatch_body = res_mismatch.into_body().collect().await?.to_bytes();
-    let (mismatch_dict, _) = decode_bencode_prefix(&mismatch_body).ok_or("invalid failure bencode")?;
+    let (mismatch_dict, _) =
+        decode_bencode_prefix(&mismatch_body).ok_or("invalid failure bencode")?;
     assert!(mismatch_dict.dict_get_bytes(b"failure reason").is_some());
 
     // Register v7 manifest via /announce/{v7_manifest_sig} directly (without even calling /torrent first!).
@@ -404,7 +413,9 @@ async fn universal_torrent_announce_and_local_bt_peer_work_for_raw_media_and_v7_
         .clone()
         .oneshot(
             Request::builder()
-                .uri(format!("/announce/{v7_manifest_sig}?info_hash={v7_encoded_hash}"))
+                .uri(format!(
+                    "/announce/{v7_manifest_sig}?info_hash={v7_encoded_hash}"
+                ))
                 .body(Body::empty())?,
         )
         .await?;
@@ -513,6 +524,245 @@ async fn edge_mode_bt_peer_serves_metadata_and_blocks_via_upstream_http_206() ->
     // Download 100% over BitTorrent TCP from the zero-disk edge peer!
     let (_, downloaded) = download_over_bt_tcp(edge_addr, info_hash).await?;
     assert_eq!(downloaded, payload);
+
+    edge_shutdown.notify_waiters();
+    http_shutdown.notify_waiters();
+    let _ = edge_task.await;
+    let _ = http_task.await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn bt_moderation_451_evicts_registry_and_denies_torrent_announce_lookup_and_peer()
+-> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let cfg = iq_gateway::GatewayConfig {
+        cache_dir: tmp.path().join("cache"),
+        staged_chunk_dir: Some(tmp.path().join("staged")),
+        tpu: TpuConfig {
+            mode: TpuMode::Disabled,
+            ..TpuConfig::default()
+        },
+        solana_rpc_endpoints: vec!["http://127.0.0.1:9".to_string()],
+        bt_public_addr: Some("127.0.0.1:6889".to_string()),
+        admin_token: Some("test-admin-secret-token-12345".to_string()),
+        ..Default::default()
+    };
+    let state = AppState::new(cfg).await?;
+    let app = build_router(Arc::clone(&state));
+
+    let v7_sig = make_sol_sig(210);
+    let v7_source_sig = make_sol_sig(211);
+    let payload = vec![0xABu8; 40_000];
+    let piece_len = 16_384u64;
+    let mut pieces = Vec::new();
+    for chunk in payload.chunks(piece_len as usize) {
+        pieces.extend_from_slice(&sha1_digest(chunk));
+    }
+    let info_bytes =
+        encode_bencoded_info_dict(payload.len() as u64, "moderated.bin", piece_len, &pieces);
+    let info_hash = sha1_digest(&info_bytes);
+    let info_hash_hex = hex::encode(info_hash);
+
+    let data_url = format!(
+        "data:application/octet-stream;base64,{}",
+        BASE64_STD.encode(&payload)
+    );
+    seed_cached_asset(&state, &v7_source_sig, data_url, "{}")?;
+    let manifest_json = serde_json::json!({
+        "version": 7,
+        "name": "moderated.bin",
+        "bytes": payload.len(),
+        "sourceSig": v7_source_sig,
+        "torrent": {
+            "info_hash": info_hash_hex,
+            "piece_length": piece_len,
+            "pieces": BASE64_STD.encode(&pieces),
+        }
+    })
+    .to_string();
+    seed_cached_asset(&state, &v7_sig, manifest_json, "{}")?;
+
+    // Warm BtRegistry via /torrent/{v7_sig}.torrent.
+    let res_warm = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/torrent/{v7_sig}.torrent"))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(res_warm.status(), StatusCode::OK);
+    assert!(state.bt_registry.get_by_info_hash(&info_hash).is_some());
+
+    // Block the underlying source_sig via POST /admin/block-data and verify registry eviction!
+    let block_body = serde_json::json!({
+        "id": v7_source_sig,
+        "reason": "dmca takedown"
+    })
+    .to_string();
+    let res_block = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/block-data")
+                .header("authorization", "Bearer test-admin-secret-token-12345")
+                .header("content-type", "application/json")
+                .body(Body::from(block_body))?,
+        )
+        .await?;
+    assert_eq!(res_block.status(), StatusCode::CREATED);
+    assert!(state.bt_registry.get_by_info_hash(&info_hash).is_none());
+
+    // 1. /torrent/{v7_sig} must return HTTP 451 because meta.source_sig is blocked.
+    let res_torrent = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/torrent/{v7_sig}.torrent"))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(
+        res_torrent.status(),
+        StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
+    );
+
+    // 2. /announce/{v7_sig} must return tracker failure reason (no peers).
+    let encoded_hash = percent_encode_raw_bytes(&info_hash);
+    let res_ann = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/announce/{v7_sig}?info_hash={encoded_hash}&port=6881"
+                ))
+                .body(Body::empty())?,
+        )
+        .await?;
+    let ann_body = res_ann.into_body().collect().await?.to_bytes();
+    let (ann_dict, _) = decode_bencode_prefix(&ann_body).ok_or("invalid announce bencode")?;
+    assert!(ann_dict.dict_get_bytes(b"failure reason").is_some());
+
+    // 3. Even if a stale entry were still in bt_registry, /bt/lookup and BtPeerServer must deny it.
+    let meta = Arc::new(iq_gateway::torrent::TorrentMeta {
+        sig: v7_sig.clone(),
+        source_sig: v7_source_sig.clone(),
+        name: "moderated.bin".to_string(),
+        length: payload.len() as u64,
+        piece_length: piece_len,
+        info_hash,
+        info_hash_hex: info_hash_hex.clone(),
+        info_bytes,
+        is_v7_manifest: true,
+        media_path: None,
+    });
+    state.bt_registry.insert(meta);
+
+    let res_lookup = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/bt/lookup/{info_hash_hex}"))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(
+        res_lookup.status(),
+        StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
+    );
+    assert!(state.bt_registry.get_by_info_hash(&info_hash).is_none());
+
+    // 4. Local BtPeerServer must refuse handshake for blocked torrent.
+    let bt_server = BtPeerServer::bind(
+        "127.0.0.1:0",
+        BtPeerBackend::Local {
+            state: Arc::clone(&state),
+            upstream: None,
+        },
+    )
+    .await?;
+    let bt_addr = bt_server.local_addr()?;
+    let shutdown = Arc::new(tokio::sync::Notify::new());
+    let shutdown_bg = Arc::clone(&shutdown);
+    let server_task = tokio::spawn(async move {
+        bt_server.serve(shutdown_bg.notified()).await;
+    });
+
+    assert!(download_over_bt_tcp(bt_addr, info_hash).await.is_err());
+
+    shutdown.notify_waiters();
+    let _ = server_task.await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn edge_mode_bt_peer_fails_closed_when_upstream_returns_200_instead_of_206() -> TestResult {
+    use axum::routing::get;
+
+    let media_sig = make_sol_sig(215);
+    let payload = vec![0xCDu8; 32_768];
+    let piece_len = 16_384u64;
+    let mut pieces = Vec::new();
+    for chunk in payload.chunks(piece_len as usize) {
+        pieces.extend_from_slice(&sha1_digest(chunk));
+    }
+    let info_bytes =
+        encode_bencoded_info_dict(payload.len() as u64, "bad200.bin", piece_len, &pieces);
+    let info_hash = sha1_digest(&info_bytes);
+    let lookup_resp = BtLookupResponse {
+        sig: media_sig.clone(),
+        source_sig: media_sig.clone(),
+        name: "bad200.bin".to_string(),
+        length: payload.len() as u64,
+        piece_length: piece_len,
+        info_hash: hex::encode(info_hash),
+        info_bytes_base64: BASE64_STD.encode(&info_bytes),
+    };
+    let lookup_json = serde_json::to_string(&lookup_resp)?;
+    let full_payload = payload.clone();
+
+    // Fake upstream that ignores Range and returns 200 OK on /media/{sig}.
+    let fake_upstream = axum::Router::new()
+        .route(
+            "/bt/lookup/{hash}",
+            get(move || {
+                let body = lookup_json.clone();
+                async move { (StatusCode::OK, [("content-type", "application/json")], body) }
+            }),
+        )
+        .route(
+            "/media/{sig}",
+            get(move || {
+                let body = full_payload.clone();
+                async move { (StatusCode::OK, body) }
+            }),
+        );
+
+    let http_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let http_addr = http_listener.local_addr()?;
+    let http_shutdown = Arc::new(tokio::sync::Notify::new());
+    let http_shutdown_bg = Arc::clone(&http_shutdown);
+    let http_task = tokio::spawn(async move {
+        let _ = axum::serve(http_listener, fake_upstream)
+            .with_graceful_shutdown(async move {
+                http_shutdown_bg.notified().await;
+            })
+            .await;
+    });
+
+    let upstream = EdgeUpstream::new(format!("http://{http_addr}"))?;
+    let edge_server = BtPeerServer::bind("127.0.0.1:0", BtPeerBackend::Edge(upstream)).await?;
+    let edge_addr = edge_server.local_addr()?;
+    let edge_shutdown = Arc::new(tokio::sync::Notify::new());
+    let edge_shutdown_bg = Arc::clone(&edge_shutdown);
+    let edge_task = tokio::spawn(async move {
+        edge_server.serve(edge_shutdown_bg.notified()).await;
+    });
+
+    // Edge peer must fail closed (drop connection / refuse block) when upstream returns 200 OK.
+    assert!(download_over_bt_tcp(edge_addr, info_hash).await.is_err());
 
     edge_shutdown.notify_waiters();
     http_shutdown.notify_waiters();

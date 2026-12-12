@@ -89,7 +89,9 @@ impl CircuitBreaker {
     pub fn record_failure(&self) {
         if let Ok(mut st) = self.inner.lock() {
             st.consecutive_failures = st.consecutive_failures.saturating_add(1);
-            if st.state == CircuitState::HalfOpen || st.consecutive_failures >= self.failure_threshold {
+            if st.state == CircuitState::HalfOpen
+                || st.consecutive_failures >= self.failure_threshold
+            {
                 st.state = CircuitState::Open;
                 st.opened_at = Some(Instant::now());
             }
@@ -171,7 +173,9 @@ impl BlockzillaGetBlockClient {
         let block_time = body.get("blockTime").and_then(Value::as_i64);
         let txs = body.get("transactions").and_then(Value::as_array)?;
         for entry in txs {
-            if let Some(asset) = extract_asset_from_block_lite_entry(entry, target_sig, slot, block_time) {
+            if let Some(asset) =
+                extract_asset_from_block_lite_entry(entry, target_sig, slot, block_time)
+            {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 return Some(asset);
             }
@@ -221,7 +225,10 @@ fn extract_asset_from_block_lite_entry(
                     chain: NetworkMode::Solana.as_str().to_string(),
                     data,
                     metadata,
-                    signer: entry.get("signer").and_then(Value::as_str).map(ToOwned::to_owned),
+                    signer: entry
+                        .get("signer")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
                     block_time,
                     slot: Some(slot),
                 });
@@ -508,7 +515,8 @@ impl BlockzillaBackfillManager {
             .filter(|u| !u.is_empty())
             .unwrap_or(&self.archive_base_url);
 
-        let result = execute_r2_backfill(cache, base_url, req.epoch, req.first_block, req.max_blocks);
+        let result =
+            execute_r2_backfill(cache, base_url, req.epoch, req.first_block, req.max_blocks);
         self.running.store(false, Ordering::SeqCst);
         self.total_runs.fetch_add(1, Ordering::Relaxed);
 
@@ -696,11 +704,11 @@ fn execute_r2_backfill(
     first_block: u32,
     max_blocks: u32,
 ) -> Result<BackfillReport, String> {
-    use std::num::NonZeroU32;
     use blockzilla_compact_v2_reader::archive::{
         ArchiveInstructionSourceExt, CompactV2Archive, ScanRequest,
     };
     use blockzilla_model::ExecutionStatus;
+    use std::num::NonZeroU32;
 
     let started = Instant::now();
     let max_blocks_nz =
@@ -711,7 +719,8 @@ fn execute_r2_backfill(
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join("blockzilla-control");
-    std::fs::create_dir_all(&bz_cache_dir).map_err(|e| format!("create blockzilla cache dir: {e}"))?;
+    std::fs::create_dir_all(&bz_cache_dir)
+        .map_err(|e| format!("create blockzilla cache dir: {e}"))?;
     let bz_cache_dir = std::fs::canonicalize(&bz_cache_dir).unwrap_or(bz_cache_dir);
 
     let mut archive = CompactV2Archive::open_epoch_url(&epoch_url, epoch, &bz_cache_dir)
