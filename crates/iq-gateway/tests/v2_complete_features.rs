@@ -858,6 +858,38 @@ async fn anchor_borsh_inline_send_code_session_pda_meta_and_zero_rpc_chunks() {
         &encode_send_code(p1, "Genesis"),
     );
 
+    // 2b. db_code_in pointing to a 2-chunk send_code chain where genesis hop is signed by attacker
+    let spoofed_row_sig = fake_sig(216);
+    let spoofed_sc_tail = fake_sig(217);
+    let spoofed_sc_genesis = fake_sig(218);
+    let spoofed_row_tx = make_rpc_iq_tx(
+        479_500_003,
+        &writer,
+        vec![
+            writer.clone(),
+            inventory.clone(),
+            "11111111111111111111111111111111".to_string(),
+            receiver.clone(),
+            IQLABS_PROGRAM_ID_STR.to_string(),
+            IQLABS_PROGRAM_ID_STR.to_string(),
+            fake_pubkey(208),
+            table_pda.clone(),
+        ],
+        &encode_db_code_in(&spoofed_sc_tail, db_row_meta, None),
+    );
+    let spoofed_sc_tail_tx = make_rpc_iq_tx(
+        479_499_997,
+        &writer,
+        vec![writer.clone(), fake_pubkey(209)],
+        &encode_send_code("tail-by-writer", &spoofed_sc_genesis),
+    );
+    let spoofed_sc_genesis_tx = make_rpc_iq_tx(
+        479_499_996,
+        &attacker,
+        vec![attacker.clone(), writer.clone(), fake_pubkey(209)],
+        &encode_send_code("spoofed-by-attacker", "Genesis"),
+    );
+
     // 3. Multi-chunk session_pda (3 chunks via RPC, with 1 forged attacker chunk and 1 failed tx)
     let session_src_sig = fake_sig(220);
     let mp4_bytes =
@@ -939,6 +971,9 @@ async fn anchor_borsh_inline_send_code_session_pda_meta_and_zero_rpc_chunks() {
     txs.insert(sc_tail.clone(), sc_tail_tx);
     txs.insert(sc_mid.clone(), sc_mid_tx);
     txs.insert(sc_genesis.clone(), sc_genesis_tx);
+    txs.insert(spoofed_row_sig.clone(), spoofed_row_tx);
+    txs.insert(spoofed_sc_tail.clone(), spoofed_sc_tail_tx);
+    txs.insert(spoofed_sc_genesis.clone(), spoofed_sc_genesis_tx);
     txs.insert(session_src_sig.clone(), session_src_tx);
     txs.insert(chunk0_sig.clone(), chunk0_tx);
     txs.insert(chunk1_sig.clone(), chunk1_tx);
@@ -1146,6 +1181,19 @@ async fn anchor_borsh_inline_send_code_session_pda_meta_and_zero_rpc_chunks() {
     assert_eq!(notify_res.status(), StatusCode::OK);
     let notify_json: Value = serde_json::from_slice(&read_body_bytes(notify_res).await).unwrap();
     assert_eq!(notify_json["cached"], true);
+
+    // B2. send_code chain with mismatched-signer hop must be rejected as 404 (anti-poisoning parity #41)
+    let spoofed_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/data/{spoofed_row_sig}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(spoofed_res.status(), StatusCode::NOT_FOUND);
 
     // C. Multi-chunk session_pda: /meta takes ONLY 1 getTransaction RPC call (0 chunk fetches!)
     get_tx_calls.store(0, Ordering::SeqCst);

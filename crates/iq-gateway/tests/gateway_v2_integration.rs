@@ -1057,7 +1057,7 @@ async fn test_manifest_v2_404_fallback_422_range_206_416_and_mime_types() -> Tes
             .headers()
             .get("content-type")
             .and_then(|v| v.to_str().ok()),
-        Some("text/markdown; charset=utf-8")
+        Some("text/plain; charset=utf-8")
     );
     assert_eq!(
         md_resp

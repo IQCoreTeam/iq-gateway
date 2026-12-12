@@ -290,8 +290,7 @@ pub fn mime_type_for_path(path: &str) -> &'static str {
         "css" => "text/css; charset=utf-8",
         "js" | "mjs" => "application/javascript; charset=utf-8",
         "json" => "application/json; charset=utf-8",
-        "md" | "markdown" => "text/markdown; charset=utf-8",
-        "txt" => "text/plain; charset=utf-8",
+        "txt" | "md" | "markdown" => "text/plain; charset=utf-8",
         "xml" => "application/xml; charset=utf-8",
         "svg" => "image/svg+xml",
         "png" => "image/png",
@@ -534,4 +533,36 @@ pub fn escape_html(raw: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mime_type_for_path;
+
+    #[test]
+    fn markdown_serves_inline_as_text_plain_utf8() {
+        assert_eq!(mime_type_for_path("skill.md"), "text/plain; charset=utf-8");
+        assert_eq!(
+            mime_type_for_path("docs/README.MD"),
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(
+            mime_type_for_path("notes.markdown"),
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(
+            mime_type_for_path("robots.txt"),
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(mime_type_for_path("fonts/unifont.otf"), "font/otf");
+        assert_eq!(mime_type_for_path("assets/hero.avif"), "image/avif");
+        assert_eq!(
+            mime_type_for_path("site.webmanifest"),
+            "application/manifest+json"
+        );
+        assert_eq!(
+            mime_type_for_path("archive.bin"),
+            "application/octet-stream"
+        );
+    }
 }

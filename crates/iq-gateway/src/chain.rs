@@ -927,7 +927,11 @@ impl ChainClient {
 
             if is_valid_solana_signature(&ci.decoded.on_chain_path) {
                 let assembled = match self
-                    .read_solana_send_code_chain(&ci.decoded.on_chain_path, max_assembly_bytes)
+                    .read_solana_send_code_chain(
+                        &ci.decoded.on_chain_path,
+                        &ci.writer_pubkey,
+                        max_assembly_bytes,
+                    )
                     .await
                 {
                     ReadOutcome::Found(s) => s,
@@ -1351,6 +1355,7 @@ impl ChainClient {
     async fn read_solana_send_code_chain(
         &self,
         tail_tx: &str,
+        expected_writer: &str,
         max_bytes: usize,
     ) -> ReadOutcome<String> {
         let mut chunks: Vec<String> = Vec::new();
@@ -1379,7 +1384,7 @@ impl ChainClient {
             if tx.is_null() || tx.pointer("/meta/err").is_some_and(|e| !e.is_null()) {
                 return ReadOutcome::PermanentMiss;
             }
-            let Some(sc) = extract_send_code_from_rpc_tx(&tx) else {
+            let Some(sc) = extract_send_code_from_rpc_tx(&tx, expected_writer) else {
                 return ReadOutcome::PermanentMiss;
             };
             total_bytes = total_bytes.saturating_add(sc.code.len());
@@ -2517,10 +2522,11 @@ fn extract_solana_tx_instructions(tx: &Value) -> Option<&Vec<Value>> {
 
 fn extract_solana_signers(tx: &Value, keys: &[String]) -> HashSet<String> {
     let mut signers = HashSet::new();
-    if let Some(arr) = tx
+    let static_arr = tx
         .pointer("/transaction/message/accountKeys")
-        .and_then(Value::as_array)
-    {
+        .or_else(|| tx.pointer("/transaction/message/staticAccountKeys"))
+        .and_then(Value::as_array);
+    if let Some(arr) = static_arr {
         let mut saw_obj = false;
         for item in arr {
             if item.is_object() {
@@ -2536,12 +2542,13 @@ fn extract_solana_signers(tx: &Value, keys: &[String]) -> HashSet<String> {
             return signers;
         }
     }
+    let static_len = static_arr.map_or(0, Vec::len);
     let num_req = tx
         .pointer("/transaction/message/header/numRequiredSignatures")
         .and_then(Value::as_u64)
         .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(1);
-    for pk in keys.iter().take(num_req) {
+        .unwrap_or(0);
+    for pk in keys.iter().take(static_len.min(num_req)) {
         signers.insert(pk.clone());
     }
     signers
@@ -2631,11 +2638,14 @@ fn extract_post_chunks_from_rpc_tx(
     chunks
 }
 
-fn extract_send_code_from_rpc_tx(tx: &Value) -> Option<DecodedSendCodeArgs> {
+fn extract_send_code_from_rpc_tx(tx: &Value, expected_writer: &str) -> Option<DecodedSendCodeArgs> {
     if tx.is_null() || tx.pointer("/meta/err").is_some_and(|e| !e.is_null()) {
         return None;
     }
     let keys = collect_solana_account_keys(tx);
+    if !extract_solana_signers(tx, &keys).contains(expected_writer) {
+        return None;
+    }
     for ix in extract_solana_tx_instructions(tx)? {
         if resolve_ix_program_id(ix, &keys) != Some(IQLABS_PROGRAM_ID_STR) {
             continue;
@@ -2696,6 +2706,7 @@ fn collect_solana_account_keys(tx: &Value) -> Vec<String> {
     let mut keys = Vec::new();
     if let Some(arr) = tx
         .pointer("/transaction/message/accountKeys")
+        .or_else(|| tx.pointer("/transaction/message/staticAccountKeys"))
         .and_then(Value::as_array)
     {
         for item in arr {
@@ -2982,4 +2993,132 @@ pub fn decode_asset_bytes(data: &str) -> Vec<u8> {
         return decoded;
     }
     data.as_bytes().to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tx_filter::SEND_CODE_DISCRIMINATOR;
+
+    fn encode_test_send_code(code: &str, before_tx: &str) -> String {
+        let mut out = Vec::new();
+        out.extend_from_slice(&SEND_CODE_DISCRIMINATOR);
+        let code_len = u32::try_from(code.len()).unwrap_or(0);
+        out.extend_from_slice(&code_len.to_le_bytes());
+        out.extend_from_slice(code.as_bytes());
+        let before_len = u32::try_from(before_tx.len()).unwrap_or(0);
+        out.extend_from_slice(&before_len.to_le_bytes());
+        out.extend_from_slice(before_tx.as_bytes());
+        out.push(0);
+        out.push(0);
+        bs58::encode(out).into_string()
+    }
+
+    #[test]
+    fn send_code_hop_requires_expected_writer_signer() {
+        let writer = bs58::encode([11u8; 32]).into_string();
+        let attacker = bs58::encode([22u8; 32]).into_string();
+        let data_b58 = encode_test_send_code("chunk-body", "Genesis");
+
+        let valid_parsed = json!({
+            "meta": { "err": Value::Null },
+            "transaction": {
+                "message": {
+                    "accountKeys": [
+                        { "pubkey": writer, "signer": true, "writable": true },
+                        { "pubkey": IQLABS_PROGRAM_ID_STR, "signer": false, "writable": false }
+                    ],
+                    "instructions": [{
+                        "programId": IQLABS_PROGRAM_ID_STR,
+                        "data": data_b58
+                    }]
+                }
+            }
+        });
+        assert_eq!(
+            extract_send_code_from_rpc_tx(&valid_parsed, &writer).map(|s| (s.code, s.before_tx)),
+            Some(("chunk-body".to_string(), "Genesis".to_string()))
+        );
+
+        let valid_compiled_v1 = json!({
+            "version": 1,
+            "meta": {
+                "err": Value::Null,
+                "loadedAddresses": {
+                    "writable": [],
+                    "readonly": [IQLABS_PROGRAM_ID_STR]
+                }
+            },
+            "transaction": {
+                "message": {
+                    "header": { "numRequiredSignatures": 1 },
+                    "staticAccountKeys": [writer],
+                    "compiledInstructions": [{
+                        "programIdIndex": 1,
+                        "data": data_b58
+                    }]
+                }
+            }
+        });
+        assert_eq!(
+            extract_send_code_from_rpc_tx(&valid_compiled_v1, &writer)
+                .map(|s| (s.code, s.before_tx)),
+            Some(("chunk-body".to_string(), "Genesis".to_string()))
+        );
+
+        let spoofed_parsed = json!({
+            "meta": { "err": Value::Null },
+            "transaction": {
+                "message": {
+                    "accountKeys": [
+                        { "pubkey": attacker, "signer": true, "writable": true },
+                        { "pubkey": writer, "signer": false, "writable": false },
+                        { "pubkey": IQLABS_PROGRAM_ID_STR, "signer": false, "writable": false }
+                    ],
+                    "instructions": [{
+                        "programId": IQLABS_PROGRAM_ID_STR,
+                        "data": data_b58
+                    }]
+                }
+            }
+        });
+        assert!(extract_send_code_from_rpc_tx(&spoofed_parsed, &writer).is_none());
+
+        let spoofed_loaded_alt = json!({
+            "version": 0,
+            "meta": {
+                "err": Value::Null,
+                "loadedAddresses": {
+                    "writable": [writer],
+                    "readonly": [IQLABS_PROGRAM_ID_STR]
+                }
+            },
+            "transaction": {
+                "message": {
+                    "header": { "numRequiredSignatures": 2 },
+                    "staticAccountKeys": [attacker],
+                    "compiledInstructions": [{
+                        "programIdIndex": 2,
+                        "data": data_b58
+                    }]
+                }
+            }
+        });
+        assert!(extract_send_code_from_rpc_tx(&spoofed_loaded_alt, &writer).is_none());
+
+        let unsigned_hop = json!({
+            "meta": { "err": Value::Null },
+            "transaction": {
+                "message": {
+                    "header": { "numRequiredSignatures": 0 },
+                    "staticAccountKeys": [writer, IQLABS_PROGRAM_ID_STR],
+                    "compiledInstructions": [{
+                        "programIdIndex": 1,
+                        "data": data_b58
+                    }]
+                }
+            }
+        });
+        assert!(extract_send_code_from_rpc_tx(&unsigned_hop, &writer).is_none());
+    }
 }
