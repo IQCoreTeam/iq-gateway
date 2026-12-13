@@ -43,8 +43,36 @@ const ALLOWED_MEDIA_MIMES: &[&str] = &[
     "video/ogg",
     "application/vnd.apple.mpegurl",
     "video/mp2t",
+    "application/wasm",
     "application/octet-stream",
 ];
+
+pub const WASM_MAGIC: [u8; 4] = [0x00, 0x61, 0x73, 0x6d];
+
+/// Refines `application/octet-stream` to `application/wasm` when the payload starts
+/// with the WebAssembly binary magic header (`\0asm`), enabling `WebAssembly.compileStreaming`.
+pub fn sniff_media_mime<'a>(declared_mime: &'a str, head: &[u8]) -> &'a str {
+    if declared_mime.eq_ignore_ascii_case("application/octet-stream")
+        && head.starts_with(&WASM_MAGIC)
+    {
+        "application/wasm"
+    } else {
+        declared_mime
+    }
+}
+
+fn sniff_file_media_mime(declared_mime: &str, path: &std::path::Path) -> String {
+    if !declared_mime.eq_ignore_ascii_case("application/octet-stream") {
+        return declared_mime.to_string();
+    }
+    let mut head = [0u8; 4];
+    if let Ok(mut file) = File::open(path)
+        && std::io::Read::read_exact(&mut file, &mut head).is_ok()
+    {
+        return sniff_media_mime(declared_mime, &head).to_string();
+    }
+    declared_mime.to_string()
+}
 
 const Z85_ALPHABET: &[u8; 85] =
     b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#";
@@ -1448,9 +1476,10 @@ where
         ));
     }
 
-    let final_mime = mime_override
+    let declared_mime = mime_override
         .filter(|m| ALLOWED_MEDIA_MIMES.contains(m))
         .map_or(decoded_mime, ToOwned::to_owned);
+    let final_mime = sniff_file_media_mime(&declared_mime, &target.bin_tmp_path);
 
     let meta = MediaDiskMeta {
         mime: final_mime,
@@ -1532,8 +1561,9 @@ pub fn stream_media_to_disk(
         }
     };
 
+    let final_mime = sniff_file_media_mime(&mime, &target.bin_tmp_path);
     let meta = MediaDiskMeta {
-        mime,
+        mime: final_mime,
         byte_length,
         sha256,
         filename: None,
@@ -1699,5 +1729,37 @@ impl MediaPrewarmQueue {
             dropped: g.dropped,
             failed: g.failed,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WASM_MAGIC, sniff_media_mime};
+
+    #[test]
+    fn sniff_media_mime_promotes_octet_stream_wasm_magic() {
+        let mut wasm_payload = WASM_MAGIC.to_vec();
+        wasm_payload.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+        assert_eq!(
+            sniff_media_mime("application/octet-stream", &wasm_payload),
+            "application/wasm"
+        );
+        assert_eq!(
+            sniff_media_mime("APPLICATION/OCTET-STREAM", &WASM_MAGIC),
+            "application/wasm"
+        );
+        assert_eq!(
+            sniff_media_mime("application/octet-stream", &[0x00, 0x61, 0x73]),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            sniff_media_mime("application/octet-stream", b"GGUF\x03\x00\x00\x00"),
+            "application/octet-stream"
+        );
+        assert_eq!(sniff_media_mime("video/mp4", &wasm_payload), "video/mp4");
+        assert_eq!(
+            sniff_media_mime("application/wasm", b"other"),
+            "application/wasm"
+        );
     }
 }

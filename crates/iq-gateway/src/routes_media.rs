@@ -14,7 +14,7 @@ use crate::chain::SolanaMediaSource;
 use crate::config::{NetworkMode, is_valid_solana_signature};
 use crate::media::{
     IqSessionPatchV1, MAX_PATCH_MANIFEST_BYTES, MAX_PATCH_MANIFEST_CHUNKS, MediaError,
-    PrewarmEnqueue, parse_session_patch_v1, stream_media_chunks_to_disk,
+    PrewarmEnqueue, parse_session_patch_v1, sniff_media_mime, stream_media_chunks_to_disk,
     stream_media_chunks_to_disk_verified, stream_media_to_disk,
 };
 use crate::routes::{
@@ -594,8 +594,9 @@ pub(crate) async fn media_handler(
 
     // 416 Range Not Satisfiable: Repr-Digest only, NO Content-Digest / X-IQ-Digest.
     if parsed_range == ParsedRange::Unsatisfiable {
+        let mime = resolve_served_media_mime(&media).await;
         let mut res = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
-        apply_common_media_headers(res.headers_mut(), &media.mime, &repr_digest);
+        apply_common_media_headers(res.headers_mut(), mime, &repr_digest);
         insert_header(
             res.headers_mut(),
             "content-range",
@@ -614,9 +615,15 @@ pub(crate) async fn media_handler(
     {
         let mut res = StatusCode::NOT_MODIFIED.into_response();
         insert_header(res.headers_mut(), "etag", &etag);
+        insert_header(
+            res.headers_mut(),
+            "cross-origin-resource-policy",
+            "cross-origin",
+        );
         return res;
     }
 
+    let mime = resolve_served_media_mime(&media).await;
     let mut file = match tokio::fs::File::open(&media.bin_path).await {
         Ok(f) => f,
         Err(err) => {
@@ -639,7 +646,7 @@ pub(crate) async fn media_handler(
             }
             let stream = ReaderStream::with_capacity(file.take(slice_len), 64 * 1024);
             let mut res = (StatusCode::PARTIAL_CONTENT, Body::from_stream(stream)).into_response();
-            apply_common_media_headers(res.headers_mut(), &media.mime, &repr_digest);
+            apply_common_media_headers(res.headers_mut(), mime, &repr_digest);
             insert_header(
                 res.headers_mut(),
                 "content-range",
@@ -656,7 +663,7 @@ pub(crate) async fn media_handler(
         ParsedRange::None => {
             let stream = ReaderStream::with_capacity(file, 64 * 1024);
             let mut res = (StatusCode::OK, Body::from_stream(stream)).into_response();
-            apply_common_media_headers(res.headers_mut(), &media.mime, &repr_digest);
+            apply_common_media_headers(res.headers_mut(), mime, &repr_digest);
             // Per RFC 9530 Section 3, emit Content-Digest and X-IQ-Digest ONLY on full 200 OK.
             insert_header(res.headers_mut(), "content-digest", &repr_digest);
             insert_header(
@@ -681,6 +688,18 @@ pub(crate) async fn media_handler(
     }
 }
 
+async fn resolve_served_media_mime(media: &MediaDiskRecord) -> &str {
+    if media.mime.eq_ignore_ascii_case("application/octet-stream") && media.byte_length >= 4 {
+        let mut head = [0u8; 4];
+        if let Ok(mut file) = tokio::fs::File::open(&media.bin_path).await
+            && file.read_exact(&mut head).await.is_ok()
+        {
+            return sniff_media_mime(&media.mime, &head);
+        }
+    }
+    &media.mime
+}
+
 fn apply_common_media_headers(headers: &mut HeaderMap, mime: &str, repr_digest: &str) {
     insert_header(headers, "content-type", mime);
     insert_header(headers, "x-content-type-options", "nosniff");
@@ -689,6 +708,7 @@ fn apply_common_media_headers(headers: &mut HeaderMap, mime: &str, repr_digest: 
         "content-security-policy",
         "default-src 'none'; sandbox",
     );
+    insert_header(headers, "cross-origin-resource-policy", "cross-origin");
     insert_header(headers, "accept-ranges", "bytes");
     insert_header(
         headers,

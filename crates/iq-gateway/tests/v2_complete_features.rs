@@ -2579,3 +2579,838 @@ async fn og_parity_data_table_rows_and_sns_record() {
         .unwrap();
     assert_eq!(res_sns_bad.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn media_corp_headers_and_wasm_magic_sniffing() {
+    let wasm_sig = fake_sig(231);
+    let legacy_wasm_sig = fake_sig(232);
+    let explicit_wasm_sig = fake_sig(233);
+    let bin_sig = fake_sig(234);
+
+    // Minimal valid WebAssembly module header (\0asm + version 1) + dummy bytes.
+    let wasm_bytes = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00];
+    let bin_bytes = b"NOT_WASM_BINARY_PAYLOAD".to_vec();
+
+    let mut rpc_payloads = HashMap::new();
+    rpc_payloads.insert(
+        wasm_sig.clone(),
+        format!(
+            "data:application/octet-stream;base64,{}",
+            BASE64_STD.encode(&wasm_bytes)
+        ),
+    );
+    rpc_payloads.insert(
+        explicit_wasm_sig.clone(),
+        format!(
+            "data:application/wasm;base64,{}",
+            BASE64_STD.encode(&wasm_bytes)
+        ),
+    );
+    rpc_payloads.insert(
+        bin_sig.clone(),
+        format!(
+            "data:application/octet-stream;base64,{}",
+            BASE64_STD.encode(&bin_bytes)
+        ),
+    );
+    let rpc_payloads = Arc::new(rpc_payloads);
+
+    let rpc_router = Router::new().route(
+        "/",
+        post(move |Json(req): Json<Value>| {
+            let payloads = Arc::clone(&rpc_payloads);
+            async move {
+                let id = req.get("id").cloned().unwrap_or_else(|| json!(1));
+                let sig = req
+                    .pointer("/params/0")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let result = payloads.get(sig).map_or(Value::Null, |body| {
+                    json!({
+                        "slot": 479_700_001,
+                        "blockTime": 1_765_000_000,
+                        "meta": { "err": null },
+                        "transaction": {
+                            "message": {
+                                "accountKeys": [{ "pubkey": "11111111111111111111111111111111", "signer": true }],
+                                "instructions": [{
+                                    "programId": "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+                                    "parsed": { "info": { "data": body } }
+                                }]
+                            }
+                        }
+                    })
+                });
+                Json(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rpc_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, rpc_router).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = GatewayConfig {
+        cache_dir: dir.path().to_path_buf(),
+        solana_rpc_endpoints: vec![format!("http://{rpc_addr}")],
+        ..Default::default()
+    };
+    let state = AppState::new(cfg).await.unwrap();
+
+    // Seed a pre-existing disk media record with legacy application/octet-stream metadata + \0asm bytes.
+    let target = state
+        .cache
+        .prepare_media_write("solana", &legacy_wasm_sig)
+        .unwrap();
+    std::fs::write(&target.bin_tmp_path, &wasm_bytes).unwrap();
+    let legacy_meta = iq_gateway::cache::MediaDiskMeta {
+        mime: "application/octet-stream".to_string(),
+        byte_length: u64::try_from(wasm_bytes.len()).unwrap(),
+        sha256: hex::encode(Sha256::digest(&wasm_bytes)),
+        filename: None,
+    };
+    state
+        .cache
+        .commit_streamed_media(&target, &legacy_meta)
+        .unwrap();
+
+    let app = build_router(Arc::clone(&state));
+
+    // 1. Octet-stream payload starting with \0asm sniffs to application/wasm + CORP: cross-origin (200)
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/media/{wasm_sig}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/wasm"
+    );
+    assert_eq!(
+        res.headers().get("cross-origin-resource-policy").unwrap(),
+        "cross-origin"
+    );
+    let etag = res
+        .headers()
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(read_body_bytes(res).await, wasm_bytes);
+
+    // 2. Range 206 emits application/wasm + CORP: cross-origin
+    let res_206 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/media/{wasm_sig}"))
+                .header(header::RANGE, "bytes=0-3")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_206.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        res_206.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/wasm"
+    );
+    assert_eq!(
+        res_206
+            .headers()
+            .get("cross-origin-resource-policy")
+            .unwrap(),
+        "cross-origin"
+    );
+    assert_eq!(read_body_bytes(res_206).await, &wasm_bytes[..4]);
+
+    // 3. 304 Not Modified emits CORP: cross-origin
+    let res_304 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/media/{wasm_sig}"))
+                .header(header::IF_NONE_MATCH, &etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_304.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        res_304
+            .headers()
+            .get("cross-origin-resource-policy")
+            .unwrap(),
+        "cross-origin"
+    );
+
+    // 4. 416 Range Not Satisfiable emits application/wasm + CORP: cross-origin
+    let res_416 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/media/{wasm_sig}"))
+                .header(header::RANGE, "bytes=999-1000")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_416.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(
+        res_416.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/wasm"
+    );
+    assert_eq!(
+        res_416
+            .headers()
+            .get("cross-origin-resource-policy")
+            .unwrap(),
+        "cross-origin"
+    );
+
+    // 5. Legacy cached disk entry with octet-stream metadata still serves application/wasm + CORP
+    let res_legacy = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/media/{legacy_wasm_sig}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_legacy.status(), StatusCode::OK);
+    assert_eq!(
+        res_legacy.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/wasm"
+    );
+    assert_eq!(
+        res_legacy
+            .headers()
+            .get("cross-origin-resource-policy")
+            .unwrap(),
+        "cross-origin"
+    );
+
+    // 6. Explicit data:application/wasm payload is allowed and served with CORP
+    let res_explicit = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/media/{explicit_wasm_sig}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_explicit.status(), StatusCode::OK);
+    assert_eq!(
+        res_explicit.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/wasm"
+    );
+    assert_eq!(
+        res_explicit
+            .headers()
+            .get("cross-origin-resource-policy")
+            .unwrap(),
+        "cross-origin"
+    );
+
+    // 7. Non-WASM octet-stream stays application/octet-stream with CORP: cross-origin
+    let res_bin = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/media/{bin_sig}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_bin.status(), StatusCode::OK);
+    assert_eq!(
+        res_bin.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/octet-stream"
+    );
+    assert_eq!(
+        res_bin
+            .headers()
+            .get("cross-origin-resource-policy")
+            .unwrap(),
+        "cross-origin"
+    );
+}
+
+#[tokio::test]
+async fn site_corp_and_opt_in_cross_origin_isolation_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = GatewayConfig {
+        cache_dir: dir.path().to_path_buf(),
+        ..Default::default()
+    };
+    let state = AppState::new(cfg).await.unwrap();
+
+    let html = "<!doctype html><html><body>SharedArrayBuffer App</body></html>";
+    let sig_html = fake_sig(240);
+    seed_cached_solana_asset(&state, &sig_html, html).await;
+
+    // Chunked file inside isolated site to verify chunked HEAD/200/206 headers too.
+    let chunk_bytes = b"0123456789ABCDEF".to_vec();
+    let sig_chunk = fake_sig(241);
+    let sig_chunk_idx = fake_sig(242);
+    let sha_chunk = hex::encode(Sha256::digest(&chunk_bytes));
+    let idx_json = serde_json::to_vec(&json!([{ "id": sig_chunk, "sha256": sha_chunk }])).unwrap();
+    let sha_idx = hex::encode(Sha256::digest(&idx_json));
+    seed_cached_solana_asset(&state, &sig_chunk, &BASE64_STD.encode(&chunk_bytes)).await;
+    seed_cached_solana_asset(&state, &sig_chunk_idx, &BASE64_STD.encode(&idx_json)).await;
+
+    // Site 1: _site.json with crossOriginIsolation = "require-corp"
+    let sig_pol_req = fake_sig(243);
+    let sig_manifest_req = fake_sig(244);
+    seed_cached_solana_asset(
+        &state,
+        &sig_pol_req,
+        r#"{"crossOriginIsolation":"require-corp"}"#,
+    )
+    .await;
+    seed_cached_solana_asset(
+        &state,
+        &sig_manifest_req,
+        &json!({
+            "version": 2,
+            "index": { "path": "index.html" },
+            "paths": {
+                "index.html": { "id": sig_html },
+                "_site.json": { "id": sig_pol_req },
+                "assets/blob.bin": {
+                    "chunked": {
+                        "version": 1,
+                        "bytes": chunk_bytes.len(),
+                        "chunkBytes": 16,
+                        "index": { "id": sig_chunk_idx, "sha256": sha_idx }
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .await;
+
+    // Site 2: _site.json with crossOriginIsolation = "credentialless"
+    let sig_pol_cred = fake_sig(245);
+    let sig_manifest_cred = fake_sig(246);
+    seed_cached_solana_asset(
+        &state,
+        &sig_pol_cred,
+        r#"{"crossOriginIsolation":"credentialless"}"#,
+    )
+    .await;
+    seed_cached_solana_asset(
+        &state,
+        &sig_manifest_cred,
+        &json!({
+            "version": 2,
+            "index": { "path": "index.html" },
+            "paths": {
+                "index.html": { "id": sig_html },
+                "_site.json": { "id": sig_pol_cred }
+            }
+        })
+        .to_string(),
+    )
+    .await;
+
+    // Site 3: NO _site.json (default existing site behavior)
+    let sig_manifest_plain = fake_sig(247);
+    seed_cached_solana_asset(
+        &state,
+        &sig_manifest_plain,
+        &json!({
+            "version": 2,
+            "index": { "path": "index.html" },
+            "paths": {
+                "index.html": { "id": sig_html }
+            }
+        })
+        .to_string(),
+    )
+    .await;
+
+    // Site 4: _site.json with crossOriginIsolation = "none"
+    let sig_pol_none = fake_sig(248);
+    let sig_manifest_none = fake_sig(249);
+    seed_cached_solana_asset(&state, &sig_pol_none, r#"{"crossOriginIsolation":"none"}"#).await;
+    seed_cached_solana_asset(
+        &state,
+        &sig_manifest_none,
+        &json!({
+            "version": 2,
+            "index": { "path": "index.html" },
+            "paths": {
+                "index.html": { "id": sig_html },
+                "_site.json": { "id": sig_pol_none }
+            }
+        })
+        .to_string(),
+    )
+    .await;
+
+    // Seed SNS pointers for host-routed *.sol.site and *.solanainternet.com verification
+    state
+        .cache
+        .write_unless_denied(
+            CacheEntryType::Sns,
+            "isolatedapp",
+            "solana:sns:txt:isolatedapp",
+            sig_manifest_req.as_bytes(),
+        )
+        .unwrap();
+    state
+        .cache
+        .write_unless_denied(
+            CacheEntryType::Sns,
+            "plainapp",
+            "solana:sns:txt:plainapp",
+            sig_manifest_plain.as_bytes(),
+        )
+        .unwrap();
+
+    let app = build_router(Arc::clone(&state));
+
+    // A. Isolated site ("require-corp"): 200, HEAD, 206, 304 all emit COOP + COEP + CORP
+    let res_200 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/site/{sig_manifest_req}/index.html"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_200.status(), StatusCode::OK);
+    assert_eq!(
+        res_200.headers().get("cross-origin-opener-policy").unwrap(),
+        "same-origin"
+    );
+    assert_eq!(
+        res_200
+            .headers()
+            .get("cross-origin-embedder-policy")
+            .unwrap(),
+        "require-corp"
+    );
+    assert_eq!(
+        res_200
+            .headers()
+            .get("cross-origin-resource-policy")
+            .unwrap(),
+        "cross-origin"
+    );
+    let etag = res_200
+        .headers()
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let res_head = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("HEAD")
+                .uri(format!("/site/{sig_manifest_req}/index.html"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_head.status(), StatusCode::OK);
+    assert_eq!(
+        res_head
+            .headers()
+            .get("cross-origin-opener-policy")
+            .unwrap(),
+        "same-origin"
+    );
+    assert_eq!(
+        res_head
+            .headers()
+            .get("cross-origin-embedder-policy")
+            .unwrap(),
+        "require-corp"
+    );
+    assert_eq!(
+        res_head
+            .headers()
+            .get("cross-origin-resource-policy")
+            .unwrap(),
+        "cross-origin"
+    );
+
+    let res_206 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/site/{sig_manifest_req}/index.html"))
+                .header(header::RANGE, "bytes=0-14")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_206.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        res_206.headers().get("cross-origin-opener-policy").unwrap(),
+        "same-origin"
+    );
+    assert_eq!(
+        res_206
+            .headers()
+            .get("cross-origin-embedder-policy")
+            .unwrap(),
+        "require-corp"
+    );
+    assert_eq!(
+        res_206
+            .headers()
+            .get("cross-origin-resource-policy")
+            .unwrap(),
+        "cross-origin"
+    );
+
+    let res_304 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/site/{sig_manifest_req}/index.html"))
+                .header(header::IF_NONE_MATCH, &etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_304.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        res_304.headers().get("cross-origin-opener-policy").unwrap(),
+        "same-origin"
+    );
+    assert_eq!(
+        res_304
+            .headers()
+            .get("cross-origin-embedder-policy")
+            .unwrap(),
+        "require-corp"
+    );
+    assert_eq!(
+        res_304
+            .headers()
+            .get("cross-origin-resource-policy")
+            .unwrap(),
+        "cross-origin"
+    );
+
+    // Chunked asset in isolated site: HEAD, 200, 206 all emit COOP + COEP + CORP
+    let res_chunk_head = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("HEAD")
+                .uri(format!("/site/{sig_manifest_req}/assets/blob.bin"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_chunk_head.status(), StatusCode::OK);
+    assert_eq!(
+        res_chunk_head
+            .headers()
+            .get("cross-origin-resource-policy")
+            .unwrap(),
+        "cross-origin"
+    );
+    assert_eq!(
+        res_chunk_head
+            .headers()
+            .get("cross-origin-embedder-policy")
+            .unwrap(),
+        "require-corp"
+    );
+
+    let res_chunk_206 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/site/{sig_manifest_req}/assets/blob.bin"))
+                .header(header::RANGE, "bytes=0-3")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_chunk_206.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        res_chunk_206
+            .headers()
+            .get("cross-origin-resource-policy")
+            .unwrap(),
+        "cross-origin"
+    );
+    assert_eq!(
+        res_chunk_206
+            .headers()
+            .get("cross-origin-opener-policy")
+            .unwrap(),
+        "same-origin"
+    );
+    assert_eq!(
+        res_chunk_206
+            .headers()
+            .get("cross-origin-embedder-policy")
+            .unwrap(),
+        "require-corp"
+    );
+
+    // B. Host-routed *.sol.site and *.solanainternet.com isolated site
+    for host in ["isolatedapp.sol.site", "isolatedapp.solanainternet.com"] {
+        let res_host = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(header::HOST, host)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_host.status(), StatusCode::OK);
+        assert_eq!(
+            res_host
+                .headers()
+                .get("cross-origin-opener-policy")
+                .unwrap(),
+            "same-origin"
+        );
+        assert_eq!(
+            res_host
+                .headers()
+                .get("cross-origin-embedder-policy")
+                .unwrap(),
+            "require-corp"
+        );
+        assert_eq!(
+            res_host
+                .headers()
+                .get("cross-origin-resource-policy")
+                .unwrap(),
+            "cross-origin"
+        );
+    }
+
+    // C. Isolated site ("credentialless"): 200 and 304 emit COOP: same-origin + COEP: credentialless + CORP
+    let res_cred = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/site/{sig_manifest_cred}/index.html"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_cred.status(), StatusCode::OK);
+    assert_eq!(
+        res_cred
+            .headers()
+            .get("cross-origin-opener-policy")
+            .unwrap(),
+        "same-origin"
+    );
+    assert_eq!(
+        res_cred
+            .headers()
+            .get("cross-origin-embedder-policy")
+            .unwrap(),
+        "credentialless"
+    );
+    assert_eq!(
+        res_cred
+            .headers()
+            .get("cross-origin-resource-policy")
+            .unwrap(),
+        "cross-origin"
+    );
+
+    // D. Plain site (no _site.json): 200, 206, 304, host-routed emit CORP: cross-origin and NO COOP/COEP
+    let res_plain = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/site/{sig_manifest_plain}/index.html"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_plain.status(), StatusCode::OK);
+    assert_eq!(
+        res_plain
+            .headers()
+            .get("cross-origin-resource-policy")
+            .unwrap(),
+        "cross-origin"
+    );
+    assert!(
+        res_plain
+            .headers()
+            .get("cross-origin-opener-policy")
+            .is_none()
+    );
+    assert!(
+        res_plain
+            .headers()
+            .get("cross-origin-embedder-policy")
+            .is_none()
+    );
+
+    let res_plain_206 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/site/{sig_manifest_plain}/index.html"))
+                .header(header::RANGE, "bytes=0-10")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_plain_206.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        res_plain_206
+            .headers()
+            .get("cross-origin-resource-policy")
+            .unwrap(),
+        "cross-origin"
+    );
+    assert!(
+        res_plain_206
+            .headers()
+            .get("cross-origin-opener-policy")
+            .is_none()
+    );
+    assert!(
+        res_plain_206
+            .headers()
+            .get("cross-origin-embedder-policy")
+            .is_none()
+    );
+
+    let res_plain_304 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/site/{sig_manifest_plain}/index.html"))
+                .header(header::IF_NONE_MATCH, &etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_plain_304.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        res_plain_304
+            .headers()
+            .get("cross-origin-resource-policy")
+            .unwrap(),
+        "cross-origin"
+    );
+    assert!(
+        res_plain_304
+            .headers()
+            .get("cross-origin-opener-policy")
+            .is_none()
+    );
+    assert!(
+        res_plain_304
+            .headers()
+            .get("cross-origin-embedder-policy")
+            .is_none()
+    );
+
+    let res_plain_host = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header(header::HOST, "plainapp.sol.site")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_plain_host.status(), StatusCode::OK);
+    assert_eq!(
+        res_plain_host
+            .headers()
+            .get("cross-origin-resource-policy")
+            .unwrap(),
+        "cross-origin"
+    );
+    assert!(
+        res_plain_host
+            .headers()
+            .get("cross-origin-opener-policy")
+            .is_none()
+    );
+    assert!(
+        res_plain_host
+            .headers()
+            .get("cross-origin-embedder-policy")
+            .is_none()
+    );
+
+    // E. Explicit crossOriginIsolation = "none": emits CORP: cross-origin and NO COOP/COEP
+    let res_none = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/site/{sig_manifest_none}/index.html"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_none.status(), StatusCode::OK);
+    assert_eq!(
+        res_none
+            .headers()
+            .get("cross-origin-resource-policy")
+            .unwrap(),
+        "cross-origin"
+    );
+    assert!(
+        res_none
+            .headers()
+            .get("cross-origin-opener-policy")
+            .is_none()
+    );
+    assert!(
+        res_none
+            .headers()
+            .get("cross-origin-embedder-policy")
+            .is_none()
+    );
+}

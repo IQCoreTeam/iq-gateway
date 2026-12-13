@@ -1473,11 +1473,17 @@ pub(crate) async fn serve_site_request(
             &format!("bytes */{}", bytes.len()),
         );
         insert_header(res.headers_mut(), "cache-control", "no-store");
+        insert_header(
+            res.headers_mut(),
+            "cross-origin-resource-policy",
+            "cross-origin",
+        );
         return res;
     }
 
     let full_repr_digest = rfc9530_sha256_digest(&bytes);
     let etag = sha256_etag(&bytes);
+    let is_svg = content_kind == crate::verified::VerifiedContentKind::ContentSvg;
 
     if let ParsedRange::Valid { start, end } = parsed_range {
         let Some(slice) = bytes.get(start..=end) else {
@@ -1488,6 +1494,11 @@ pub(crate) async fn serve_site_request(
                 &format!("bytes */{}", bytes.len()),
             );
             insert_header(res.headers_mut(), "cache-control", "no-store");
+            insert_header(
+                res.headers_mut(),
+                "cross-origin-resource-policy",
+                "cross-origin",
+            );
             return res;
         };
         let slice_digest = rfc9530_sha256_digest(slice);
@@ -1503,6 +1514,11 @@ pub(crate) async fn serve_site_request(
         insert_header(res.headers_mut(), "content-digest", &slice_digest);
         insert_header(res.headers_mut(), "etag", &etag);
         insert_header(res.headers_mut(), "x-content-type-options", "nosniff");
+        insert_header(
+            res.headers_mut(),
+            "cross-origin-resource-policy",
+            "cross-origin",
+        );
         insert_header(res.headers_mut(), "x-iq-verified", "true");
         insert_header(res.headers_mut(), "x-iq-resolved-id", &target_entry.id);
         insert_header(
@@ -1512,6 +1528,9 @@ pub(crate) async fn serve_site_request(
         );
         if let Some(csp) = csp_header_value(decision.csp_header) {
             insert_header(res.headers_mut(), "content-security-policy", csp);
+        }
+        if let Some(ref policy) = site_policy {
+            apply_site_policy_headers(res.headers_mut(), policy, request_origin, is_svg);
         }
         if used_fallback {
             insert_header(res.headers_mut(), "x-iq-fallback", "true");
@@ -1526,10 +1545,17 @@ pub(crate) async fn serve_site_request(
     {
         let mut res = StatusCode::NOT_MODIFIED.into_response();
         insert_header(res.headers_mut(), "etag", &etag);
+        insert_header(
+            res.headers_mut(),
+            "cross-origin-resource-policy",
+            "cross-origin",
+        );
+        if let Some(ref policy) = site_policy {
+            apply_site_policy_headers(res.headers_mut(), policy, request_origin, is_svg);
+        }
         return res;
     }
 
-    let is_svg = mime == "image/svg+xml" || is_svg_payload(&bytes);
     let mut res = if *method == Method::HEAD {
         let mut r = StatusCode::OK.into_response();
         insert_header(r.headers_mut(), "content-length", &bytes.len().to_string());
@@ -1543,6 +1569,11 @@ pub(crate) async fn serve_site_request(
     insert_header(res.headers_mut(), "repr-digest", &full_repr_digest);
     insert_header(res.headers_mut(), "etag", &etag);
     insert_header(res.headers_mut(), "x-content-type-options", "nosniff");
+    insert_header(
+        res.headers_mut(),
+        "cross-origin-resource-policy",
+        "cross-origin",
+    );
     insert_header(res.headers_mut(), "x-iq-verified", "true");
     insert_header(res.headers_mut(), "x-iq-resolved-id", &target_entry.id);
     insert_header(
@@ -1604,10 +1635,16 @@ async fn serve_chunked_site_file(
             &format!("bytes */{}", chunked.bytes),
         );
         insert_header(res.headers_mut(), "cache-control", "no-store");
+        insert_header(
+            res.headers_mut(),
+            "cross-origin-resource-policy",
+            "cross-origin",
+        );
         return res;
     }
 
     let mime = mime_type_for_path(serve_path);
+    let is_svg = mime == "image/svg+xml";
     if *method == Method::HEAD {
         let mut res = StatusCode::OK.into_response();
         insert_header(res.headers_mut(), "content-type", mime);
@@ -1618,6 +1655,11 @@ async fn serve_chunked_site_file(
         );
         insert_header(res.headers_mut(), "accept-ranges", "bytes");
         insert_header(res.headers_mut(), "x-content-type-options", "nosniff");
+        insert_header(
+            res.headers_mut(),
+            "cross-origin-resource-policy",
+            "cross-origin",
+        );
         insert_header(res.headers_mut(), "x-iq-verified", "true");
         insert_header(res.headers_mut(), "x-iq-resolved-id", &chunked.index.id);
         insert_header(
@@ -1626,7 +1668,7 @@ async fn serve_chunked_site_file(
             "public, max-age=31536000, immutable",
         );
         if let Some(policy) = site_policy {
-            apply_site_policy_headers(res.headers_mut(), policy, request_origin, false);
+            apply_site_policy_headers(res.headers_mut(), policy, request_origin, is_svg);
         }
         return res;
     }
@@ -1646,6 +1688,11 @@ async fn serve_chunked_site_file(
                 &format!("bytes */{}", chunked.bytes),
             );
             insert_header(res.headers_mut(), "cache-control", "no-store");
+            insert_header(
+                res.headers_mut(),
+                "cross-origin-resource-policy",
+                "cross-origin",
+            );
             return res;
         }
     };
@@ -1712,6 +1759,11 @@ async fn serve_chunked_site_file(
         insert_header(res.headers_mut(), "repr-digest", &digest);
     }
     insert_header(res.headers_mut(), "x-content-type-options", "nosniff");
+    insert_header(
+        res.headers_mut(),
+        "cross-origin-resource-policy",
+        "cross-origin",
+    );
     insert_header(res.headers_mut(), "x-iq-verified", "true");
     insert_header(res.headers_mut(), "x-iq-resolved-id", &chunked.index.id);
     insert_header(
@@ -1720,7 +1772,7 @@ async fn serve_chunked_site_file(
         "public, max-age=31536000, immutable",
     );
     if let Some(policy) = site_policy {
-        apply_site_policy_headers(res.headers_mut(), policy, request_origin, false);
+        apply_site_policy_headers(res.headers_mut(), policy, request_origin, is_svg);
     }
     res
 }

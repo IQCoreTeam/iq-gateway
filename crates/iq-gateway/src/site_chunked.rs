@@ -482,6 +482,15 @@ pub struct SitePolicy {
     pub cors_origins: Option<Vec<String>>,
     pub content_security_policy: Option<String>,
     pub max_age_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cross_origin_isolation: Option<CrossOriginIsolationMode>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CrossOriginIsolationMode {
+    RequireCorp,
+    Credentialless,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -537,6 +546,24 @@ pub fn parse_site_policy(raw_bytes: &[u8]) -> Option<SitePolicy> {
         policy.max_age_secs = Some(max_age.min(MAX_SITE_POLICY_MAX_AGE_SECS));
     }
 
+    if let Some(coi) = obj.get("crossOriginIsolation") {
+        if let Some(enabled) = coi.as_bool() {
+            if enabled {
+                policy.cross_origin_isolation = Some(CrossOriginIsolationMode::RequireCorp);
+            }
+        } else if let Some(mode) = coi.as_str() {
+            match mode.trim().to_ascii_lowercase().as_str() {
+                "require-corp" => {
+                    policy.cross_origin_isolation = Some(CrossOriginIsolationMode::RequireCorp);
+                }
+                "credentialless" => {
+                    policy.cross_origin_isolation = Some(CrossOriginIsolationMode::Credentialless);
+                }
+                _ => {}
+            }
+        }
+    }
+
     Some(policy)
 }
 
@@ -568,6 +595,20 @@ pub fn apply_site_policy_headers(
         && let Ok(v) = HeaderValue::from_str(&format!("public, max-age={max_age}"))
     {
         headers.insert(HeaderName::from_static("cache-control"), v);
+    }
+    if let Some(coi) = policy.cross_origin_isolation {
+        headers.insert(
+            HeaderName::from_static("cross-origin-opener-policy"),
+            HeaderValue::from_static("same-origin"),
+        );
+        let coep = match coi {
+            CrossOriginIsolationMode::RequireCorp => "require-corp",
+            CrossOriginIsolationMode::Credentialless => "credentialless",
+        };
+        headers.insert(
+            HeaderName::from_static("cross-origin-embedder-policy"),
+            HeaderValue::from_static(coep),
+        );
     }
     headers.insert(
         HeaderName::from_static("x-content-type-options"),
@@ -709,4 +750,91 @@ fn sanitize_csp(raw: &str) -> Option<String> {
 
 pub fn verified_objects_dir(cache_dir: &Path) -> PathBuf {
     cache_dir.join("site-verified-objects")
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::HeaderMap;
+
+    use super::{CrossOriginIsolationMode, apply_site_policy_headers, parse_site_policy};
+
+    #[test]
+    fn parse_and_apply_cross_origin_isolation_policy_modes() {
+        let p_req = parse_site_policy(br#"{"crossOriginIsolation":"require-corp"}"#);
+        assert!(p_req.is_some());
+        if let Some(ref policy) = p_req {
+            assert_eq!(
+                policy.cross_origin_isolation,
+                Some(CrossOriginIsolationMode::RequireCorp)
+            );
+            let mut headers = HeaderMap::new();
+            apply_site_policy_headers(&mut headers, policy, None, false);
+            assert_eq!(
+                headers
+                    .get("cross-origin-opener-policy")
+                    .and_then(|v| v.to_str().ok()),
+                Some("same-origin")
+            );
+            assert_eq!(
+                headers
+                    .get("cross-origin-embedder-policy")
+                    .and_then(|v| v.to_str().ok()),
+                Some("require-corp")
+            );
+        }
+
+        let p_bool = parse_site_policy(br#"{"crossOriginIsolation":true}"#);
+        assert_eq!(
+            p_bool.as_ref().and_then(|p| p.cross_origin_isolation),
+            Some(CrossOriginIsolationMode::RequireCorp)
+        );
+
+        let p_upper = parse_site_policy(br#"{"crossOriginIsolation":" REQUIRE-CORP "}"#);
+        assert_eq!(
+            p_upper.as_ref().and_then(|p| p.cross_origin_isolation),
+            Some(CrossOriginIsolationMode::RequireCorp)
+        );
+
+        let p_cred = parse_site_policy(br#"{"crossOriginIsolation":"credentialless"}"#);
+        assert!(p_cred.is_some());
+        assert_eq!(
+            p_cred.as_ref().and_then(|p| p.cross_origin_isolation),
+            Some(CrossOriginIsolationMode::Credentialless)
+        );
+        if let Some(ref policy) = p_cred {
+            let mut h_cred = HeaderMap::new();
+            apply_site_policy_headers(&mut h_cred, policy, None, false);
+            assert_eq!(
+                h_cred
+                    .get("cross-origin-opener-policy")
+                    .and_then(|v| v.to_str().ok()),
+                Some("same-origin")
+            );
+            assert_eq!(
+                h_cred
+                    .get("cross-origin-embedder-policy")
+                    .and_then(|v| v.to_str().ok()),
+                Some("credentialless")
+            );
+        }
+
+        for disabled in [
+            br#"{}"#.as_slice(),
+            br#"{"crossOriginIsolation":false}"#.as_slice(),
+            br#"{"crossOriginIsolation":"none"}"#.as_slice(),
+            br#"{"crossOriginIsolation":"unsafe-none"}"#.as_slice(),
+            br#"{"crossOriginIsolation":"require-corp\r\nX-Injected: 1"}"#.as_slice(),
+            br#"{"crossOriginIsolation":123}"#.as_slice(),
+        ] {
+            let parsed = parse_site_policy(disabled);
+            assert!(parsed.is_some());
+            if let Some(ref policy) = parsed {
+                assert_eq!(policy.cross_origin_isolation, None);
+                let mut h = HeaderMap::new();
+                apply_site_policy_headers(&mut h, policy, None, false);
+                assert!(h.get("cross-origin-opener-policy").is_none());
+                assert!(h.get("cross-origin-embedder-policy").is_none());
+            }
+        }
+    }
 }
