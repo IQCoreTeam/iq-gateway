@@ -1,8 +1,10 @@
+use std::collections::{HashMap, VecDeque};
 use std::io::SeekFrom;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::http::StatusCode;
 use rand::Rng;
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -13,6 +15,7 @@ use tokio::time::timeout;
 use crate::config::NetworkMode;
 use crate::routes::AppState;
 use crate::routes_media::load_media_read_through;
+use crate::site_chunked::ChunkedSiteFile;
 use crate::torrent::{
     BtLookupResponse, BtRegistry, TorrentMeta, TorrentSource, bencode_bytes, bencode_i64,
     bencode_u64, decode_bencode_prefix,
@@ -26,6 +29,119 @@ pub const BT_UT_METADATA_PIECE_SIZE: usize = 16_384;
 pub const BT_OUR_UT_METADATA_EXT_ID: u8 = 1;
 pub const BT_PROTOCOL_HEADER: &[u8; 20] = b"\x13BitTorrent protocol";
 const BT_EDGE_READAHEAD_BYTES: u64 = 2 * 1024 * 1024;
+const BT_LOCAL_SITE_CHUNK_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+const BT_LOCAL_SITE_CHUNK_CACHE_MAX_CHUNKS: usize = 32;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct SiteChunkCacheKey {
+    index_id: String,
+    index_sha256: String,
+    file_bytes: u64,
+    chunk_bytes: usize,
+    chunk_idx: usize,
+}
+
+#[derive(Clone)]
+struct CachedSiteChunk {
+    bytes: Arc<Vec<u8>>,
+    object_ids: Arc<Vec<String>>,
+}
+
+#[derive(Default)]
+struct SiteChunkCacheInner {
+    entries: HashMap<SiteChunkCacheKey, CachedSiteChunk>,
+    order: VecDeque<SiteChunkCacheKey>,
+    total_bytes: usize,
+}
+
+/// Bounded LRU in-memory cache of SHA-256 verified chunked-site chunks for local BitTorrent
+/// peer serving. Stores the Merkle object IDs alongside each chunk so every hit enforces
+/// fail-closed moderation against `CacheStore::is_blocked`.
+struct SiteChunkCache {
+    max_bytes: usize,
+    max_chunks: usize,
+    inner: Mutex<SiteChunkCacheInner>,
+}
+
+impl Default for SiteChunkCache {
+    fn default() -> Self {
+        Self::new(
+            BT_LOCAL_SITE_CHUNK_CACHE_MAX_BYTES,
+            BT_LOCAL_SITE_CHUNK_CACHE_MAX_CHUNKS,
+        )
+    }
+}
+
+impl SiteChunkCache {
+    fn new(max_bytes: usize, max_chunks: usize) -> Self {
+        Self {
+            max_bytes,
+            max_chunks,
+            inner: Mutex::new(SiteChunkCacheInner::default()),
+        }
+    }
+
+    fn get(&self, key: &SiteChunkCacheKey) -> Option<CachedSiteChunk> {
+        let mut guard = self.inner.lock().ok()?;
+        let entry = guard.entries.get(key)?.clone();
+        if let Some(pos) = guard.order.iter().position(|k| k == key)
+            && let Some(moved) = guard.order.remove(pos)
+        {
+            guard.order.push_back(moved);
+        }
+        Some(entry)
+    }
+
+    fn insert(&self, key: SiteChunkCacheKey, chunk: CachedSiteChunk) {
+        let chunk_len = chunk.bytes.len();
+        if chunk_len == 0 || chunk_len > self.max_bytes || self.max_chunks == 0 {
+            return;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        if let Some(prev) = guard.entries.remove(&key) {
+            guard.total_bytes = guard.total_bytes.saturating_sub(prev.bytes.len());
+            guard.order.retain(|k| k != &key);
+        }
+        while guard.total_bytes.saturating_add(chunk_len) > self.max_bytes
+            || guard.entries.len() >= self.max_chunks
+        {
+            let Some(oldest) = guard.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = guard.entries.remove(&oldest) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(evicted.bytes.len());
+            }
+        }
+        guard.total_bytes = guard.total_bytes.saturating_add(chunk_len);
+        guard.entries.insert(key.clone(), chunk);
+        guard.order.push_back(key);
+    }
+
+    fn remove(&self, key: &SiteChunkCacheKey) {
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        if let Some(prev) = guard.entries.remove(key) {
+            guard.total_bytes = guard.total_bytes.saturating_sub(prev.bytes.len());
+            guard.order.retain(|k| k != key);
+        }
+    }
+}
+
+struct PeerReadState {
+    open_file: Option<File>,
+    read_ahead: Option<EdgeReadAhead>,
+    site_payload: Option<ChunkedSiteFile>,
+    site_chunks: Arc<SiteChunkCache>,
+}
+
+enum LocalReadOutcome {
+    Hit(Vec<u8>),
+    Miss,
+    Blocked,
+}
 
 /// Per-connection bounded read-ahead window (at most 2 MiB) so edge mode serves 128 consecutive
 /// 16 KiB BitTorrent block requests from a single upstream HTTP 206 Range fetch.
@@ -158,14 +274,12 @@ impl EdgeUpstream {
     }
 }
 
+fn is_sig_blocked(state: &AppState, target: &str) -> bool {
+    !matches!(state.cache.is_blocked(target), Ok(None))
+}
+
 fn is_meta_blocked(state: &AppState, meta: &TorrentMeta) -> bool {
-    state.cache.is_blocked(&meta.sig).ok().flatten().is_some()
-        || state
-            .cache
-            .is_blocked(&meta.source_sig)
-            .ok()
-            .flatten()
-            .is_some()
+    meta.moderation_sigs().any(|sig| is_sig_blocked(state, sig))
 }
 
 #[derive(Clone)]
@@ -204,25 +318,177 @@ impl BtPeerBackend {
         meta: &TorrentMeta,
         offset: u64,
         length: usize,
-        open_file: &mut Option<File>,
-        read_ahead: &mut Option<EdgeReadAhead>,
+        read_state: &mut PeerReadState,
     ) -> Option<Vec<u8>> {
         match self {
             Self::Local { state, upstream } => {
-                if let Some(bytes) =
-                    read_local_block(state, meta, offset, length, open_file, upstream.is_none())
-                        .await
+                if is_meta_blocked(state, meta) {
+                    read_state.open_file = None;
+                    read_state.site_payload = None;
+                    return None;
+                }
+                match read_local_block(state, meta, offset, length, read_state, upstream.is_none())
+                    .await
                 {
-                    return Some(bytes);
+                    LocalReadOutcome::Hit(bytes) => Some(bytes),
+                    LocalReadOutcome::Blocked => {
+                        read_state.open_file = None;
+                        read_state.site_payload = None;
+                        None
+                    }
+                    LocalReadOutcome::Miss => {
+                        if let Some(up) = upstream {
+                            up.read_block(meta, offset, length, &mut read_state.read_ahead)
+                                .await
+                        } else {
+                            None
+                        }
+                    }
                 }
-                if let Some(up) = upstream {
-                    return up.read_block(meta, offset, length, read_ahead).await;
-                }
-                None
             }
-            Self::Edge(up) => up.read_block(meta, offset, length, read_ahead).await,
+            Self::Edge(up) => {
+                up.read_block(meta, offset, length, &mut read_state.read_ahead)
+                    .await
+            }
         }
     }
+}
+
+async fn read_local_chunked_block(
+    state: &Arc<AppState>,
+    meta: &TorrentMeta,
+    offset: u64,
+    length: usize,
+    read_state: &mut PeerReadState,
+) -> LocalReadOutcome {
+    if length == 0 {
+        return LocalReadOutcome::Hit(Vec::new());
+    }
+    let net = NetworkMode::Solana;
+    let payload: &ChunkedSiteFile = if let Some(ref p) = meta.site_payload {
+        p
+    } else {
+        if read_state.site_payload.is_none() {
+            match crate::routes::load_site_manifest(state, net, &meta.source_sig).await {
+                Ok(site) => {
+                    let Some(p) = site
+                        .files
+                        .get("payload.bin")
+                        .and_then(|f| f.chunked.clone())
+                    else {
+                        return LocalReadOutcome::Miss;
+                    };
+                    read_state.site_payload = Some(p);
+                }
+                Err((StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS, _)) => {
+                    return LocalReadOutcome::Blocked;
+                }
+                Err(_) => return LocalReadOutcome::Miss,
+            }
+        }
+        let Some(ref p) = read_state.site_payload else {
+            return LocalReadOutcome::Miss;
+        };
+        p
+    };
+
+    if meta.site_payload.is_none() && is_sig_blocked(state, &payload.index.id) {
+        return LocalReadOutcome::Blocked;
+    }
+    let Some(end) = u64::try_from(length)
+        .ok()
+        .and_then(|len| offset.checked_add(len))
+        .and_then(|after| after.checked_sub(1))
+    else {
+        return LocalReadOutcome::Miss;
+    };
+    let chunk_size = u64::try_from(payload.chunk_bytes).unwrap_or(0);
+    if payload.bytes != meta.length || chunk_size == 0 || end >= meta.length {
+        return LocalReadOutcome::Miss;
+    }
+    let (Ok(first_chunk), Ok(last_chunk)) = (
+        usize::try_from(offset / chunk_size),
+        usize::try_from(end / chunk_size),
+    ) else {
+        return LocalReadOutcome::Miss;
+    };
+
+    let mut out = Vec::with_capacity(length);
+    for chunk_idx in first_chunk..=last_chunk {
+        let key = SiteChunkCacheKey {
+            index_id: payload.index.id.clone(),
+            index_sha256: payload.index.sha256.clone(),
+            file_bytes: payload.bytes,
+            chunk_bytes: payload.chunk_bytes,
+            chunk_idx,
+        };
+        let cached = if let Some(hit) = read_state.site_chunks.get(&key) {
+            if hit
+                .object_ids
+                .iter()
+                .any(|id| id != &payload.index.id && is_sig_blocked(state, id))
+            {
+                read_state.site_chunks.remove(&key);
+                return LocalReadOutcome::Blocked;
+            }
+            hit
+        } else {
+            match crate::routes::read_site_chunk(state, net, payload, chunk_idx).await {
+                Ok(verified) => {
+                    if verified
+                        .object_ids
+                        .iter()
+                        .any(|id| id != &payload.index.id && is_sig_blocked(state, id))
+                    {
+                        return LocalReadOutcome::Blocked;
+                    }
+                    let entry = CachedSiteChunk {
+                        bytes: Arc::new(verified.bytes),
+                        object_ids: Arc::new(verified.object_ids),
+                    };
+                    read_state.site_chunks.insert(key, entry.clone());
+                    entry
+                }
+                Err(err) if err.status == StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS => {
+                    return LocalReadOutcome::Blocked;
+                }
+                Err(_) => return LocalReadOutcome::Miss,
+            }
+        };
+
+        let Some(chunk_file_start) = u64::try_from(chunk_idx)
+            .ok()
+            .and_then(|idx| idx.checked_mul(chunk_size))
+        else {
+            return LocalReadOutcome::Miss;
+        };
+        let Some(chunk_file_end) = u64::try_from(cached.bytes.len())
+            .ok()
+            .and_then(|len| chunk_file_start.checked_add(len))
+        else {
+            return LocalReadOutcome::Miss;
+        };
+        let Some(slice_start) = usize::try_from(offset.saturating_sub(chunk_file_start)).ok()
+        else {
+            return LocalReadOutcome::Miss;
+        };
+        let Some(slice_end) = end
+            .checked_add(1)
+            .map(|after| after.min(chunk_file_end).saturating_sub(chunk_file_start))
+            .and_then(|v| usize::try_from(v).ok())
+        else {
+            return LocalReadOutcome::Miss;
+        };
+        let Some(slice) = cached.bytes.get(slice_start..slice_end) else {
+            return LocalReadOutcome::Miss;
+        };
+        out.extend_from_slice(slice);
+    }
+
+    if out.len() != length {
+        return LocalReadOutcome::Miss;
+    }
+    LocalReadOutcome::Hit(out)
 }
 
 async fn read_local_block(
@@ -230,33 +496,13 @@ async fn read_local_block(
     meta: &TorrentMeta,
     offset: u64,
     length: usize,
-    open_file: &mut Option<File>,
+    read_state: &mut PeerReadState,
     allow_rpc_read_through: bool,
-) -> Option<Vec<u8>> {
-    if is_meta_blocked(state, meta) {
-        *open_file = None;
-        return None;
-    }
+) -> LocalReadOutcome {
     if meta.source == TorrentSource::ChunkedSite {
-        let net = NetworkMode::Solana;
-        let site = crate::routes::load_site_manifest(state, net, &meta.source_sig)
-            .await
-            .ok()?;
-        let payload = site.files.get("payload.bin")?.chunked.as_ref()?;
-        let end = offset
-            .checked_add(u64::try_from(length).ok()?)?
-            .checked_sub(1)?;
-        if payload.bytes != meta.length
-            || end >= meta.length
-            || state.cache.is_blocked(&payload.index.id).ok()?.is_some()
-        {
-            return None;
-        }
-        return crate::routes::read_site_bytes(state, net, payload, offset, end)
-            .await
-            .ok();
+        return read_local_chunked_block(state, meta, offset, length, read_state).await;
     }
-    if open_file.is_none() {
+    if read_state.open_file.is_none() {
         let net = if meta.source_sig.starts_with("0x") || meta.source_sig.starts_with("0X") {
             state.config.default_evm_network
         } else {
@@ -272,22 +518,33 @@ async fn read_local_block(
         {
             rec.bin_path
         } else if allow_rpc_read_through {
-            let rec = load_media_read_through(state, net, &meta.source_sig)
-                .await
-                .ok()?;
-            rec.bin_path
+            match load_media_read_through(state, net, &meta.source_sig).await {
+                Ok(rec) => rec.bin_path,
+                Err(err) if err.status == StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS => {
+                    return LocalReadOutcome::Blocked;
+                }
+                Err(_) => return LocalReadOutcome::Miss,
+            }
         } else {
-            return None;
+            return LocalReadOutcome::Miss;
         };
-        let file = File::open(path).await.ok()?;
-        *open_file = Some(file);
+        let Ok(file) = File::open(path).await else {
+            return LocalReadOutcome::Miss;
+        };
+        read_state.open_file = Some(file);
     }
 
-    let file = open_file.as_mut()?;
-    file.seek(SeekFrom::Start(offset)).await.ok()?;
+    let Some(file) = read_state.open_file.as_mut() else {
+        return LocalReadOutcome::Miss;
+    };
+    if file.seek(SeekFrom::Start(offset)).await.is_err() {
+        return LocalReadOutcome::Miss;
+    }
     let mut buf = vec![0u8; length];
-    file.read_exact(&mut buf).await.ok()?;
-    Some(buf)
+    if file.read_exact(&mut buf).await.is_err() {
+        return LocalReadOutcome::Miss;
+    }
+    LocalReadOutcome::Hit(buf)
 }
 
 /// Async BitTorrent TCP peer seeder supporting BEP 3, BEP 9 (`ut_metadata`), and BEP 10.
@@ -295,6 +552,7 @@ pub struct BtPeerServer {
     listener: TcpListener,
     backend: BtPeerBackend,
     permits: Arc<Semaphore>,
+    site_chunks: Arc<SiteChunkCache>,
 }
 
 impl BtPeerServer {
@@ -304,6 +562,7 @@ impl BtPeerServer {
             listener,
             backend,
             permits: Arc::new(Semaphore::new(BT_MAX_CONCURRENT_PEERS)),
+            site_chunks: Arc::new(SiteChunkCache::default()),
         })
     }
 
@@ -327,9 +586,10 @@ impl BtPeerServer {
                                 continue;
                             };
                             let backend = self.backend.clone();
+                            let site_chunks = Arc::clone(&self.site_chunks);
                             tokio::spawn(async move {
                                 let _permit = permit;
-                                let _ = handle_peer_connection(stream, backend).await;
+                                let _ = handle_peer_connection(stream, backend, site_chunks).await;
                             });
                         }
                         Err(err) => {
@@ -477,6 +737,7 @@ async fn write_piece_frame(
 async fn handle_peer_connection(
     mut stream: TcpStream,
     backend: BtPeerBackend,
+    site_chunks: Arc<SiteChunkCache>,
 ) -> std::io::Result<()> {
     let _ = stream.set_nodelay(true);
 
@@ -528,8 +789,12 @@ async fn handle_peer_connection(
 
     // 7. Message loop.
     let mut client_ut_metadata_id: Option<u8> = None;
-    let mut open_file: Option<File> = None;
-    let mut read_ahead: Option<EdgeReadAhead> = None;
+    let mut read_state = PeerReadState {
+        open_file: None,
+        read_ahead: None,
+        site_payload: None,
+        site_chunks,
+    };
     let mut len_buf = [0u8; 4];
 
     loop {
@@ -643,13 +908,7 @@ async fn handle_peer_connection(
                 }
 
                 let Some(block) = backend
-                    .read_block(
-                        &meta,
-                        offset,
-                        req_len as usize,
-                        &mut open_file,
-                        &mut read_ahead,
-                    )
+                    .read_block(&meta, offset, req_len as usize, &mut read_state)
                     .await
                 else {
                     break;
@@ -661,4 +920,63 @@ async fn handle_peer_connection(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::{CachedSiteChunk, SiteChunkCache, SiteChunkCacheKey};
+
+    fn make_key(chunk_idx: usize) -> SiteChunkCacheKey {
+        SiteChunkCacheKey {
+            index_id: "idx-sig".to_string(),
+            index_sha256: "a".repeat(64),
+            file_bytes: 1024 * 1024,
+            chunk_bytes: 256 * 1024,
+            chunk_idx,
+        }
+    }
+
+    fn make_chunk(byte: u8, len: usize, id: &str) -> CachedSiteChunk {
+        CachedSiteChunk {
+            bytes: Arc::new(vec![byte; len]),
+            object_ids: Arc::new(vec!["idx-sig".to_string(), id.to_string()]),
+        }
+    }
+
+    #[test]
+    fn site_chunk_cache_enforces_byte_and_chunk_caps_with_lru_eviction() {
+        // Strict cap: 200 bytes max, 3 chunks max.
+        let cache = SiteChunkCache::new(200, 3);
+
+        // Oversized entries are never admitted.
+        cache.insert(make_key(99), make_chunk(0xFF, 201, "oversize"));
+        assert!(cache.get(&make_key(99)).is_none());
+
+        cache.insert(make_key(0), make_chunk(0x10, 80, "c0"));
+        cache.insert(make_key(1), make_chunk(0x20, 80, "c1"));
+        // Touch chunk 0 so chunk 1 becomes the least recently used.
+        assert_eq!(cache.get(&make_key(0)).map(|c| c.bytes[0]), Some(0x10));
+
+        // Inserting chunk 2 (80 bytes) would exceed 200 bytes (80+80+80=240), so LRU chunk 1 evicts.
+        cache.insert(make_key(2), make_chunk(0x30, 80, "c2"));
+        assert!(cache.get(&make_key(1)).is_none());
+        assert_eq!(cache.get(&make_key(0)).map(|c| c.bytes[0]), Some(0x10));
+        assert_eq!(cache.get(&make_key(2)).map(|c| c.bytes[0]), Some(0x30));
+
+        // Now test chunk-count eviction (max_chunks = 2 with ample byte cap).
+        let count_capped = SiteChunkCache::new(1024, 2);
+        count_capped.insert(make_key(0), make_chunk(1, 16, "c0"));
+        count_capped.insert(make_key(1), make_chunk(2, 16, "c1"));
+        assert!(count_capped.get(&make_key(0)).is_some());
+        count_capped.insert(make_key(2), make_chunk(3, 16, "c2"));
+        assert!(count_capped.get(&make_key(1)).is_none());
+        assert!(count_capped.get(&make_key(0)).is_some());
+        assert!(count_capped.get(&make_key(2)).is_some());
+
+        // Explicit removal frees entry and byte accounting.
+        count_capped.remove(&make_key(0));
+        assert!(count_capped.get(&make_key(0)).is_none());
+    }
 }

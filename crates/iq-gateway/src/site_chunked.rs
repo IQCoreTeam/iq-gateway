@@ -332,6 +332,147 @@ fn is_valid_object_filename(name: &str) -> bool {
     stem.len() == 64 && stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// A single SHA-256 verified leaf chunk together with every Merkle index/leaf object ID
+/// traversed to authenticate it (so callers caching chunk bytes can still enforce moderation).
+#[derive(Debug, Clone)]
+pub struct VerifiedSiteChunk {
+    pub bytes: Vec<u8>,
+    pub object_ids: Vec<String>,
+}
+
+fn chunk_tree_geometry(file: &ChunkedSiteFile) -> Result<(u64, usize, usize), SiteChunkError> {
+    if !(1..=MAX_CODE_IN_OBJECT_BYTES).contains(&file.chunk_bytes) {
+        return Err(SiteChunkError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid chunk size",
+        ));
+    }
+    let chunk_size = u64::try_from(file.chunk_bytes).unwrap_or(1);
+    let total_chunks = usize::try_from(file.bytes.div_ceil(chunk_size)).map_err(|_| {
+        SiteChunkError::new(StatusCode::UNPROCESSABLE_ENTITY, "chunk count overflow")
+    })?;
+    let mut root_span = 1usize;
+    while total_chunks.div_ceil(root_span) > CHUNK_INDEX_FANOUT {
+        root_span = root_span.checked_mul(CHUNK_INDEX_FANOUT).ok_or_else(|| {
+            SiteChunkError::new(StatusCode::UNPROCESSABLE_ENTITY, "tree depth overflow")
+        })?;
+    }
+    Ok((chunk_size, total_chunks, root_span))
+}
+
+async fn read_chunk_at_index<F, Fut>(
+    file: &ChunkedSiteFile,
+    chunk_idx: usize,
+    total_chunks: usize,
+    root_span: usize,
+    disk: Option<&VerifiedObjectDiskCache>,
+    fetch_raw_asset: &F,
+) -> Result<VerifiedSiteChunk, SiteChunkError>
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Result<Option<String>, SiteChunkError>>,
+{
+    let chunk_size = u64::try_from(file.chunk_bytes).unwrap_or(1);
+    let expected_chunk_len = usize::try_from(
+        chunk_size.min(
+            file.bytes
+                .saturating_sub(u64::try_from(chunk_idx).unwrap_or(0) * chunk_size),
+        ),
+    )
+    .unwrap_or(0);
+
+    let mut object_ids = Vec::with_capacity(2);
+    let mut reference = file.index.clone();
+    let mut remaining = chunk_idx;
+    let mut entries = total_chunks;
+    let mut span = root_span;
+    loop {
+        let expected_nodes = entries.div_ceil(span);
+        object_ids.push(reference.id.clone());
+        let node_bytes = read_verified_object(&reference, disk, fetch_raw_asset).await?;
+        let text = std::str::from_utf8(&node_bytes).map_err(|_| {
+            SiteChunkError::new(StatusCode::UNPROCESSABLE_ENTITY, "chunk index is not UTF-8")
+        })?;
+        let parsed: Value = serde_json::from_str(text).map_err(|_| {
+            SiteChunkError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "chunk index is not valid JSON",
+            )
+        })?;
+        let arr = parsed.as_array().ok_or_else(|| {
+            SiteChunkError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "chunk index must be an array",
+            )
+        })?;
+        if arr.len() != expected_nodes {
+            return Err(SiteChunkError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "chunk index length mismatch",
+            ));
+        }
+        let child_idx = remaining / span;
+        let child_val = arr.get(child_idx).ok_or_else(|| {
+            SiteChunkError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "chunk index child missing",
+            )
+        })?;
+        reference = parse_chunk_object_ref(child_val).ok_or_else(|| {
+            SiteChunkError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid chunk index entry",
+            )
+        })?;
+        if span == 1 {
+            break;
+        }
+        remaining %= span;
+        entries = span.min(entries.saturating_sub(child_idx * span));
+        span /= CHUNK_INDEX_FANOUT;
+    }
+
+    object_ids.push(reference.id.clone());
+    let bytes = read_verified_object(&reference, disk, fetch_raw_asset).await?;
+    if bytes.len() != expected_chunk_len {
+        return Err(SiteChunkError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "chunk byte length mismatch",
+        ));
+    }
+
+    Ok(VerifiedSiteChunk { bytes, object_ids })
+}
+
+/// Resolves and SHA-256 verifies a single leaf chunk at `chunk_idx` from a PR #40 chunked site file.
+pub async fn read_verified_site_chunk<F, Fut>(
+    file: &ChunkedSiteFile,
+    chunk_idx: usize,
+    disk: Option<&VerifiedObjectDiskCache>,
+    fetch_raw_asset: F,
+) -> Result<VerifiedSiteChunk, SiteChunkError>
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Result<Option<String>, SiteChunkError>>,
+{
+    let (_, total_chunks, root_span) = chunk_tree_geometry(file)?;
+    if file.bytes == 0 || chunk_idx >= total_chunks {
+        return Err(SiteChunkError::new(
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            "chunk index out of bounds",
+        ));
+    }
+    read_chunk_at_index(
+        file,
+        chunk_idx,
+        total_chunks,
+        root_span,
+        disk,
+        &fetch_raw_asset,
+    )
+    .await
+}
+
 /// Resolves and verifies a byte range `[start..=end]` from a PR #40 chunked site file.
 /// Fetches only the Merkle index nodes and leaf chunks intersecting `[start, end]`, verifying
 /// canonical Base64 and SHA-256 at every level.
@@ -358,16 +499,7 @@ where
             "byte range out of bounds",
         ));
     }
-    let chunk_size = u64::try_from(file.chunk_bytes).unwrap_or(1);
-    let total_chunks = usize::try_from(file.bytes.div_ceil(chunk_size)).map_err(|_| {
-        SiteChunkError::new(StatusCode::UNPROCESSABLE_ENTITY, "chunk count overflow")
-    })?;
-    let mut root_span = 1usize;
-    while total_chunks.div_ceil(root_span) > CHUNK_INDEX_FANOUT {
-        root_span = root_span.checked_mul(CHUNK_INDEX_FANOUT).ok_or_else(|| {
-            SiteChunkError::new(StatusCode::UNPROCESSABLE_ENTITY, "tree depth overflow")
-        })?;
-    }
+    let (chunk_size, total_chunks, root_span) = chunk_tree_geometry(file)?;
 
     let first_chunk = usize::try_from(start / chunk_size).unwrap_or(0);
     let last_chunk = usize::try_from(end_inclusive / chunk_size).unwrap_or(0);
@@ -376,81 +508,25 @@ where
     let mut out = Vec::with_capacity(out_len.min(MAX_CODE_IN_OBJECT_BYTES));
 
     for chunk_idx in first_chunk..=last_chunk {
-        let expected_chunk_len = usize::try_from(
-            chunk_size.min(
-                file.bytes
-                    .saturating_sub(u64::try_from(chunk_idx).unwrap_or(0) * chunk_size),
-            ),
+        let chunk = read_chunk_at_index(
+            file,
+            chunk_idx,
+            total_chunks,
+            root_span,
+            disk,
+            &fetch_raw_asset,
         )
-        .unwrap_or(0);
-
-        let mut reference = file.index.clone();
-        let mut remaining = chunk_idx;
-        let mut entries = total_chunks;
-        let mut span = root_span;
-        loop {
-            let expected_nodes = entries.div_ceil(span);
-            let node_bytes = read_verified_object(&reference, disk, &fetch_raw_asset).await?;
-            let text = std::str::from_utf8(&node_bytes).map_err(|_| {
-                SiteChunkError::new(StatusCode::UNPROCESSABLE_ENTITY, "chunk index is not UTF-8")
-            })?;
-            let parsed: Value = serde_json::from_str(text).map_err(|_| {
-                SiteChunkError::new(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "chunk index is not valid JSON",
-                )
-            })?;
-            let arr = parsed.as_array().ok_or_else(|| {
-                SiteChunkError::new(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "chunk index must be an array",
-                )
-            })?;
-            if arr.len() != expected_nodes {
-                return Err(SiteChunkError::new(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "chunk index length mismatch",
-                ));
-            }
-            let child_idx = remaining / span;
-            let child_val = arr.get(child_idx).ok_or_else(|| {
-                SiteChunkError::new(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "chunk index child missing",
-                )
-            })?;
-            reference = parse_chunk_object_ref(child_val).ok_or_else(|| {
-                SiteChunkError::new(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "invalid chunk index entry",
-                )
-            })?;
-            if span == 1 {
-                break;
-            }
-            remaining %= span;
-            entries = span.min(entries.saturating_sub(child_idx * span));
-            span /= CHUNK_INDEX_FANOUT;
-        }
-
-        let chunk_data = read_verified_object(&reference, disk, &fetch_raw_asset).await?;
-        if chunk_data.len() != expected_chunk_len {
-            return Err(SiteChunkError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "chunk byte length mismatch",
-            ));
-        }
-
+        .await?;
         let chunk_file_start = u64::try_from(chunk_idx).unwrap_or(0) * chunk_size;
         let slice_start = usize::try_from(start.saturating_sub(chunk_file_start)).unwrap_or(0);
         let slice_end = usize::try_from(
             (end_inclusive + 1)
-                .min(chunk_file_start + u64::try_from(expected_chunk_len).unwrap_or(0))
+                .min(chunk_file_start + u64::try_from(chunk.bytes.len()).unwrap_or(0))
                 .saturating_sub(chunk_file_start),
         )
-        .unwrap_or(expected_chunk_len);
+        .unwrap_or(chunk.bytes.len());
 
-        if let Some(slice) = chunk_data.get(slice_start..slice_end) {
+        if let Some(slice) = chunk.bytes.get(slice_start..slice_end) {
             out.extend_from_slice(slice);
         }
     }

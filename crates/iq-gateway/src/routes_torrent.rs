@@ -77,24 +77,29 @@ impl TorrentResolveError {
 }
 
 fn check_sig_blocked(state: &AppState, target: &str) -> Result<(), TorrentResolveError> {
-    if let Ok(Some(blocked)) = state.cache.is_blocked(target) {
-        state
-            .metrics
-            .moderation_blocked_451_total
-            .fetch_add(1, Ordering::Relaxed);
-        state.bt_registry.remove_by_sig(target);
-        return Err(TorrentResolveError::Blocked451 {
-            target: target.to_string(),
-            reason: blocked.reason,
-        });
+    match state.cache.is_blocked(target) {
+        Ok(None) => Ok(()),
+        Ok(Some(blocked)) => {
+            state
+                .metrics
+                .moderation_blocked_451_total
+                .fetch_add(1, Ordering::Relaxed);
+            state.bt_registry.remove_by_sig(target);
+            Err(TorrentResolveError::Blocked451 {
+                target: target.to_string(),
+                reason: blocked.reason,
+            })
+        }
+        Err(err) => Err(TorrentResolveError::http(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            err.to_string(),
+        )),
     }
-    Ok(())
 }
 
 fn check_meta_blocked(state: &AppState, meta: &TorrentMeta) -> Result<(), TorrentResolveError> {
-    check_sig_blocked(state, &meta.sig)?;
-    if meta.source_sig != meta.sig {
-        check_sig_blocked(state, &meta.source_sig)?;
+    for target in meta.moderation_sigs() {
+        check_sig_blocked(state, target)?;
     }
     Ok(())
 }
@@ -177,8 +182,20 @@ async fn resolve_site_torrent(
     };
     let info = crate::routes::read_site_bytes(state, net, &file, 0, info_bytes - 1)
         .await
-        .map_err(|error| TorrentResolveError::http(error.status, error.message))?;
-    let meta = TorrentMeta::from_site_info(sig, payload.bytes, hash, info).ok_or_else(invalid)?;
+        .map_err(|error| {
+            if error.status == StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS {
+                TorrentResolveError::Blocked451 {
+                    target: file.index.id.clone(),
+                    reason: error.message,
+                }
+            } else {
+                TorrentResolveError::http(error.status, error.message)
+            }
+        })?;
+    let mut meta =
+        TorrentMeta::from_site_info(sig, payload.bytes, hash, info).ok_or_else(invalid)?;
+    meta.site_payload = Some(payload);
+    meta.site_info_index_sig = Some(file.index.id);
     let meta = Arc::new(meta);
     check_meta_blocked(state, &meta)?;
     state.bt_registry.insert(Arc::clone(&meta));

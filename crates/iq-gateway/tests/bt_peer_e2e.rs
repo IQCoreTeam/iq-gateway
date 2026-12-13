@@ -657,6 +657,8 @@ async fn bt_moderation_451_evicts_registry_and_denies_torrent_announce_lookup_an
         info_bytes,
         source: iq_gateway::torrent::TorrentSource::Media,
         media_path: None,
+        site_payload: None,
+        site_info_index_sig: None,
     });
     state.bt_registry.insert(meta);
 
@@ -895,5 +897,509 @@ async fn converted_site_preserves_nonstandard_info_and_serves_local_and_edge_pee
     assert_eq!(bad.status(), StatusCode::UNPROCESSABLE_ENTITY);
     assert!(state.bt_registry.get_by_sig(&bad_sig).is_none());
     server.abort();
+    Ok(())
+}
+
+struct SeededChunkedSiteTorrent {
+    root_sig: String,
+    payload_index_sig: String,
+    torrent_index_sig: String,
+    chunk_sigs: Vec<String>,
+    payload: Vec<u8>,
+    info_hash: [u8; 20],
+    info_hash_hex: String,
+}
+
+fn seed_chunked_site_torrent(
+    state: &AppState,
+    seed_base: u8,
+    payload: Vec<u8>,
+    piece_len: u64,
+) -> TestResult<SeededChunkedSiteTorrent> {
+    use sha2::{Digest, Sha256};
+
+    let chunk_size = 256 * 1024usize;
+    let root_sig = make_sol_sig(seed_base);
+    let payload_index_sig = make_sol_sig(seed_base.wrapping_add(1));
+    let info_chunk_sig = make_sol_sig(seed_base.wrapping_add(2));
+    let torrent_index_sig = make_sol_sig(seed_base.wrapping_add(3));
+
+    let pieces: Vec<u8> = payload
+        .chunks(usize::try_from(piece_len)?)
+        .flat_map(sha1_digest)
+        .collect();
+    let info = encode_bencoded_info_dict(payload.len() as u64, "archive.bin", piece_len, &pieces);
+    let info_hash = sha1_digest(&info);
+    let info_hash_hex = hex::encode(info_hash);
+    let sha = |data: &[u8]| hex::encode(Sha256::digest(data));
+    let store = |sig: &str, bytes: &[u8]| -> TestResult<serde_json::Value> {
+        seed_cached_asset(
+            state,
+            sig,
+            BASE64_STD.encode(bytes),
+            r#"{"filetype":"text/plain"}"#,
+        )?;
+        Ok(json!({ "id": sig, "sha256": sha(bytes) }))
+    };
+
+    let mut refs = Vec::new();
+    let mut chunk_sigs = Vec::new();
+    for (idx, chunk) in payload.chunks(chunk_size).enumerate() {
+        let csig = make_sol_sig(seed_base.wrapping_add(10 + u8::try_from(idx)?));
+        refs.push(store(&csig, chunk)?);
+        chunk_sigs.push(csig);
+    }
+    let leaves = store(&payload_index_sig, &serde_json::to_vec(&refs)?)?;
+    let info_chunk = store(&info_chunk_sig, &info)?;
+    let info_index = store(&torrent_index_sig, &serde_json::to_vec(&[info_chunk])?)?;
+
+    let manifest = json!({
+        "version": 6,
+        "name": "archive.bin",
+        "bytes": payload.len(),
+        "mime": "application/octet-stream",
+        "sha256": sha(&payload),
+        "torrent": {
+            "info_bytes": info.len(),
+            "info_hash": info_hash_hex,
+            "index": info_index,
+        },
+        "paths": {
+            "payload.bin": {
+                "chunked": {
+                    "version": 1,
+                    "bytes": payload.len(),
+                    "chunkBytes": chunk_size,
+                    "index": leaves,
+                }
+            }
+        }
+    });
+    let marker = r#"{"filename":"iqgit-blob:forever-magnet-manifest.json","filetype":"application/octet-stream"}"#;
+    seed_cached_asset(
+        state,
+        &root_sig,
+        BASE64_STD.encode(serde_json::to_vec(&manifest)?),
+        marker,
+    )?;
+
+    Ok(SeededChunkedSiteTorrent {
+        root_sig,
+        payload_index_sig,
+        torrent_index_sig,
+        chunk_sigs,
+        payload,
+        info_hash,
+        info_hash_hex,
+    })
+}
+
+async fn open_bt_peer_session(peer_addr: SocketAddr, info_hash: [u8; 20]) -> TestResult<TcpStream> {
+    let mut stream = TcpStream::connect(peer_addr).await?;
+    let mut hs = [0u8; 68];
+    hs[0..20].copy_from_slice(BT_PROTOCOL_HEADER);
+    hs[25] = 0x10;
+    hs[28..48].copy_from_slice(&info_hash);
+    hs[48..68].copy_from_slice(b"-TEST00-0123456789ab");
+    stream.write_all(&hs).await?;
+    stream.flush().await?;
+
+    let mut reply_hs = [0u8; 68];
+    stream.read_exact(&mut reply_hs).await?;
+    assert_eq!(&reply_hs[28..48], &info_hash);
+
+    // Drain BEP 10 extended handshake, Bitfield, and Unchoke.
+    let (ext_id, _) = read_bt_frame(&mut stream).await?;
+    assert_eq!(ext_id, 20);
+    let (bf_id, _) = read_bt_frame(&mut stream).await?;
+    assert_eq!(bf_id, 5);
+    let (unchoke_id, _) = read_bt_frame(&mut stream).await?;
+    assert_eq!(unchoke_id, 1);
+    Ok(stream)
+}
+
+async fn request_bt_block(
+    stream: &mut TcpStream,
+    piece_index: u32,
+    begin: u32,
+    length: u32,
+) -> TestResult<Vec<u8>> {
+    let mut req = [0u8; 12];
+    req[0..4].copy_from_slice(&piece_index.to_be_bytes());
+    req[4..8].copy_from_slice(&begin.to_be_bytes());
+    req[8..12].copy_from_slice(&length.to_be_bytes());
+    write_bt_frame(stream, 6, &req).await?;
+
+    let (msg_id, body) = read_bt_frame(stream).await?;
+    assert_eq!(msg_id, 7);
+    assert_eq!(
+        u32::from_be_bytes([body[0], body[1], body[2], body[3]]),
+        piece_index
+    );
+    assert_eq!(
+        u32::from_be_bytes([body[4], body[5], body[6], body[7]]),
+        begin
+    );
+    Ok(body[8..].to_vec())
+}
+
+#[tokio::test]
+async fn local_chunked_site_bt_peer_caches_verified_chunks_across_blocks_boundaries_and_enforces_moderation()
+-> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let admin_token = "test-admin-secret-token-cache-test";
+    let cfg = GatewayConfig {
+        cache_dir: tmp.path().join("cache"),
+        staged_chunk_dir: Some(tmp.path().join("staged")),
+        tpu: TpuConfig {
+            mode: TpuMode::Disabled,
+            ..TpuConfig::default()
+        },
+        solana_rpc_endpoints: vec!["http://127.0.0.1:9".to_string()],
+        bt_public_addr: Some("127.0.0.1:16891".to_string()),
+        admin_token: Some(admin_token.to_string()),
+        ..Default::default()
+    };
+    let state = AppState::new(cfg).await?;
+    let app = build_router(Arc::clone(&state));
+
+    // Two full 256 KiB chunks + 17 trailing bytes, with 512 KiB piece_length so piece 0
+    // spans across the exact chunk 0 -> chunk 1 boundary.
+    let chunk_size = 256 * 1024usize;
+    let mut payload = vec![0u8; 2 * chunk_size + 17];
+    for (idx, slot) in payload.iter_mut().enumerate() {
+        *slot = (idx.wrapping_mul(29) ^ (idx >> 5)) as u8;
+    }
+    let seeded = seed_chunked_site_torrent(&state, 60, payload, 512 * 1024)?;
+
+    // Warm bt_registry via /torrent/{root_sig}.torrent.
+    let warm = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/torrent/{}.torrent", seeded.root_sig))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(warm.status(), StatusCode::OK);
+
+    let peer = BtPeerServer::bind(
+        "127.0.0.1:0",
+        BtPeerBackend::Local {
+            state: Arc::clone(&state),
+            upstream: None,
+        },
+    )
+    .await?;
+    let peer_addr = peer.local_addr()?;
+    let shutdown = Arc::new(tokio::sync::Notify::new());
+    let shutdown_bg = Arc::clone(&shutdown);
+    let peer_task = tokio::spawn(async move {
+        peer.serve(shutdown_bg.notified()).await;
+    });
+
+    let mut stream = open_bt_peer_session(peer_addr, seeded.info_hash).await?;
+
+    // 1. Read first 16 KiB block of chunk 0 to populate the bounded in-memory chunk cache.
+    let block0 = request_bt_block(&mut stream, 0, 0, 16_384).await?;
+    assert_eq!(block0, seeded.payload[0..16_384]);
+
+    // 2. Purge verified-objects disk cache and SQLite Data/Site entries for chunk 0 and the
+    //    manifest. Since RPC points at unreachable 127.0.0.1:9, subsequent 16 KiB reads in
+    //    chunk 0 can ONLY succeed if served directly from the in-memory chunk cache without
+    //    re-parsing the manifest or re-reading/re-hashing from disk/upstream.
+    let verified_dir = tmp.path().join("cache").join("site-verified-objects");
+    if verified_dir.exists() {
+        for entry in std::fs::read_dir(&verified_dir)? {
+            let entry = entry?;
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    state.cache.invalidate_prefix(
+        CacheEntryType::Data,
+        &format!("solana:{}", seeded.chunk_sigs[0]),
+    );
+    state
+        .cache
+        .invalidate_prefix(CacheEntryType::Data, &format!("solana:{}", seeded.root_sig));
+    state
+        .cache
+        .invalidate_prefix(CacheEntryType::Site, &format!("solana:{}", seeded.root_sig));
+
+    // All remaining 15 * 16 KiB blocks inside chunk 0 must hit memory with exact byte parity.
+    for block_idx in 1u32..16 {
+        let begin = block_idx * 16_384;
+        let got = request_bt_block(&mut stream, 0, begin, 16_384).await?;
+        let start = usize::try_from(begin)?;
+        assert_eq!(got, seeded.payload[start..start + 16_384]);
+    }
+
+    // 3. Request a 16 KiB block spanning the chunk 0 -> chunk 1 boundary (last 8 KiB of
+    //    memory-cached chunk 0 + first 8 KiB of freshly verified chunk 1).
+    let cross_begin = u32::try_from(chunk_size - 8_192)?;
+    let cross_got = request_bt_block(&mut stream, 0, cross_begin, 16_384).await?;
+    assert_eq!(
+        cross_got,
+        seeded.payload[chunk_size - 8_192..chunk_size + 8_192]
+    );
+
+    // Purge disk/SQLite for chunk 1 too, proving chunk 1 is now hot in memory.
+    if verified_dir.exists() {
+        for entry in std::fs::read_dir(&verified_dir)? {
+            let entry = entry?;
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    state.cache.invalidate_prefix(
+        CacheEntryType::Data,
+        &format!("solana:{}", seeded.chunk_sigs[1]),
+    );
+    let c1_begin = u32::try_from(chunk_size + 16_384)?;
+    let c1_got = request_bt_block(&mut stream, 0, c1_begin, 16_384).await?;
+    assert_eq!(
+        c1_got,
+        seeded.payload[chunk_size + 16_384..chunk_size + 32_768]
+    );
+
+    // 4. Block chunk 1's leaf sig while chunk 1 is HOT in memory: next block request in
+    //    chunk 1 must fail closed (server drops connection instead of serving cached bytes).
+    let block_chunk1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/admin/block-data")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "id": seeded.chunk_sigs[1], "reason": "blocked chunk" }).to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(block_chunk1.status(), StatusCode::CREATED);
+
+    let blocked_begin = u32::try_from(chunk_size + 32_768)?;
+    assert!(
+        request_bt_block(&mut stream, 0, blocked_begin, 16_384)
+            .await
+            .is_err()
+    );
+
+    // 5. Reconnect and confirm chunk 0 still serves from cache until payload.index.id is blocked.
+    let mut stream2 = open_bt_peer_session(peer_addr, seeded.info_hash).await?;
+    let c0_again = request_bt_block(&mut stream2, 0, 0, 16_384).await?;
+    assert_eq!(c0_again, seeded.payload[0..16_384]);
+
+    let block_index = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/admin/block-data")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "id": seeded.payload_index_sig, "reason": "blocked index" })
+                        .to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(block_index.status(), StatusCode::CREATED);
+
+    assert!(
+        request_bt_block(&mut stream2, 0, 16_384, 16_384)
+            .await
+            .is_err()
+    );
+
+    shutdown.notify_waiters();
+    let _ = peer_task.await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn chunked_site_torrent_endpoint_fails_closed_451_when_payload_index_blocked_after_caching()
+-> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let admin_token = "test-admin-secret-token-site-451";
+    let cfg = GatewayConfig {
+        cache_dir: tmp.path().join("cache"),
+        staged_chunk_dir: Some(tmp.path().join("staged")),
+        tpu: TpuConfig {
+            mode: TpuMode::Disabled,
+            ..TpuConfig::default()
+        },
+        solana_rpc_endpoints: vec!["http://127.0.0.1:9".to_string()],
+        bt_public_addr: Some("127.0.0.1:16891".to_string()),
+        admin_token: Some(admin_token.to_string()),
+        ..Default::default()
+    };
+    let state = AppState::new(cfg).await?;
+    let app = build_router(Arc::clone(&state));
+
+    let payload = vec![0x42u8; 32_768];
+    let seeded = seed_chunked_site_torrent(&state, 90, payload, 16_384)?;
+
+    // 1. Warm /torrent/<root_sig>.torrent so TorrentMeta is cached in bt_registry.
+    let warm = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/torrent/{}.torrent", seeded.root_sig))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(warm.status(), StatusCode::OK);
+    let cached_meta = state
+        .bt_registry
+        .get_by_sig(&seeded.root_sig)
+        .ok_or("expected cached ChunkedSite TorrentMeta in bt_registry")?;
+
+    // 2. Block payload.index.id directly in SQLite (simulating a stale bt_registry entry
+    //    already cached in memory) and verify /torrent/<root_sig>.torrent fails closed with 451!
+    let mut admin_headers = axum::http::HeaderMap::new();
+    admin_headers.insert(
+        header::AUTHORIZATION,
+        axum::http::HeaderValue::from_str(&format!("Bearer {admin_token}"))?,
+    );
+    let admin = iq_gateway::auth::authenticate_admin_header(Some(admin_token), &admin_headers)
+        .ok_or("failed to authenticate admin")?;
+    state
+        .cache
+        .block_content(&admin, &seeded.payload_index_sig, "dmca payload index")?;
+    assert!(
+        state.bt_registry.get_by_sig(&seeded.root_sig).is_some(),
+        "entry must still be in bt_registry before request to prove cached path fails closed"
+    );
+
+    let denied = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/torrent/{}.torrent", seeded.root_sig))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(denied.status(), StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS);
+    assert_eq!(
+        denied
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert!(state.bt_registry.get_by_sig(&seeded.root_sig).is_none());
+
+    // /announce and /bt/lookup must also fail closed even if a stale entry is present.
+    state.bt_registry.insert(Arc::clone(&cached_meta));
+    let lookup_denied = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/bt/lookup/{}", seeded.info_hash_hex))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(
+        lookup_denied.status(),
+        StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
+    );
+    assert!(
+        state
+            .bt_registry
+            .get_by_info_hash(&seeded.info_hash)
+            .is_none()
+    );
+
+    let encoded_hash = percent_encode_raw_bytes(&seeded.info_hash);
+    let ann_denied = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/announce/{}?info_hash={encoded_hash}&port=6881",
+                    seeded.root_sig
+                ))
+                .body(Body::empty())?,
+        )
+        .await?;
+    let ann_bytes = ann_denied.into_body().collect().await?.to_bytes();
+    let (ann_dict, _) = decode_bencode_prefix(&ann_bytes).ok_or("invalid announce bencode")?;
+    assert!(ann_dict.dict_get_bytes(b"failure reason").is_some());
+
+    // 3. Unblock payload.index.id, re-warm bt_registry, then block via POST /admin/block-data:
+    //    bt_registry must evict immediately and /torrent must return 451.
+    state
+        .cache
+        .unblock_content(&admin, &seeded.payload_index_sig)?;
+    let rewarm = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/torrent/{}.torrent", seeded.root_sig))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(rewarm.status(), StatusCode::OK);
+    assert!(state.bt_registry.get_by_sig(&seeded.root_sig).is_some());
+
+    let admin_block = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/admin/block-data")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "id": seeded.payload_index_sig, "reason": "admin block" }).to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(admin_block.status(), StatusCode::CREATED);
+    assert!(state.bt_registry.get_by_sig(&seeded.root_sig).is_none());
+
+    let denied_again = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/torrent/{}.torrent", seeded.root_sig))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(
+        denied_again.status(),
+        StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
+    );
+
+    // 4. Blocking torrent.index.id while cached in bt_registry must also return 451.
+    state
+        .cache
+        .unblock_content(&admin, &seeded.payload_index_sig)?;
+    let rewarm2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/torrent/{}.torrent", seeded.root_sig))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(rewarm2.status(), StatusCode::OK);
+    state
+        .cache
+        .block_content(&admin, &seeded.torrent_index_sig, "blocked info index")?;
+    let info_denied = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/torrent/{}.torrent", seeded.root_sig))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(
+        info_denied.status(),
+        StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
+    );
+    assert!(state.bt_registry.get_by_sig(&seeded.root_sig).is_none());
+
     Ok(())
 }

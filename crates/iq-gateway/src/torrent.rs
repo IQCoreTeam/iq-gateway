@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::chain::decode_asset_bytes_with_metadata;
 use crate::config::is_valid_solana_signature;
 use crate::site::normalize_host_header;
+use crate::site_chunked::ChunkedSiteFile;
 
 /// Secondary web seed gateway (`gateway.iqlabs.dev`) enforces a 100 MiB media cap.
 /// Omit it from `url-list` for larger files so clients do not receive HTTP 413 responses.
@@ -727,9 +728,30 @@ pub struct TorrentMeta {
     pub info_bytes: Vec<u8>,
     pub source: TorrentSource,
     pub media_path: Option<PathBuf>,
+    pub site_payload: Option<ChunkedSiteFile>,
+    pub site_info_index_sig: Option<String>,
 }
 
 impl TorrentMeta {
+    /// Returns every distinct signature governed by moderation for this torrent
+    /// (manifest sig, media source sig, and any chunked-site payload/info index sigs).
+    pub fn moderation_sigs(&self) -> impl Iterator<Item = &str> {
+        let source_sig = (self.source_sig != self.sig).then_some(self.source_sig.as_str());
+        let payload_index_sig = self
+            .site_payload
+            .as_ref()
+            .map(|p| p.index.id.as_str())
+            .filter(|s| *s != self.sig && Some(*s) != source_sig);
+        let info_index_sig = self
+            .site_info_index_sig
+            .as_deref()
+            .filter(|s| *s != self.sig && Some(*s) != source_sig && Some(*s) != payload_index_sig);
+        std::iter::once(self.sig.as_str())
+            .chain(source_sig)
+            .chain(payload_index_sig)
+            .chain(info_index_sig)
+    }
+
     pub fn from_verified_v7(sig: &str, verified: VerifiedTorrentManifest) -> Option<Self> {
         let decoded_hash = hex::decode(&verified.info_hash).ok()?;
         let info_hash: [u8; 20] = decoded_hash.try_into().ok()?;
@@ -744,6 +766,8 @@ impl TorrentMeta {
             info_bytes: verified.info_bytes,
             source: TorrentSource::Media,
             media_path: None,
+            site_payload: None,
+            site_info_index_sig: None,
         })
     }
 
@@ -797,6 +821,8 @@ impl TorrentMeta {
             info_hash_hex,
             info_bytes,
             media_path: None,
+            site_payload: None,
+            site_info_index_sig: None,
         })
     }
 
@@ -887,6 +913,8 @@ impl BtLookupResponse {
             info_bytes,
             source: self.source,
             media_path: None,
+            site_payload: None,
+            site_info_index_sig: None,
         })
     }
 }
@@ -965,6 +993,8 @@ pub fn build_torrent_meta_from_file(
         info_bytes,
         source: TorrentSource::Media,
         media_path: Some(path.to_path_buf()),
+        site_payload: None,
+        site_info_index_sig: None,
     })
 }
 
@@ -1044,7 +1074,7 @@ impl BtRegistry {
         let matching_hashes: Vec<[u8; 20]> = guard
             .by_hash
             .iter()
-            .filter(|(_, meta)| meta.sig == target || meta.source_sig == target)
+            .filter(|(_, meta)| meta.moderation_sigs().any(|s| s == target))
             .map(|(hash, _)| *hash)
             .collect();
         if matching_hashes.is_empty() {
@@ -1610,6 +1640,8 @@ mod tests {
                 info_bytes: b"d6:lengthi1024ee".to_vec(),
                 source: TorrentSource::Media,
                 media_path: None,
+                site_payload: None,
+                site_info_index_sig: None,
             });
             reg.insert(meta);
         }
