@@ -10,6 +10,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -39,8 +40,9 @@ use crate::site::{
     sandbox_subdomain_label, sha256_etag, sniff_image_mime, verify_sha256,
 };
 use crate::site_chunked::{
-    SiteChunkError, SitePolicy, SpaFallbackRule, VerifiedObjectDiskCache,
-    apply_site_policy_headers, parse_site_policy, read_chunked_site_range, verified_objects_dir,
+    ChunkedSiteFile, MAX_CODE_IN_OBJECT_BYTES, SiteChunkError, SitePolicy, SpaFallbackRule,
+    VerifiedObjectDiskCache, apply_site_policy_headers, decode_code_in_object, parse_site_policy,
+    read_chunked_site_range, verified_objects_dir,
 };
 use crate::sse::SseHub;
 use crate::torrent::{BtPublicAddrResolver, BtRegistry, TorrentMeta};
@@ -112,10 +114,13 @@ impl AppState {
         )
         .await
         .map_err(std::io::Error::other)?;
-        let verified_objects = Arc::new(VerifiedObjectDiskCache::new(
-            verified_objects_dir(&config.cache_dir),
-            config.site_chunk_cache_bytes,
-        ));
+        let verified_objects = Arc::new(
+            VerifiedObjectDiskCache::new(
+                verified_objects_dir(&config.cache_dir),
+                config.site_chunk_cache_bytes,
+            )
+            .with_moderation(Arc::clone(&cache)),
+        );
         let blockzilla_backfill = Arc::new(BlockzillaBackfillManager::new(
             config.blockzilla_archive_url.clone(),
         ));
@@ -293,6 +298,11 @@ async fn cors_preserving_site_policy(req: Request, next: Next) -> Response {
         return res;
     }
     let mut res = next.run(req).await;
+    if res.headers().contains_key(header::CONTENT_RANGE) {
+        res.headers_mut()
+            .entry(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+            .or_insert(HeaderValue::from_static("Content-Range"));
+    }
     let has_site_cors_policy = res
         .headers()
         .get(header::VARY)
@@ -1190,7 +1200,7 @@ async fn site_path_handler(
 }
 
 pub(crate) async fn serve_site_request(
-    state: &AppState,
+    state: &Arc<AppState>,
     method: &Method,
     headers: &HeaderMap,
     sig: &str,
@@ -1368,6 +1378,7 @@ pub(crate) async fn serve_site_request(
     if let Some(ref chunked) = target_entry.chunked {
         return serve_chunked_site_file(
             state,
+            sig,
             method,
             headers,
             net,
@@ -1617,97 +1628,20 @@ async fn load_site_policy(
     parse_site_policy(&raw)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn serve_chunked_site_file(
+pub(crate) async fn read_site_bytes(
     state: &AppState,
-    method: &Method,
-    headers: &HeaderMap,
     net: NetworkMode,
-    chunked: &crate::site_chunked::ChunkedSiteFile,
-    serve_path: &str,
-    site_policy: Option<&SitePolicy>,
-    request_origin: Option<&str>,
-) -> Response {
-    let total_len = usize::try_from(chunked.bytes).unwrap_or(usize::MAX);
-    let range_header = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
-    let parsed_range = parse_http_range(range_header, total_len);
-    if parsed_range == ParsedRange::Unsatisfiable {
-        let mut res = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
-        insert_header(
-            res.headers_mut(),
-            "content-range",
-            &format!("bytes */{}", chunked.bytes),
-        );
-        insert_header(res.headers_mut(), "cache-control", "no-store");
-        insert_header(
-            res.headers_mut(),
-            "cross-origin-resource-policy",
-            "cross-origin",
-        );
-        return res;
+    file: &ChunkedSiteFile,
+    start: u64,
+    end: u64,
+) -> Result<Vec<u8>, SiteChunkError> {
+    if end.saturating_sub(start) >= 4 * 1024 * 1024 {
+        return Err(SiteChunkError::new(
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            "buffered site read exceeds 4 MiB",
+        ));
     }
-
-    let mime = mime_type_for_path(serve_path);
-    let is_svg = mime == "image/svg+xml";
-    if *method == Method::HEAD {
-        let mut res = StatusCode::OK.into_response();
-        insert_header(res.headers_mut(), "content-type", mime);
-        insert_header(
-            res.headers_mut(),
-            "content-length",
-            &chunked.bytes.to_string(),
-        );
-        insert_header(res.headers_mut(), "accept-ranges", "bytes");
-        insert_header(res.headers_mut(), "x-content-type-options", "nosniff");
-        insert_header(
-            res.headers_mut(),
-            "cross-origin-resource-policy",
-            "cross-origin",
-        );
-        insert_header(res.headers_mut(), "x-iq-verified", "true");
-        insert_header(res.headers_mut(), "x-iq-resolved-id", &chunked.index.id);
-        insert_header(
-            res.headers_mut(),
-            "cache-control",
-            "public, max-age=31536000, immutable",
-        );
-        if let Some(policy) = site_policy {
-            apply_site_policy_headers(res.headers_mut(), policy, request_origin, is_svg);
-        }
-        return res;
-    }
-
-    let (start_u64, end_u64, is_partial) = match parsed_range {
-        ParsedRange::Valid { start, end } => (
-            u64::try_from(start).unwrap_or(0),
-            u64::try_from(end).unwrap_or(0),
-            true,
-        ),
-        ParsedRange::None => (0, chunked.bytes.saturating_sub(1), false),
-        ParsedRange::Unsatisfiable => {
-            let mut res = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
-            insert_header(
-                res.headers_mut(),
-                "content-range",
-                &format!("bytes */{}", chunked.bytes),
-            );
-            insert_header(res.headers_mut(), "cache-control", "no-store");
-            insert_header(
-                res.headers_mut(),
-                "cross-origin-resource-policy",
-                "cross-origin",
-            );
-            return res;
-        }
-    };
-
     let fetch_raw = |obj_id: String| async move {
-        if let Ok(Some(blocked)) = state.cache.is_blocked(&obj_id) {
-            return Err(SiteChunkError::new(
-                StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
-                blocked.reason,
-            ));
-        }
         match load_asset_read_through(state, net, &obj_id, false).await {
             Ok(ReadOutcome::Found(asset)) => Ok(Some(asset.data)),
             Ok(ReadOutcome::PermanentMiss) => Ok(None),
@@ -1725,42 +1659,122 @@ async fn serve_chunked_site_file(
         }
     };
 
-    let payload = match read_chunked_site_range(
-        chunked,
-        start_u64,
-        end_u64,
-        Some(state.verified_objects.as_ref()),
-        fetch_raw,
-    )
-    .await
-    {
-        Ok(bytes) => bytes,
-        Err(err) if err.status == StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS => {
-            return blocked_451_response(&chunked.index.id, &err.message);
-        }
-        Err(err) => return json_error(err.status, err.message),
-    };
+    read_chunked_site_range(file, start, end, Some(&state.verified_objects), fetch_raw).await
+}
 
-    let digest = rfc9530_sha256_digest(&payload);
-    let status = if is_partial {
-        StatusCode::PARTIAL_CONTENT
-    } else {
-        StatusCode::OK
+fn site_window_end(file: &ChunkedSiteFile, start: u64, end: u64) -> u64 {
+    let size = file.chunk_bytes as u64;
+    end.min(start.saturating_add(size - 1 - start % size))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_chunked_site_file(
+    state: &Arc<AppState>,
+    manifest_id: &str,
+    method: &Method,
+    headers: &HeaderMap,
+    net: NetworkMode,
+    chunked: &ChunkedSiteFile,
+    serve_path: &str,
+    site_policy: Option<&SitePolicy>,
+    request_origin: Option<&str>,
+) -> Response {
+    if chunked.bytes == 0 || !(1..=MAX_CODE_IN_OBJECT_BYTES).contains(&chunked.chunk_bytes) {
+        return json_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid chunked site descriptor",
+        );
+    }
+    let total_len = usize::try_from(chunked.bytes).unwrap_or(usize::MAX);
+    let range_header = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let mime = mime_type_for_path(serve_path);
+    let is_svg = mime == "image/svg+xml";
+    let error_response = |mut res: Response| {
+        if let Some(policy) = site_policy {
+            apply_site_policy_headers(res.headers_mut(), policy, request_origin, is_svg);
+        }
+        insert_header(res.headers_mut(), "cache-control", "no-store");
+        insert_header(
+            res.headers_mut(),
+            "cross-origin-resource-policy",
+            "cross-origin",
+        );
+        res
     };
-    let byte_len = payload.len();
-    let mut res = (status, payload).into_response();
+    let (start, end, is_partial) = match parse_http_range(range_header, total_len) {
+        ParsedRange::Unsatisfiable => {
+            let mut res = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            insert_header(
+                res.headers_mut(),
+                "content-range",
+                &format!("bytes */{}", chunked.bytes),
+            );
+            return error_response(res);
+        }
+        ParsedRange::Valid { start, end } if *method != Method::HEAD => {
+            (start as u64, end as u64, true)
+        }
+        _ => (0, chunked.bytes.saturating_sub(1), false),
+    };
+    let byte_len = end - start + 1;
+    let mut res = if *method == Method::HEAD {
+        StatusCode::OK.into_response()
+    } else {
+        let first_end = if byte_len <= MAX_CODE_IN_OBJECT_BYTES as u64 {
+            end
+        } else {
+            site_window_end(chunked, start, end)
+        };
+        let first = match read_site_bytes(state, net, chunked, start, first_end).await {
+            Ok(bytes) => bytes,
+            Err(err) if err.status == StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS => {
+                return error_response(blocked_451_response(&chunked.index.id, &err.message));
+            }
+            Err(err) => return error_response(json_error(err.status, err.message)),
+        };
+        if first_end == end {
+            let digest = rfc9530_sha256_digest(&first);
+            let mut res = first.into_response();
+            insert_header(res.headers_mut(), "content-digest", &digest);
+            if !is_partial {
+                insert_header(res.headers_mut(), "repr-digest", &digest);
+            }
+            res
+        } else {
+            let tail = stream::try_unfold(
+                (
+                    Arc::clone(state),
+                    manifest_id.to_owned(),
+                    chunked.clone(),
+                    first_end + 1,
+                ),
+                move |(state, manifest_id, file, offset)| async move {
+                    if offset > end {
+                        return Ok::<_, std::io::Error>(None);
+                    }
+                    if !matches!(state.cache.is_blocked(&manifest_id), Ok(None)) {
+                        return Err(std::io::Error::other("site manifest no longer available"));
+                    }
+                    let last = site_window_end(&file, offset, end);
+                    let bytes = read_site_bytes(&state, net, &file, offset, last)
+                        .await
+                        .map_err(|err| std::io::Error::other(err.message))?;
+                    Ok(Some((bytes, (state, manifest_id, file, last + 1))))
+                },
+            );
+            Body::from_stream(stream::once(async move { Ok(first) }).chain(tail)).into_response()
+        }
+    };
     insert_header(res.headers_mut(), "content-type", mime);
     insert_header(res.headers_mut(), "content-length", &byte_len.to_string());
     insert_header(res.headers_mut(), "accept-ranges", "bytes");
-    insert_header(res.headers_mut(), "content-digest", &digest);
     if is_partial {
+        *res.status_mut() = StatusCode::PARTIAL_CONTENT;
         insert_header(
             res.headers_mut(),
             "content-range",
-            &format!("bytes {start_u64}-{end_u64}/{}", chunked.bytes),
+            &format!("bytes {start}-{end}/{}", chunked.bytes),
         );
-    } else {
-        insert_header(res.headers_mut(), "repr-digest", &digest);
     }
     insert_header(res.headers_mut(), "x-content-type-options", "nosniff");
     insert_header(
@@ -1781,7 +1795,25 @@ async fn serve_chunked_site_file(
     res
 }
 
-async fn load_site_manifest(
+fn legacy_magnet_manifest(asset: &ChainAsset) -> Option<Value> {
+    let metadata: Value = serde_json::from_str(&asset.metadata).ok()?;
+    match (
+        metadata.get("filename")?.as_str()?,
+        metadata.get("filetype")?.as_str()?,
+    ) {
+        ("forever-magnet-manifest.json", "text/plain")
+        | (
+            "forever-magnet-web-seed.json" | "forever-magnet-torrent-site.json",
+            "application/json",
+        ) => {
+            let raw = decode_code_in_object(&asset.data).ok()?;
+            serde_json::from_slice(&raw).ok()
+        }
+        _ => None,
+    }
+}
+
+pub(crate) async fn load_site_manifest(
     state: &AppState,
     net: NetworkMode,
     sig: &str,
@@ -1815,12 +1847,15 @@ async fn load_site_manifest(
 
     let bytes = decode_asset_bytes_with_metadata(&asset.data, Some(&asset.metadata))
         .map_err(|msg| (StatusCode::UNPROCESSABLE_ENTITY, msg.to_string()))?;
-    let raw_json: Value = serde_json::from_slice(&bytes).map_err(|_| {
-        (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "manifest is not valid JSON".to_string(),
-        )
-    })?;
+    let raw_json: Value = serde_json::from_slice(&bytes)
+        .ok()
+        .or_else(|| legacy_magnet_manifest(&asset))
+        .ok_or_else(|| {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "manifest is not valid JSON".to_string(),
+            )
+        })?;
     let manifest =
         parse_manifest(&raw_json).map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
 

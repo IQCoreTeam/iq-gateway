@@ -14,8 +14,8 @@ use crate::config::NetworkMode;
 use crate::routes::AppState;
 use crate::routes_media::load_media_read_through;
 use crate::torrent::{
-    BtLookupResponse, BtRegistry, TorrentMeta, bencode_bytes, bencode_i64, bencode_u64,
-    decode_bencode_prefix,
+    BtLookupResponse, BtRegistry, TorrentMeta, TorrentSource, bencode_bytes, bencode_i64,
+    bencode_u64, decode_bencode_prefix,
 };
 
 pub const BT_MAX_CONCURRENT_PEERS: usize = 256;
@@ -104,7 +104,7 @@ impl EdgeUpstream {
         let remaining_in_file = meta.length.checked_sub(offset)?;
         let fetch_len = remaining_in_file.min(BT_EDGE_READAHEAD_BYTES.max(length as u64));
         let end_inclusive = offset.checked_add(fetch_len)?.checked_sub(1)?;
-        let url = format!("{}/media/{}", self.base_url, meta.source_sig);
+        let url = format!("{}{}", self.base_url, meta.source.path(&meta.source_sig));
         let range_header = format!("bytes={offset}-{end_inclusive}");
         let mut resp = self
             .client
@@ -116,6 +116,18 @@ impl EdgeUpstream {
 
         if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
             return None;
+        }
+        if meta.source == TorrentSource::ChunkedSite {
+            let expected = format!("bytes {offset}-{end_inclusive}/{}", meta.length);
+            if resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)?
+                .to_str()
+                .ok()?
+                != expected
+            {
+                return None;
+            }
         }
         let max_bytes = usize::try_from(fetch_len).ok()?;
         if let Some(cl) = resp.content_length()
@@ -135,7 +147,9 @@ impl EdgeUpstream {
             }
             buf.extend_from_slice(&chunk);
         }
-        if buf.len() < length {
+        if buf.len() < length
+            || (meta.source == TorrentSource::ChunkedSite && buf.len() != max_bytes)
+        {
             return None;
         }
         let out = buf[..length].to_vec();
@@ -222,6 +236,25 @@ async fn read_local_block(
     if is_meta_blocked(state, meta) {
         *open_file = None;
         return None;
+    }
+    if meta.source == TorrentSource::ChunkedSite {
+        let net = NetworkMode::Solana;
+        let site = crate::routes::load_site_manifest(state, net, &meta.source_sig)
+            .await
+            .ok()?;
+        let payload = site.files.get("payload.bin")?.chunked.as_ref()?;
+        let end = offset
+            .checked_add(u64::try_from(length).ok()?)?
+            .checked_sub(1)?;
+        if payload.bytes != meta.length
+            || end >= meta.length
+            || state.cache.is_blocked(&payload.index.id).ok()?.is_some()
+        {
+            return None;
+        }
+        return crate::routes::read_site_bytes(state, net, payload, offset, end)
+            .await
+            .ok();
     }
     if open_file.is_none() {
         let net = if meta.source_sig.starts_with("0x") || meta.source_sig.starts_with("0X") {

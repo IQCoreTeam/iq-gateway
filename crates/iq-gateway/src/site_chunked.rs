@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use base64::Engine;
@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::cache::CacheStore;
 use crate::config::is_valid_solana_signature;
 use crate::site::{is_safe_site_path, is_sha256_hex};
 
@@ -120,6 +121,7 @@ pub struct VerifiedObjectDiskCache {
     max_bytes: u64,
     max_entries: usize,
     inner: Mutex<VerifiedDiskState>,
+    moderation: Option<Arc<CacheStore>>,
 }
 
 #[derive(Default)]
@@ -138,7 +140,13 @@ impl VerifiedObjectDiskCache {
             max_bytes,
             max_entries,
             inner: Mutex::new(VerifiedDiskState::default()),
+            moderation: None,
         }
+    }
+
+    pub(crate) fn with_moderation(mut self, cache: Arc<CacheStore>) -> Self {
+        self.moderation = Some(cache);
+        self
     }
 
     pub fn enabled(&self) -> bool {
@@ -157,6 +165,11 @@ impl VerifiedObjectDiskCache {
 
     pub fn get(&self, id: &str, expected_sha256: &str) -> Option<Vec<u8>> {
         if self.max_bytes == 0 || !is_sha256_hex(expected_sha256) {
+            return None;
+        }
+        if let Some(cache) = &self.moderation
+            && !matches!(cache.is_blocked(id), Ok(None))
+        {
             return None;
         }
         let name = object_file_name(id, expected_sha256);
@@ -333,6 +346,12 @@ where
     F: Fn(String) -> Fut,
     Fut: Future<Output = Result<Option<String>, SiteChunkError>>,
 {
+    if !(1..=MAX_CODE_IN_OBJECT_BYTES).contains(&file.chunk_bytes) {
+        return Err(SiteChunkError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid chunk size",
+        ));
+    }
     if start > end_inclusive || end_inclusive >= file.bytes {
         return Err(SiteChunkError::new(
             StatusCode::RANGE_NOT_SATISFIABLE,
@@ -354,7 +373,7 @@ where
     let last_chunk = usize::try_from(end_inclusive / chunk_size).unwrap_or(0);
     let out_len = usize::try_from(end_inclusive - start + 1)
         .map_err(|_| SiteChunkError::new(StatusCode::RANGE_NOT_SATISFIABLE, "range too large"))?;
-    let mut out = Vec::with_capacity(out_len);
+    let mut out = Vec::with_capacity(out_len.min(MAX_CODE_IN_OBJECT_BYTES));
 
     for chunk_idx in first_chunk..=last_chunk {
         let expected_chunk_len = usize::try_from(

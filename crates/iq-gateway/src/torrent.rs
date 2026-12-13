@@ -693,7 +693,28 @@ pub fn derive_universal_torrent_filename(
     }
 }
 
-/// Resolved BitTorrent metadata for any IQ inscription (Forever Magnet v7 manifest or raw media).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TorrentSource {
+    #[default]
+    Media,
+    ChunkedSite,
+}
+
+impl TorrentSource {
+    fn is_media(&self) -> bool {
+        *self == Self::Media
+    }
+
+    pub fn path(self, sig: &str) -> String {
+        match self {
+            Self::Media => format!("/media/{sig}"),
+            Self::ChunkedSite => format!("/site/{sig}/payload.bin"),
+        }
+    }
+}
+
+/// Resolved metadata retains the exact original bencoded info dictionary.
 #[derive(Debug, Clone)]
 pub struct TorrentMeta {
     pub sig: String,
@@ -704,7 +725,7 @@ pub struct TorrentMeta {
     pub info_hash: [u8; 20],
     pub info_hash_hex: String,
     pub info_bytes: Vec<u8>,
-    pub is_v7_manifest: bool,
+    pub source: TorrentSource,
     pub media_path: Option<PathBuf>,
 }
 
@@ -721,13 +742,67 @@ impl TorrentMeta {
             info_hash,
             info_hash_hex: verified.info_hash,
             info_bytes: verified.info_bytes,
-            is_v7_manifest: true,
+            source: TorrentSource::Media,
+            media_path: None,
+        })
+    }
+
+    pub(crate) fn from_site_info(
+        sig: &str,
+        length: u64,
+        expected_hash: &str,
+        info_bytes: Vec<u8>,
+    ) -> Option<Self> {
+        let info_hash = sha1_digest(&info_bytes);
+        let info_hash_hex = hex::encode(info_hash);
+        if info_hash_hex != expected_hash || !is_valid_solana_signature(sig) || length == 0 {
+            return None;
+        }
+        let (value, rest) = decode_bencode_prefix(&info_bytes)?;
+        let dict = value.as_dict()?;
+        if !rest.is_empty()
+            || dict.contains_key(b"files".as_slice())
+            || dict.contains_key(b"meta version".as_slice())
+            || dict
+                .get(b"private".as_slice())
+                .is_some_and(|p| p.as_int() != Some(0))
+            || u64::try_from(value.dict_get_int(b"length")?).ok()? != length
+        {
+            return None;
+        }
+        let name = std::str::from_utf8(value.dict_get_bytes(b"name")?).ok()?;
+        let valid_name = |s: &str| is_valid_torrent_filename(s) && !s.contains(':');
+        if !valid_name(name) {
+            return None;
+        }
+        if let Some(alias) = dict.get(b"name.utf-8".as_slice())
+            && !valid_name(std::str::from_utf8(alias.as_bytes()?).ok()?)
+        {
+            return None;
+        }
+        let piece_length = u32::try_from(value.dict_get_int(b"piece length")?).ok()?;
+        let piece_length = u64::from(std::num::NonZeroU32::new(piece_length)?.get());
+        let pieces = length.div_ceil(piece_length).checked_mul(20)?;
+        if usize::try_from(pieces).ok()? != value.dict_get_bytes(b"pieces")?.len() {
+            return None;
+        }
+        Some(Self {
+            sig: sig.to_owned(),
+            source_sig: sig.to_owned(),
+            source: TorrentSource::ChunkedSite,
+            name: name.to_owned(),
+            length,
+            piece_length,
+            info_hash,
+            info_hash_hex,
+            info_bytes,
             media_path: None,
         })
     }
 
     pub fn to_lookup_response(&self) -> BtLookupResponse {
         BtLookupResponse {
+            source: self.source,
             sig: self.sig.clone(),
             source_sig: self.source_sig.clone(),
             name: self.name.clone(),
@@ -742,6 +817,8 @@ impl TorrentMeta {
 /// JSON payload for `GET /bt/lookup/{info_hash_hex}` (used by zero-disk edge BitTorrent peers).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BtLookupResponse {
+    #[serde(default, skip_serializing_if = "TorrentSource::is_media")]
+    pub source: TorrentSource,
     pub sig: String,
     #[serde(rename = "sourceSig")]
     pub source_sig: String,
@@ -763,6 +840,9 @@ impl BtLookupResponse {
         if !is_valid_solana_signature(&self.source_sig) {
             return None;
         }
+        if self.source == TorrentSource::ChunkedSite && self.sig != self.source_sig {
+            return None;
+        }
         let info_bytes = BASE64_STD.decode(self.info_bytes_base64.as_bytes()).ok()?;
         let actual_hash = sha1_digest(&info_bytes);
         if &actual_hash != expected_info_hash {
@@ -771,6 +851,12 @@ impl BtLookupResponse {
         let actual_hex = hex::encode(actual_hash);
         if !self.info_hash.eq_ignore_ascii_case(&actual_hex) {
             return None;
+        }
+        if self.source == TorrentSource::ChunkedSite {
+            let meta =
+                TorrentMeta::from_site_info(&self.sig, self.length, &actual_hex, info_bytes)?;
+            return (meta.piece_length == self.piece_length && meta.name == self.name)
+                .then_some(meta);
         }
         if self.length == 0 || self.piece_length == 0 {
             return None;
@@ -799,7 +885,7 @@ impl BtLookupResponse {
             info_hash: actual_hash,
             info_hash_hex: actual_hex,
             info_bytes,
-            is_v7_manifest: false,
+            source: self.source,
             media_path: None,
         })
     }
@@ -877,7 +963,7 @@ pub fn build_torrent_meta_from_file(
         info_hash,
         info_hash_hex,
         info_bytes,
-        is_v7_manifest: false,
+        source: TorrentSource::Media,
         media_path: Some(path.to_path_buf()),
     })
 }
@@ -1222,7 +1308,9 @@ fn decode_bencode_depth(input: &[u8], depth: usize) -> Option<(BencodeValue, &[u
                     return None;
                 };
                 let (val, after_val) = decode_bencode_depth(after_key, depth + 1)?;
-                map.insert(key, val);
+                if map.insert(key, val).is_some() {
+                    return None;
+                }
                 rest = after_val;
             }
             if rest.first() != Some(&b'e') {
@@ -1520,7 +1608,7 @@ mod tests {
                 info_hash: hash,
                 info_hash_hex: hex::encode(hash),
                 info_bytes: b"d6:lengthi1024ee".to_vec(),
-                is_v7_manifest: false,
+                source: TorrentSource::Media,
                 media_path: None,
             });
             reg.insert(meta);

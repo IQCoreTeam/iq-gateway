@@ -18,8 +18,9 @@ use crate::routes::{
     resolve_validated_tx_network,
 };
 use crate::routes_media::{load_media_read_through, try_parse_disk_record_patch_manifest};
+use crate::site_chunked::{ChunkedSiteFile, parse_chunk_object_ref, parse_chunked_site_file};
 use crate::torrent::{
-    TorrentError, TorrentMeta, build_torrent_meta_from_file, build_web_seed_urls,
+    TorrentError, TorrentMeta, TorrentSource, build_torrent_meta_from_file, build_web_seed_urls,
     decode_manifest_json_bytes, derive_universal_torrent_filename,
     encode_bep19_torrent_with_announce, encode_tracker_announce_response, encode_tracker_failure,
     looks_like_forever_magnet_manifest, parse_and_verify_v7_manifest, parse_announce_info_hash,
@@ -131,6 +132,59 @@ async fn build_universal_meta_from_disk_record(
     Ok(Arc::new(built))
 }
 
+async fn resolve_site_torrent(
+    state: &Arc<AppState>,
+    net: NetworkMode,
+    sig: &str,
+    root: &Value,
+) -> Result<Arc<TorrentMeta>, TorrentResolveError> {
+    const BLOCK_BYTES: usize = 256 * 1024;
+    const MAX_INFO_BYTES: u64 = 4 * 1024 * 1024;
+    let invalid = || {
+        TorrentResolveError::http(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid chunked archive torrent metadata",
+        )
+    };
+    let payload = root
+        .pointer("/paths/payload.bin/chunked")
+        .and_then(parse_chunked_site_file)
+        .ok_or_else(invalid)?;
+    if net != NetworkMode::Solana
+        || payload.chunk_bytes != BLOCK_BYTES
+        || root["bytes"].as_u64() != Some(payload.bytes)
+        || root.pointer("/paths/payload.bin/id").is_some()
+        || !root["sha256"]
+            .as_str()
+            .is_some_and(crate::site::is_sha256_hex)
+    {
+        return Err(invalid());
+    }
+    let torrent = &root["torrent"];
+    let info_bytes = torrent["info_bytes"]
+        .as_u64()
+        .filter(|n| (1..=MAX_INFO_BYTES).contains(n))
+        .ok_or_else(invalid)?;
+    let hash = torrent["info_hash"].as_str().ok_or_else(invalid)?;
+    let index = parse_chunk_object_ref(&torrent["index"]).ok_or_else(invalid)?;
+    check_sig_blocked(state, &payload.index.id)?;
+    check_sig_blocked(state, &index.id)?;
+    let file = ChunkedSiteFile {
+        version: 1,
+        bytes: info_bytes,
+        chunk_bytes: BLOCK_BYTES,
+        index,
+    };
+    let info = crate::routes::read_site_bytes(state, net, &file, 0, info_bytes - 1)
+        .await
+        .map_err(|error| TorrentResolveError::http(error.status, error.message))?;
+    let meta = TorrentMeta::from_site_info(sig, payload.bytes, hash, info).ok_or_else(invalid)?;
+    let meta = Arc::new(meta);
+    check_meta_blocked(state, &meta)?;
+    state.bt_registry.insert(Arc::clone(&meta));
+    Ok(meta)
+}
+
 async fn resolve_torrent_meta_from_asset(
     state: &Arc<AppState>,
     net: NetworkMode,
@@ -139,6 +193,11 @@ async fn resolve_torrent_meta_from_asset(
 ) -> Result<Arc<TorrentMeta>, TorrentResolveError> {
     let json_bytes_res = decode_manifest_json_bytes(&asset.data, Some(&asset.metadata));
     if let Ok(ref json_bytes) = json_bytes_res {
+        if let Ok(root) = serde_json::from_slice::<Value>(json_bytes)
+            && root["version"].as_u64() == Some(6)
+        {
+            return resolve_site_torrent(state, net, sig, &root).await;
+        }
         match parse_and_verify_v7_manifest(json_bytes) {
             Ok(verified) => {
                 let Some(meta) = TorrentMeta::from_verified_v7(sig, verified) else {
@@ -558,12 +617,19 @@ pub(crate) async fn torrent_handler(
             .get("x-forwarded-proto")
             .and_then(|v| v.to_str().ok()),
     );
-    let web_seeds = build_web_seed_urls(
-        &primary_origin,
-        &normalized_host,
-        &meta.source_sig,
-        meta.length,
-    );
+    let web_seeds = match meta.source {
+        TorrentSource::Media => build_web_seed_urls(
+            &primary_origin,
+            &normalized_host,
+            &meta.source_sig,
+            meta.length,
+        ),
+        TorrentSource::ChunkedSite => vec![format!(
+            "{}{}",
+            primary_origin,
+            meta.source.path(&meta.source_sig)
+        )],
+    };
     let announce_url = state
         .bt_public_addr_resolver
         .as_ref()

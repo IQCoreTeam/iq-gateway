@@ -87,11 +87,15 @@ async fn read_body_bytes(res: axum::response::Response) -> Vec<u8> {
 }
 
 async fn seed_cached_solana_asset(state: &AppState, sig: &str, data: &str) {
+    seed_asset_with_metadata(state, sig, data, "");
+}
+
+fn seed_asset_with_metadata(state: &AppState, sig: &str, data: &str, metadata: &str) {
     let asset = ChainAsset {
         id: sig.to_string(),
         chain: "solana".to_string(),
         data: data.to_string(),
-        metadata: String::new(),
+        metadata: metadata.to_string(),
         signer: None,
         block_time: Some(1_700_000_000),
         slot: Some(400_000_000),
@@ -101,6 +105,24 @@ async fn seed_cached_solana_asset(state: &AppState, sig: &str, data: &str) {
         .cache
         .write_unless_denied(CacheEntryType::Data, sig, &format!("solana:{sig}"), &blob)
         .unwrap();
+}
+
+async fn block_site_object(app: &Router, id: &str) {
+    let blocked = app
+        .clone()
+        .oneshot(
+            Request::post("/admin/block-data")
+                .header(
+                    header::AUTHORIZATION,
+                    "Bearer test-admin-secret-token-123456",
+                )
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"id":id}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), StatusCode::CREATED);
 }
 
 #[tokio::test]
@@ -252,6 +274,14 @@ async fn chunked_site_streaming_range_head_tamper_and_policy() {
             .unwrap(),
         "bytes 12-34/38"
     );
+    assert_eq!(
+        res.headers()[header::ACCESS_CONTROL_EXPOSE_HEADERS],
+        "Content-Range"
+    );
+    assert_eq!(
+        res.headers()["content-digest"],
+        iq_gateway::site::rfc9530_sha256_digest(&full[12..=34])
+    );
     let body = read_body_bytes(res).await;
     assert_eq!(body, full[12..=34]);
 
@@ -268,6 +298,12 @@ async fn chunked_site_streaming_range_head_tamper_and_policy() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(res.headers()[header::CONTENT_RANGE], "bytes */38");
+    assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+    assert!(
+        !res.headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+    );
 
     // 4. Full GET returns exact assembled bytes & persists verified objects on disk
     let res = app
@@ -281,6 +317,14 @@ async fn chunked_site_streaming_range_head_tamper_and_policy() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers()["content-digest"],
+        iq_gateway::site::rfc9530_sha256_digest(&full)
+    );
+    assert_eq!(
+        res.headers()["repr-digest"],
+        res.headers()["content-digest"]
+    );
     let body = read_body_bytes(res).await;
     assert_eq!(body, full);
     let (entries, bytes, _) = state.verified_objects.stats();
@@ -314,6 +358,288 @@ async fn chunked_site_streaming_range_head_tamper_and_policy() {
     );
     let html = String::from_utf8(read_body_bytes(res).await).unwrap();
     assert!(html.contains("SPA"));
+
+    block_site_object(&app, &sig_c1).await;
+    let denied = app
+        .oneshot(
+            Request::get(format!("/site/{sig_manifest}/downloads/archive.bin"))
+                .header(header::RANGE, "bytes=16-18")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS);
+    assert_eq!(denied.headers()[header::CACHE_CONTROL], "no-store");
+}
+
+#[tokio::test]
+async fn chunked_site_streams_v6_payload_and_large_ranges_and_rejects_tamper() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new(GatewayConfig {
+        cache_dir: dir.path().to_path_buf(),
+        admin_token: Some("test-admin-secret-token-123456".to_string()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let app = build_router(Arc::clone(&state));
+    let block = vec![0x63; 256 * 1024];
+    let tail = b"verified tail";
+    let size = block.len() * 16 + tail.len();
+    let first = fake_sig(41);
+    let last = fake_sig(42);
+    let bad = fake_sig(43);
+    seed_cached_solana_asset(&state, &first, &BASE64_STD.encode(&block)).await;
+    seed_cached_solana_asset(&state, &last, &BASE64_STD.encode(tail)).await;
+    seed_cached_solana_asset(&state, &bad, &BASE64_STD.encode(b"modified tail")).await;
+    let mut refs = vec![json!({"id": first, "sha256": hex::encode(Sha256::digest(&block))}); 16];
+    refs.push(json!({"id": last, "sha256": hex::encode(Sha256::digest(tail))}));
+    let make_index = |index, refs: &[Value]| {
+        let bytes = serde_json::to_vec(refs).unwrap();
+        let index_id = fake_sig(index);
+        seed_asset_with_metadata(&state, &index_id, &BASE64_STD.encode(&bytes), "");
+        json!({ "id": index_id, "sha256": hex::encode(Sha256::digest(bytes)) })
+    };
+    let make_site = |id, length: u64, index: Value| {
+        let root = json!({
+            "version": 6, "bytes": length,
+            "paths": { "payload.bin": { "chunked": {
+                "version": 1, "bytes": length, "chunkBytes": block.len(), "index": index
+            }}}
+        });
+        let sig = fake_sig(id);
+        seed_asset_with_metadata(
+            &state,
+            &sig,
+            &BASE64_STD.encode(root.to_string()),
+            r#"{"filename":"iqgit-blob:forever-magnet-manifest.json","filetype":"application/octet-stream"}"#,
+        );
+        format!("/site/{sig}/payload.bin")
+    };
+    let url = make_site(44, size as u64, make_index(45, &refs));
+    let res = app
+        .clone()
+        .oneshot(Request::head(&url).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()[header::CONTENT_LENGTH], size.to_string());
+    assert!(read_body_bytes(res).await.is_empty());
+    assert_eq!(state.verified_objects.stats().0, 0);
+
+    let res = app
+        .clone()
+        .oneshot(Request::get(&url).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()[header::CONTENT_LENGTH], size.to_string());
+    assert!(!res.headers().contains_key("content-digest"));
+    assert!(!res.headers().contains_key("repr-digest"));
+    assert_eq!(state.verified_objects.stats().0, 2);
+    let mut body = res.into_body();
+    for _ in 0..16 {
+        let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(frame.as_ref(), block);
+    }
+    assert_eq!(
+        body.frame()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap()
+            .as_ref(),
+        tail
+    );
+    assert!(body.frame().await.is_none());
+    assert_eq!(state.verified_objects.stats().0, 3);
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::get(&url)
+                .header(header::RANGE, format!("bytes=7-{}", size - 3))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        res.headers()[header::CONTENT_LENGTH],
+        (size - 9).to_string()
+    );
+    assert_eq!(
+        res.headers()[header::CONTENT_RANGE],
+        format!("bytes 7-{}/{size}", size - 3)
+    );
+    assert_eq!(
+        res.headers()[header::ACCESS_CONTROL_EXPOSE_HEADERS],
+        "Content-Range"
+    );
+    let payload = read_body_bytes(res).await;
+    assert_eq!(payload.len(), size - 9);
+    assert!(payload[..16 * block.len() - 7].iter().all(|b| *b == 0x63));
+    assert_eq!(&payload[16 * block.len() - 7..], &tail[..tail.len() - 2]);
+
+    let page = make_index(61, &vec![refs[0].clone(); 128]);
+    let group = make_index(62, &vec![page; 128]);
+    let final_page = make_index(63, &refs[16..]);
+    let final_group = make_index(64, &[final_page]);
+    let root = make_index(65, &[group, final_group]);
+    let boundary = 128 * 128 * block.len() as u64;
+    let length = boundary + tail.len() as u64;
+    let large_url = make_site(66, length, root);
+    let res = app
+        .clone()
+        .oneshot(
+            Request::get(&large_url)
+                .header(header::RANGE, format!("bytes={}-", boundary - 5))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        res.headers()[header::CONTENT_RANGE],
+        format!("bytes {}-{}/{length}", boundary - 5, length - 1)
+    );
+    assert_eq!(
+        read_body_bytes(res).await,
+        [block[..5].as_ref(), tail].concat()
+    );
+
+    let res = app
+        .clone()
+        .oneshot(Request::get(&url).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let mut body = res.into_body();
+    assert!(body.frame().await.unwrap().is_ok());
+    block_site_object(&app, &fake_sig(44)).await;
+    assert!(body.frame().await.unwrap().is_err());
+
+    refs.last_mut().unwrap()["id"] = json!(bad);
+    let url = make_site(46, size as u64, make_index(47, &refs));
+    let res = app
+        .clone()
+        .oneshot(
+            Request::get(&url)
+                .header(header::RANGE, "bytes=-8")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+    let res = app
+        .oneshot(
+            Request::get(&url)
+                .header(header::RANGE, format!("bytes={}-", 14 * block.len()))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
+    let mut body = res.into_body();
+    for _ in 0..2 {
+        assert_eq!(
+            body.frame()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap()
+                .as_ref(),
+            block
+        );
+    }
+    assert!(body.frame().await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn legacy_magnet_site_roots_require_recognized_metadata_and_verified_payloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::new(GatewayConfig {
+        cache_dir: dir.path().to_path_buf(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let app = build_router(Arc::clone(&state));
+    let sig = fake_sig(50);
+    let bytes = b"legacy data";
+    seed_asset_with_metadata(
+        &state,
+        &sig,
+        &BASE64_STD.encode(bytes),
+        r#"{"filename":"iqgit-blob:payload.bin","filetype":"application/octet-stream"}"#,
+    );
+    for (id, filename, filetype, status) in [
+        (
+            51,
+            "forever-magnet-manifest.json",
+            "text/plain",
+            StatusCode::OK,
+        ),
+        (
+            52,
+            "forever-magnet-web-seed.json",
+            "application/json",
+            StatusCode::OK,
+        ),
+        (
+            53,
+            "forever-magnet-torrent-site.json",
+            "application/json",
+            StatusCode::OK,
+        ),
+        (
+            54,
+            "other.json",
+            "application/json",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            55,
+            "forever-magnet-manifest.json",
+            "application/json",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let manifest = fake_sig(id);
+        let path = if id == 53 {
+            format!("{sig}.torrent")
+        } else {
+            "payload.bin".to_string()
+        };
+        let root = json!({ &path: {"txId": sig, "hash": hex::encode(Sha256::digest(bytes))} });
+        let metadata = json!({"filename":filename,"filetype":filetype,"method":0});
+        seed_asset_with_metadata(
+            &state,
+            &manifest,
+            &BASE64_STD.encode(root.to_string()),
+            &metadata.to_string(),
+        );
+        let res = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/site/{manifest}/{path}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), status);
+        if status == StatusCode::OK {
+            assert_eq!(read_body_bytes(res).await, bytes);
+        }
+    }
 }
 
 #[tokio::test]

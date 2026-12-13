@@ -655,7 +655,7 @@ async fn bt_moderation_451_evicts_registry_and_denies_torrent_announce_lookup_an
         info_hash,
         info_hash_hex: info_hash_hex.clone(),
         info_bytes,
-        is_v7_manifest: true,
+        source: iq_gateway::torrent::TorrentSource::Media,
         media_path: None,
     });
     state.bt_registry.insert(meta);
@@ -712,6 +712,7 @@ async fn edge_mode_bt_peer_fails_closed_when_upstream_returns_200_instead_of_206
         encode_bencoded_info_dict(payload.len() as u64, "bad200.bin", piece_len, &pieces);
     let info_hash = sha1_digest(&info_bytes);
     let lookup_resp = BtLookupResponse {
+        source: iq_gateway::torrent::TorrentSource::Media,
         sig: media_sig.clone(),
         source_sig: media_sig.clone(),
         name: "bad200.bin".to_string(),
@@ -768,5 +769,131 @@ async fn edge_mode_bt_peer_fails_closed_when_upstream_returns_200_instead_of_206
     http_shutdown.notify_waiters();
     let _ = edge_task.await;
     let _ = http_task.await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn converted_site_preserves_nonstandard_info_and_serves_local_and_edge_peers() -> TestResult {
+    use sha2::{Digest, Sha256};
+    let (_tmp, state) = make_test_state(Some("127.0.0.1:16891".to_owned())).await?;
+    let root_sig = make_sol_sig(27);
+    let info_sig = make_sol_sig(28);
+    let chunk = 256 * 1024;
+    let mut payload = vec![0x54; 2 * chunk + 1];
+    payload[chunk] = 0x31;
+    payload[2 * chunk] = 0xe2;
+    let pieces: Vec<u8> = payload.chunks(65536).flat_map(sha1_digest).collect();
+    let mut info = encode_bencoded_info_dict(payload.len() as u64, "song.bin", 65536, &pieces);
+    info.pop();
+    info.extend_from_slice(b"6:source5:radioe");
+    let hash = sha1_digest(&info);
+    let sha = |data: &[u8]| hex::encode(Sha256::digest(data));
+    let store = |sig: &str, b: &[u8]| -> TestResult<serde_json::Value> {
+        seed_cached_asset(
+            &state,
+            sig,
+            BASE64_STD.encode(b),
+            r#"{"filetype":"text/plain"}"#,
+        )?;
+        Ok(json!({"id":sig,"sha256":sha(b)}))
+    };
+    let mut refs = Vec::new();
+    for (i, data) in payload.chunks(chunk).enumerate() {
+        refs.push(store(&make_sol_sig(30 + u8::try_from(i)?), data)?);
+    }
+    let leaves = store(&make_sol_sig(33), &serde_json::to_vec(&refs)?)?;
+    let metadata = store(&info_sig, &info)?;
+    let info_index = store(&make_sol_sig(34), &serde_json::to_vec(&[metadata])?)?;
+    let mut manifest = json!({
+        "version":6,"name":"song.bin","bytes":payload.len(),"mime":"application/octet-stream","sha256":sha(&payload),
+        "torrent":{"info_bytes":info.len(),"info_hash":hex::encode(hash),"index":info_index},
+        "paths":{"payload.bin":{"chunked":{"version":1,"bytes":payload.len(),"chunkBytes":chunk,"index":leaves}}}
+    });
+    let marker = r#"{"filename":"iqgit-blob:forever-magnet-manifest.json","filetype":"application/octet-stream"}"#;
+    seed_cached_asset(
+        &state,
+        &root_sig,
+        BASE64_STD.encode(serde_json::to_vec(&manifest)?),
+        marker,
+    )?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    let router = build_router(Arc::clone(&state));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let client = reqwest::Client::new();
+    let announce = format!("{origin}/announce/{root_sig}");
+    let tracker = client
+        .get(format!(
+            "{announce}?info_hash={}",
+            percent_encode_raw_bytes(&hash)
+        ))
+        .send()
+        .await?
+        .bytes()
+        .await?;
+    assert_eq!(
+        decode_bencode_prefix(&tracker)
+            .ok_or("bad tracker")?
+            .0
+            .dict_get_int(b"complete"),
+        Some(1)
+    );
+    let torrent = client
+        .get(format!("{origin}/torrent/{root_sig}.torrent"))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(torrent.headers()["x-iq-infohash"], hex::encode(hash));
+    let bytes = torrent.bytes().await?;
+    let web_seed = format!("{origin}/site/{root_sig}/payload.bin");
+    assert_eq!(
+        bytes.as_ref(),
+        iq_gateway::torrent::encode_bep19_torrent_with_announce(
+            &info,
+            std::slice::from_ref(&web_seed),
+            Some(&announce)
+        )
+    );
+    for backend in [
+        BtPeerBackend::Local {
+            state: Arc::clone(&state),
+            upstream: None,
+        },
+        BtPeerBackend::Edge(EdgeUpstream::new(origin.clone())?),
+    ] {
+        let peer = BtPeerServer::bind("127.0.0.1:0", backend).await?;
+        let addr = peer.local_addr()?;
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let join = tokio::spawn(async move {
+            peer.serve(async {
+                let _ = stopped.await;
+            })
+            .await;
+        });
+        let (actual_info, actual) = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            download_over_bt_tcp(addr, hash),
+        )
+        .await??;
+        assert_eq!(actual_info, info);
+        assert_eq!(actual, payload);
+        let _ = stop.send(());
+        join.await?;
+    }
+    let bad_sig = make_sol_sig(38);
+    manifest["torrent"]["info_hash"] = json!("0".repeat(40));
+    seed_cached_asset(
+        &state,
+        &bad_sig,
+        BASE64_STD.encode(serde_json::to_vec(&manifest)?),
+        marker,
+    )?;
+    let bad = client
+        .get(format!("{origin}/torrent/{bad_sig}.torrent"))
+        .send()
+        .await?;
+    assert_eq!(bad.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(state.bt_registry.get_by_sig(&bad_sig).is_none());
+    server.abort();
     Ok(())
 }

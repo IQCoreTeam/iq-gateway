@@ -392,6 +392,7 @@ async fn bt_lookup_into_verified_meta_rejects_mismatched_fields_and_invalid_sour
     let info_b64 = BASE64_STD.encode(&info_bytes);
 
     let valid = BtLookupResponse {
+        source: iq_gateway::torrent::TorrentSource::Media,
         sig: source_sig.clone(),
         source_sig: source_sig.clone(),
         name: "hello.txt".to_string(),
