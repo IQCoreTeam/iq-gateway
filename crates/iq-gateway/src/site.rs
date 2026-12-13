@@ -283,6 +283,13 @@ pub fn is_safe_site_path(path: &str) -> bool {
     true
 }
 
+pub fn has_file_extension(rel_path: &str) -> bool {
+    let Some(last_segment) = rel_path.split('/').rfind(|seg| !seg.is_empty()) else {
+        return false;
+    };
+    last_segment.contains('.') && !last_segment.starts_with('.') && !last_segment.ends_with('.')
+}
+
 pub fn mime_type_for_path(path: &str) -> &'static str {
     let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
@@ -537,7 +544,45 @@ pub fn escape_html(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::mime_type_for_path;
+    use super::{has_file_extension, mime_type_for_path};
+
+    #[test]
+    fn has_file_extension_distinguishes_files_from_spa_routes() {
+        for file_path in [
+            "robots.txt",
+            "/robots.txt",
+            "robots.txt/",
+            "favicon.ico",
+            "sitemap.xml",
+            "assets/missing.js",
+            "missing.png",
+            "archive.tar.gz",
+            "_site.json",
+        ] {
+            assert!(
+                has_file_extension(file_path),
+                "expected true for {file_path}"
+            );
+        }
+
+        for route_path in [
+            "",
+            "/",
+            "chat/123",
+            "/chat/demo",
+            "settings",
+            "about/",
+            "v1.0/chat",
+            ".hidden",
+            "dir/.env",
+            "trailing.",
+        ] {
+            assert!(
+                !has_file_extension(route_path),
+                "expected false for {route_path}"
+            );
+        }
+    }
 
     #[test]
     fn markdown_serves_inline_as_text_plain_utf8() {

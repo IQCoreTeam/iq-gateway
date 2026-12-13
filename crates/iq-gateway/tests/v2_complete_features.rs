@@ -3414,3 +3414,315 @@ async fn site_corp_and_opt_in_cross_origin_isolation_headers() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn site_missing_file_extension_returns_404_while_preserving_spa_and_assets() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = GatewayConfig {
+        cache_dir: dir.path().to_path_buf(),
+        ..Default::default()
+    };
+    let state = AppState::new(cfg).await.unwrap();
+
+    let html = "<!doctype html><html><body>Weights SPA</body></html>";
+    let custom_html = "<!doctype html><html><body>Custom Fallback</body></html>";
+    // Minimal valid 8-byte PNG header + payload.
+    let png_bytes: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+
+    let sig_html = fake_sig(210);
+    let sig_custom = fake_sig(211);
+    let sig_png = fake_sig(212);
+    let sig_pol_coi = fake_sig(213);
+    let sig_pol_bool = fake_sig(214);
+    let sig_pol_target = fake_sig(215);
+    let sig_manifest_v1 = fake_sig(216);
+    let sig_manifest_bool = fake_sig(217);
+    let sig_manifest_target = fake_sig(218);
+    let sig_manifest_v2_fb = fake_sig(219);
+
+    seed_cached_solana_asset(&state, &sig_html, html).await;
+    seed_cached_solana_asset(&state, &sig_custom, custom_html).await;
+    seed_cached_solana_asset(
+        &state,
+        &sig_png,
+        &format!("data:image/png;base64,{}", BASE64_STD.encode(&png_bytes)),
+    )
+    .await;
+    seed_cached_solana_asset(
+        &state,
+        &sig_pol_coi,
+        r#"{"crossOriginIsolation":"require-corp"}"#,
+    )
+    .await;
+    seed_cached_solana_asset(&state, &sig_pol_bool, r#"{"spaFallback":true}"#).await;
+    seed_cached_solana_asset(&state, &sig_pol_target, r#"{"spaFallback":"custom.html"}"#).await;
+
+    // 1. Manifest v1 (host-routed weights.sol.site style with _site.json COI + og-card.png)
+    seed_cached_solana_asset(
+        &state,
+        &sig_manifest_v1,
+        &json!({
+            "index": { "path": "index.html" },
+            "paths": {
+                "index.html": { "id": sig_html, "sha256": hex::encode(Sha256::digest(html.as_bytes())) },
+                "_site.json": { "id": sig_pol_coi },
+                "og-card.png": { "id": sig_png, "sha256": hex::encode(Sha256::digest(&png_bytes)) }
+            }
+        })
+        .to_string(),
+    )
+    .await;
+
+    // 2. Manifest v2 with _site.json spaFallback: true
+    seed_cached_solana_asset(
+        &state,
+        &sig_manifest_bool,
+        &json!({
+            "version": 2,
+            "index": { "path": "index.html" },
+            "paths": {
+                "index.html": { "id": sig_html },
+                "_site.json": { "id": sig_pol_bool }
+            }
+        })
+        .to_string(),
+    )
+    .await;
+
+    // 3. Manifest v2 with explicit _site.json SpaFallbackRule::TargetPath("custom.html")
+    seed_cached_solana_asset(
+        &state,
+        &sig_manifest_target,
+        &json!({
+            "version": 2,
+            "index": { "path": "index.html" },
+            "paths": {
+                "index.html": { "id": sig_html },
+                "custom.html": { "id": sig_custom },
+                "_site.json": { "id": sig_pol_target }
+            }
+        })
+        .to_string(),
+    )
+    .await;
+
+    // 4. Manifest v2 with manifest.fallback
+    seed_cached_solana_asset(
+        &state,
+        &sig_manifest_v2_fb,
+        &json!({
+            "version": 2,
+            "index": { "path": "index.html" },
+            "paths": {
+                "index.html": { "id": sig_html }
+            },
+            "fallback": { "id": sig_html, "path": "index.html" }
+        })
+        .to_string(),
+    )
+    .await;
+
+    state
+        .cache
+        .write_unless_denied(
+            CacheEntryType::Sns,
+            "weights",
+            "solana:sns:txt:weights",
+            sig_manifest_v1.as_bytes(),
+        )
+        .unwrap();
+
+    let app = build_router(Arc::clone(&state));
+
+    // Missing file-extension paths return 404 Not Found with cache-control: no-store
+    for missing_file in [
+        "/robots.txt",
+        "/favicon.ico",
+        "/sitemap.xml",
+        "/assets/missing.js",
+        "/missing.png",
+    ] {
+        for method in ["GET", "HEAD"] {
+            let res_host = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(missing_file)
+                        .header(header::HOST, "weights.sol.site")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                res_host.status(),
+                StatusCode::NOT_FOUND,
+                "host {method} {missing_file} should be 404"
+            );
+            assert_eq!(
+                res_host.headers().get(header::CACHE_CONTROL).unwrap(),
+                "no-store"
+            );
+        }
+
+        let res_site = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/site/{sig_manifest_v1}{missing_file}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_site.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            res_site.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+    }
+
+    // Missing extensionless SPA routes still fall back to index.html (200 text/html)
+    for spa_route in ["/chat/123", "/settings", "/about", "/v1.0/chat"] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(spa_route)
+                    .header(header::HOST, "weights.sol.site")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::OK,
+            "SPA route {spa_route} should return 200"
+        );
+        assert_eq!(
+            res.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(res.headers().get("x-iq-fallback").unwrap(), "true");
+        assert_eq!(read_body_bytes(res).await, html.as_bytes());
+    }
+
+    // Existing file asset /og-card.png serves 200 image/png on both GET and HEAD
+    let res_og_get = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/og-card.png")
+                .header(header::HOST, "weights.sol.site")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_og_get.status(), StatusCode::OK);
+    assert_eq!(
+        res_og_get.headers().get(header::CONTENT_TYPE).unwrap(),
+        "image/png"
+    );
+    assert!(res_og_get.headers().get("x-iq-fallback").is_none());
+    assert_eq!(read_body_bytes(res_og_get).await, png_bytes);
+
+    let res_og_head = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("HEAD")
+                .uri("/og-card.png")
+                .header(header::HOST, "weights.sol.site")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_og_head.status(), StatusCode::OK);
+    assert_eq!(
+        res_og_head.headers().get(header::CONTENT_TYPE).unwrap(),
+        "image/png"
+    );
+    assert_eq!(
+        res_og_head.headers().get(header::CONTENT_LENGTH).unwrap(),
+        &png_bytes.len().to_string()
+    );
+
+    // _site.json spaFallback: true returns 404 for /robots.txt and 200 for /chat/123
+    let res_bool_404 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/site/{sig_manifest_bool}/robots.txt"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_bool_404.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        res_bool_404.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+
+    let res_bool_spa = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/site/{sig_manifest_bool}/chat/123"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_bool_spa.status(), StatusCode::OK);
+    assert_eq!(res_bool_spa.headers().get("x-iq-fallback").unwrap(), "true");
+
+    // Explicit _site.json SpaFallbackRule::TargetPath is preserved
+    let res_target = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/site/{sig_manifest_target}/missing.txt"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_target.status(), StatusCode::OK);
+    assert_eq!(res_target.headers().get("x-iq-fallback").unwrap(), "true");
+    assert_eq!(read_body_bytes(res_target).await, custom_html.as_bytes());
+
+    // Manifest v2 fallback returns 404 for missing file-extension paths and 200 for SPA routes
+    let res_v2_404 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/site/{sig_manifest_v2_fb}/robots.txt"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_v2_404.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        res_v2_404.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+
+    let res_v2_spa = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/site/{sig_manifest_v2_fb}/chat/123"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_v2_spa.status(), StatusCode::OK);
+    assert_eq!(res_v2_spa.headers().get("x-iq-fallback").unwrap(), "true");
+    assert_eq!(read_body_bytes(res_v2_spa).await, html.as_bytes());
+}

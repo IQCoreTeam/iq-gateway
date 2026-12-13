@@ -33,10 +33,10 @@ use crate::metrics::{GatewayMetrics, server_timing_middleware};
 pub use crate::routes_sns::{extract_request_sns_host_label, extract_sns_host_label};
 use crate::routes_torrent::TorrentResolveError;
 use crate::site::{
-    ParsedRange, SiteManifest, classify_content_kind, escape_html, is_safe_site_path,
-    is_sha256_hex, is_svg_payload, is_well_known_path, mime_type_for_path, normalize_host_header,
-    parse_http_range, parse_manifest, rfc9530_sha256_digest, sandbox_subdomain_label, sha256_etag,
-    sniff_image_mime, verify_sha256,
+    ParsedRange, SiteManifest, classify_content_kind, escape_html, has_file_extension,
+    is_safe_site_path, is_sha256_hex, is_svg_payload, is_well_known_path, mime_type_for_path,
+    normalize_host_header, parse_http_range, parse_manifest, rfc9530_sha256_digest,
+    sandbox_subdomain_label, sha256_etag, sniff_image_mime, verify_sha256,
 };
 use crate::site_chunked::{
     SiteChunkError, SitePolicy, SpaFallbackRule, VerifiedObjectDiskCache,
@@ -1286,6 +1286,7 @@ pub(crate) async fn serve_site_request(
     } else {
         trimmed_path
     };
+    let is_file_extension_path = has_file_extension(trimmed_path);
 
     let (target_entry, serve_path, direct_found, used_fallback) =
         if let Some(entry) = manifest.files.get(lookup_path) {
@@ -1301,7 +1302,9 @@ pub(crate) async fn serve_site_request(
                     return res;
                 }
                 SpaFallbackRule::Enabled(true) => {
-                    if let Some(idx_entry) = manifest.files.get(&manifest.index_path) {
+                    if !is_file_extension_path
+                        && let Some(idx_entry) = manifest.files.get(&manifest.index_path)
+                    {
                         (idx_entry.clone(), manifest.index_path.clone(), false, true)
                     } else {
                         let mut res = json_error(StatusCode::NOT_FOUND, "site file not found");
@@ -1321,13 +1324,14 @@ pub(crate) async fn serve_site_request(
                     }
                 }
             }
-        } else if let Some(ref fb) = manifest.fallback {
+        } else if !is_file_extension_path && let Some(ref fb) = manifest.fallback {
             let fb_path = manifest
                 .fallback_path
                 .clone()
                 .unwrap_or_else(|| manifest.index_path.clone());
             (fb.clone(), fb_path, false, true)
-        } else if manifest.version == 1
+        } else if !is_file_extension_path
+            && manifest.version == 1
             && let Some(idx_entry) = manifest.files.get(&manifest.index_path)
         {
             (idx_entry.clone(), manifest.index_path.clone(), false, true)
