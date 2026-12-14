@@ -158,6 +158,24 @@ export async function readAsset(txSig: string) {
   };
 }
 
+// The encoded length an inscription declares in its own transaction, read
+// before any of its chunks. Rebuilding a file means decoding every chunk in
+// one stretch of this single thread, so a caller with a size limit asks this
+// first instead of assembling hundreds of megabytes only to refuse them.
+// null when the transaction does not say (a table row, an inline write).
+const CHUNK_CHARS = { v1: 3600, legacy: 850 }; // the SDK's chunk sizes per transaction version
+export async function declaredEncodedSize(txSig: string): Promise<number | null> {
+  try {
+    const [{ metadata }, tx] = await Promise.all([
+      iqlabs.reader.readInventoryMetadata(txSig),
+      solConnection.getTransaction(txSig, { maxSupportedTransactionVersion: 1 }),
+    ]);
+    const chunks = Number(JSON.parse(metadata).total_chunks);
+    if (!Number.isFinite(chunks) || !tx) return null;
+    return chunks * ((tx.version as unknown) === 1 ? CHUNK_CHARS.v1 : CHUNK_CHARS.legacy);
+  } catch { return null; }
+}
+
 export async function listUserAssets(userPubkey: string, limit = 20, before?: string) {
   return withRetry(() => iqlabs.reader.fetchInventoryTransactions(new PublicKey(userPubkey), limit, before));
 }

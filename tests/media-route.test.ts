@@ -111,6 +111,36 @@ test("media that fails the checks is not kept on disk", async () => {
   const f = fixture("solana", { body: "data:text/html;base64,AQIDBA==" });
   expect((await f.app.request(`/media/${f.id}`)).status).toBe(415);
   await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(await getDiskCache("media", f.id)).toBeNull();
+  // the refusal itself is remembered, so the file is not rebuilt per request
   expect((await f.app.request(`/media/${f.id}`)).status).toBe(415);
-  expect(f.reads()).toBe(2);
+  expect(f.reads()).toBe(1);
+});
+
+test("a file that declares itself over the limit is refused before any chunk is read, every time", async () => {
+  const f = fixture("solana", {body: "data:video/mp4;base64,AQIDBA=="});
+  let asked = 0;
+  const app = new Hono();
+  app.use("*", async (c, next) => {
+    c.set("chain", {kind: "solana", network: "solana", readSingleRow: async () => { throw new Error("must not assemble"); },
+      declaredEncodedSize: async () => { asked++; return 300 * 1024 * 1024; }});
+    await next();
+  });
+  app.route("/media", mediaRouter);
+  for (let i = 0; i < 3; i++) expect((await app.request(`/media/${f.id}`, {headers: {Range: "bytes=0-3"}})).status).toBe(413);
+  expect(asked).toBe(1); // the refusal is remembered: later visitors cost nothing
+});
+
+test("a file within the limit by its own account is assembled as before", async () => {
+  const f = fixture("solana", {body: "data:video/mp4;base64,AQIDBA=="});
+  const app = new Hono();
+  let reads = 0;
+  app.use("*", async (c, next) => {
+    c.set("chain", {kind: "solana", network: "solana", readSingleRow: async () => { reads++; return {body: "data:video/mp4;base64,AQIDBA=="}; },
+      declaredEncodedSize: async () => 4096});
+    await next();
+  });
+  app.route("/media", mediaRouter);
+  expect((await app.request(`/media/${f.id}`)).status).toBe(200);
+  expect(reads).toBe(1);
 });
