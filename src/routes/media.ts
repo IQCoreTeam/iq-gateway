@@ -1,5 +1,6 @@
 import { Hono } from "hono";
-import { MemoryCache, TTL, deduped, getDiskCache, setDiskCache } from "../cache";
+import { open } from "node:fs/promises";
+import { MemoryCache, TTL, deduped, diskCachePath, setDiskCache } from "../cache";
 import type { ChainWrapper } from "../chain/wrappers";
 import { isSolanaId, isTxHash } from "../utils";
 import { parseRange } from "./site";
@@ -10,15 +11,70 @@ const MEDIA_TYPES = new Set([
   "audio/mpeg", "audio/mp3", "audio/wav", "audio/x-wav", "audio/ogg",
   "audio/mp4", "audio/aac", "audio/flac", "video/mp4", "video/webm", "video/ogg",
 ]);
-// 100 MiB of media. A row carries it as base64, four characters to three bytes.
-export const MAX_ENCODED_BYTES = Math.ceil(100 * 1024 * 1024 / 3) * 4;
-const TOO_LARGE = { error: "media exceeds the 100 MiB limit", status: 413 } as const;
-export const mediaCache = new MemoryCache<{ mime: string; bytes: Buffer }>(16);
-const inflight = new Map<string, Promise<Record<string, unknown> | null>>();
+// Code In filename parameters are ignored, never reflected in headers.
+const HEAD = /^data:([^;,]+)(?:;name=(?:[A-Za-z0-9_.!~*'()-]|%[0-9A-Fa-f]{2})*)?;base64,/;
+
+// A stored media file is its data URL as written on chain. Base64 maps every
+// three bytes to four characters at fixed positions, so any byte range is read
+// straight from the file: `offset` is where the base64 starts, `size` the
+// decoded length. No file is ever loaded whole to answer a request.
+type Stored = { path: string; mime: string; offset: number; size: number };
+export const mediaCache = new MemoryCache<Stored>(2000);
 // What an inscription can never be served as. The answer does not change, and
-// reaching it can mean rebuilding the whole file, so it is kept: a page that
-// embeds such a file must not make every visitor pay for the rebuild again.
-const refused = new MemoryCache<{ error: string; status: 413 | 415 | 422 }>(2000);
+// reaching it means rebuilding the file, so it is kept: a page that embeds
+// such a file must not make every visitor pay for the rebuild again.
+const refused = new MemoryCache<string>(2000);
+const inflight = new Map<string, Promise<Stored | { error: string; status: 404 | 415 | 502 }>>();
+
+// Rebuilding a large file reads thousands of transactions and decodes each.
+// Large rebuilds wait their turn here, one at a time, so they never pile up;
+// small ones do not queue and so are always served first.
+export const LARGE_ENCODED_BYTES = 8 * 1024 * 1024;
+let largeTail: Promise<unknown> = Promise.resolve();
+export function oneLargeAtATime<T>(work: () => Promise<T>): Promise<T> {
+  const run = largeTail.then(work, work);
+  largeTail = run.catch(() => {});
+  return run;
+}
+
+// Read the stored file's own header and length. null if it is not a data URL
+// of an allowed media type.
+async function describe(path: string): Promise<Stored | null> {
+  const file = await open(path, "r");
+  try {
+    const { size: length } = await file.stat();
+    const head = Buffer.alloc(Math.min(length, 1024));
+    await file.read(head, 0, head.length, 0);
+    const match = HEAD.exec(head.toString("latin1"));
+    if (!match || !MEDIA_TYPES.has(match[1].toLowerCase())) return null;
+    const chars = length - match[0].length;
+    const tail = Buffer.alloc(Math.min(chars, 2));
+    await file.read(tail, 0, tail.length, length - tail.length);
+    const padding = tail.toString("latin1").split("=").length - 1;
+    if (chars <= 0 || chars % 4) return null;
+    return { path, mime: match[1].toLowerCase(), offset: match[0].length, size: chars / 4 * 3 - padding };
+  } finally { await file.close(); }
+}
+
+// Decoded bytes [start, end] of a stored file, read in pieces of at most 3 MB.
+function bytesOf(stored: Stored, start: number, end: number): ReadableStream<Uint8Array> {
+  const PIECE = 3 * 1024 * 1024; // a multiple of three: pieces align to base64 groups
+  let at = start - (start % 3);
+  let file: Awaited<ReturnType<typeof open>> | null = null;
+  return new ReadableStream({
+    async pull(controller) {
+      file ??= await open(stored.path, "r");
+      const until = Math.min(at + PIECE, end + 1);
+      const chars = Buffer.alloc(Math.ceil((until - at) / 3) * 4);
+      await file.read(chars, 0, chars.length, stored.offset + at / 3 * 4);
+      const piece = Buffer.from(chars.toString("latin1"), "base64");
+      controller.enqueue(new Uint8Array(piece.subarray(Math.max(start - at, 0), until - at)));
+      at = until;
+      if (at > end) { await file.close(); file = null; controller.close(); }
+    },
+    async cancel() { await file?.close(); },
+  });
+}
 
 export const mediaRouter = new Hono<{ Variables: { chain: Pick<ChainWrapper, "kind" | "network" | "readSingleRow"> & { declaredEncodedSize?: (id: string) => Promise<number | null> } } }>();
 
@@ -29,36 +85,45 @@ mediaRouter.get("/:id", async (c) => {
     return c.json({ error: "invalid transaction ID" }, 400);
   }
   const key = `${chain.network}:media:${id}`;
-  let media = mediaCache.get(key);
-  const no = !media && refused.get(key);
-  if (no) return c.json({ error: no.error }, no.status);
-  const refuse = (error: string, status: 413 | 415 | 422) => { refused.set(key, { error, status }, TTL.META_IMMUTABLE); return c.json({ error }, status); };
+  const no = refused.get(key);
+  if (no) return c.json({ error: no }, 415);
+
+  let media: Stored | null = mediaCache.get(key);
   if (!media) {
-    // The payload is kept on disk once it has passed the checks below. Memory
-    // holds a handful and empties on every deploy, and rebuilding one means
-    // reading each of its chunk transactions from the chain again.
-    const stored = (await getDiskCache("media", id, chain.network))?.toString("utf8");
-    let body: unknown = stored;
-    if (stored === undefined) {
-      // too large by its own account: refuse before reading a single chunk
-      if (((await chain.declaredEncodedSize?.(id)) ?? 0) > MAX_ENCODED_BYTES) return refuse(TOO_LARGE.error, TOO_LARGE.status);
+    const found = await deduped(inflight, key, async () => {
+      // A file already on disk is served as it is, whatever its size.
+      const kept = await diskCachePath("media", id, chain.network);
+      if (kept) {
+        const stored = await describe(kept);
+        if (stored) return stored;
+      }
+      const large = ((await chain.declaredEncodedSize?.(id)) ?? 0) > LARGE_ENCODED_BYTES;
       let row;
-      try { row = await deduped(inflight, key, () => chain.readSingleRow(id)); }
-      catch { return c.json({ error: "could not read inscription" }, 502); }
-      if (!row) return c.json({ error: "inscription not found" }, 404);
-      body = row.body ?? row.data;
+      try { row = await (large ? oneLargeAtATime(() => chain.readSingleRow(id)) : chain.readSingleRow(id)); }
+      catch { return { error: "could not read inscription", status: 502 as const }; }
+      if (!row) return { error: "inscription not found", status: 404 as const };
+      const body = row.body ?? row.data;
+      if (typeof body !== "string") return { error: "unsupported media payload", status: 415 as const };
+      const head = HEAD.exec(body.slice(0, 1024));
+      if (!head || !MEDIA_TYPES.has(head[1].toLowerCase())) return { error: "unsupported media type", status: 415 as const };
+      // The payload must be well-formed base64, since ranges are cut from it by position.
+      const chars = body.length - head[0].length;
+      const base64 = /[A-Za-z0-9+/]*={0,2}/y;
+      base64.lastIndex = head[0].length;
+      if (!chars || chars % 4 || !base64.test(body) || base64.lastIndex !== body.length) return { error: "unsupported media type", status: 415 as const };
+      await setDiskCache("media", id, body, chain.network);
+      const path = await diskCachePath("media", id, chain.network);
+      const stored = path && await describe(path);
+      return stored || { error: "could not store media", status: 502 as const };
+    });
+    if ("error" in found) {
+      if (found.status === 415) refused.set(key, found.error, TTL.META_IMMUTABLE);
+      return c.json({ error: found.error }, found.status);
     }
-    if (typeof body !== "string") return refuse("unsupported media payload", 415);
-    if (body.length > MAX_ENCODED_BYTES) return refuse(TOO_LARGE.error, TOO_LARGE.status);
-    // Code In filename parameters are ignored, never reflected in headers.
-    const match = /^data:([^;,]+)(?:;name=(?:[A-Za-z0-9_.!~*'()-]|%[0-9A-Fa-f]{2})*)?;base64,([A-Za-z0-9+/]*={0,2})$/.exec(body);
-    if (!match || !MEDIA_TYPES.has(match[1].toLowerCase())) return refuse("unsupported media type", 415);
-    const bytes = Buffer.from(match[2], "base64");
-    if (!bytes.length || bytes.toString("base64") !== match[2]) return refuse("invalid media encoding", 422);
-    media = { mime: match[1].toLowerCase(), bytes };
+    media = found;
     mediaCache.set(key, media, TTL.META_IMMUTABLE);
-    if (stored === undefined) setDiskCache("media", id, body, chain.network).catch(() => {});
   }
+
   const headers: Record<string, string> = {
     "Content-Type": media.mime, "X-Content-Type-Options": "nosniff",
     "Content-Security-Policy": "default-src 'none'; sandbox",
@@ -66,12 +131,12 @@ mediaRouter.get("/:id", async (c) => {
     "Accept-Ranges": "bytes", "Access-Control-Allow-Origin": "*",
   };
   const requested = c.req.header("Range");
-  const range = parseRange(requested, media.bytes.length);
+  const range = parseRange(requested, media.size);
   if (requested && !range) {
-    return new Response(null, { status: 416, headers: { ...headers, "Content-Range": `bytes */${media.bytes.length}` } });
+    return new Response(null, { status: 416, headers: { ...headers, "Content-Range": `bytes */${media.size}` } });
   }
-  const body = range ? media.bytes.subarray(range.start, range.end + 1) : media.bytes;
-  if (range) headers["Content-Range"] = `bytes ${range.start}-${range.end}/${media.bytes.length}`;
-  headers["Content-Length"] = String(body.length);
-  return new Response(new Uint8Array(body), { status: range ? 206 : 200, headers });
+  const start = range ? range.start : 0, end = range ? range.end : media.size - 1;
+  if (range) headers["Content-Range"] = `bytes ${start}-${end}/${media.size}`;
+  headers["Content-Length"] = String(end - start + 1);
+  return new Response(bytesOf(media, start, end), { status: range ? 206 : 200, headers });
 });

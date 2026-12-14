@@ -48,11 +48,13 @@ const DISK_TTL: Partial<Record<string, number>> = {
 
 type CacheType = "meta" | "img" | "media" | "rows" | "user" | "render" | "view" | "site" | "site-file" | "signer-index" | "sns" | "ens";
 
-export async function getDiskCache(
+// Where an entry's file is, or null when there is none. Large payloads are
+// read from here in pieces instead of being loaded whole.
+export async function diskCachePath(
   type: CacheType,
   key: string,
   network: Network = DEFAULT_NETWORK,
-): Promise<Buffer | null> {
+): Promise<string | null> {
   const sk = storeKey(network, type, key);
   const entry = await getEntry(sk, DISK_TTL[type]);
   if (!entry) return null;
@@ -61,10 +63,20 @@ export async function getDiskCache(
   // from a peer (where the stored path may be relative to a different
   // CACHE_DIR) still resolve.
   for (const path of [entry.path, pathFor(network, type, key)]) {
-    try { return await readFile(path); } catch {}
+    if (await Bun.file(path).exists()) return path;
   }
   await removeEntry(sk);
   return null;
+}
+
+export async function getDiskCache(
+  type: CacheType,
+  key: string,
+  network: Network = DEFAULT_NETWORK,
+): Promise<Buffer | null> {
+  const path = await diskCachePath(type, key, network);
+  if (!path) return null;
+  try { return await readFile(path); } catch { return null; }
 }
 
 let writeSeq = 0;

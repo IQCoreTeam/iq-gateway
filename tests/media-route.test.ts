@@ -68,11 +68,9 @@ test("invalid IDs never reach chain reads", async () => {
   expect((await f.app.request('/media/invalid')).status).toBe(400);
   expect(f.reads()).toBe(0);
 });
-test("missing and oversized records have explicit statuses", async () => {
+test("a missing record has an explicit status", async () => {
   const missing = fixture("solana", null);
   expect((await missing.app.request(`/media/${missing.id}`)).status).toBe(404);
-  const large = fixture("solana", {body:'A'.repeat(Math.ceil(100*1024*1024/3)*4+1)});
-  expect((await large.app.request(`/media/${large.id}`)).status).toBe(413);
 });
 
 for (const body of [
@@ -117,30 +115,62 @@ test("media that fails the checks is not kept on disk", async () => {
   expect(f.reads()).toBe(1);
 });
 
-test("a file that declares itself over the limit is refused before any chunk is read, every time", async () => {
-  const f = fixture("solana", {body: "data:video/mp4;base64,AQIDBA=="});
-  let asked = 0;
-  const app = new Hono();
-  app.use("*", async (c, next) => {
-    c.set("chain", {kind: "solana", network: "solana", readSingleRow: async () => { throw new Error("must not assemble"); },
-      declaredEncodedSize: async () => { asked++; return 300 * 1024 * 1024; }});
-    await next();
-  });
-  app.route("/media", mediaRouter);
-  for (let i = 0; i < 3; i++) expect((await app.request(`/media/${f.id}`, {headers: {Range: "bytes=0-3"}})).status).toBe(413);
-  expect(asked).toBe(1); // the refusal is remembered: later visitors cost nothing
+test("any byte range of a large file comes straight off disk, exact to the byte", async () => {
+  const bytes = Buffer.alloc(7 * 1024 * 1024 + 5);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 31 + (i >> 8)) & 255;
+  const f = fixture("solana", { body: "data:video/mp4;name=big.mp4;base64," + bytes.toString("base64") });
+  const full = await f.app.request(`/media/${f.id}`);
+  expect(full.headers.get("Content-Length")).toBe(String(bytes.length));
+  expect(Buffer.from(await full.arrayBuffer()).equals(bytes)).toBe(true);
+  // ranges that start and end off the three-byte grid and cross the 3 MB read pieces
+  for (const [start, end] of [[0, 3], [1, 1], [2, 4], [3145727, 3145729], [3145728, 6291457], [bytes.length - 2, bytes.length - 1], [5, bytes.length - 1]]) {
+    const part = await f.app.request(`/media/${f.id}`, { headers: { Range: `bytes=${start}-${end}` } });
+    expect(part.status).toBe(206);
+    expect(part.headers.get("Content-Range")).toBe(`bytes ${start}-${end}/${bytes.length}`);
+    expect(Buffer.from(await part.arrayBuffer()).equals(bytes.subarray(start, end + 1))).toBe(true);
+  }
+  mediaCache.clear(); // after a deploy the file is still served from disk, with no rebuild
+  const again = await f.app.request(`/media/${f.id}`, { headers: { Range: "bytes=10-19" } });
+  expect(Buffer.from(await again.arrayBuffer()).equals(bytes.subarray(10, 20))).toBe(true);
+  expect(f.reads()).toBe(1);
 });
 
-test("a file within the limit by its own account is assembled as before", async () => {
-  const f = fixture("solana", {body: "data:video/mp4;base64,AQIDBA=="});
+test("large rebuilds run one at a time while a small one is not made to wait", async () => {
+  const order: string[] = [];
+  const release: Array<() => void> = [];
   const app = new Hono();
-  let reads = 0;
   app.use("*", async (c, next) => {
-    c.set("chain", {kind: "solana", network: "solana", readSingleRow: async () => { reads++; return {body: "data:video/mp4;base64,AQIDBA=="}; },
-      declaredEncodedSize: async () => 4096});
+    c.set("chain", { kind: "solana", network: "solana",
+      declaredEncodedSize: async (id: string) => (id.startsWith("1") ? 4096 : 64 * 1024 * 1024),
+      readSingleRow: async (id: string) => {
+        order.push("start " + id.slice(0, 2));
+        if (!id.startsWith("1")) await new Promise<void>((resolve) => release.push(resolve));
+        order.push("end " + id.slice(0, 2));
+        return { body: "data:video/mp4;base64,AQIDBA==" };
+      } });
     await next();
   });
   app.route("/media", mediaRouter);
-  expect((await app.request(`/media/${f.id}`)).status).toBe(200);
-  expect(reads).toBe(1);
+  const big = (n: number) => bs58.encode(Buffer.alloc(64, 200 + n));
+  const small = "1" + bs58.encode(Buffer.alloc(64, 250)).slice(1);
+  const a = app.request(`/media/${big(1)}`), b = app.request(`/media/${big(2)}`);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect((await app.request(`/media/${small}`)).status).toBe(200); // answered while both large ones are pending
+  expect(order.filter((o) => o.startsWith("start")).length).toBe(2); // one large + the small; the second large has not started
+  release[0]!(); await a;
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  release[1]!(); await b;
+  const starts = order.filter((o) => !o.includes(small.slice(0, 2)));
+  expect(starts.map((o) => o.split(" ")[0])).toEqual(["start", "end", "start", "end"]);
+});
+
+test("a size the file declares never refuses it", async () => {
+  const app = new Hono();
+  const id = bs58.encode(Buffer.alloc(64, 199));
+  app.use("*", async (c, next) => {
+    c.set("chain", { kind: "solana", network: "solana", declaredEncodedSize: async () => 900 * 1024 * 1024, readSingleRow: async () => ({ body: "data:video/mp4;base64,AQIDBA==" }) });
+    await next();
+  });
+  app.route("/media", mediaRouter);
+  expect((await app.request(`/media/${id}`)).status).toBe(200);
 });

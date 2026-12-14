@@ -482,55 +482,39 @@ cacheRouter.get("/memory", (c) => {
   });
 });
 
-// Stage CACHE_DIR's blobs + a fresh VACUUM-INTO cache.db into a tmp dir.
-// Caller is responsible for `rm -rf` of the returned path. Returns null
-// on setup failure (with stderr already logged).
-async function buildSnapshotStage(): Promise<{ stage: string } | { error: string }> {
-  const tag = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  const stage = `/tmp/cache-snapshot-${tag}`;
+// POST /cache/backup writes BACKUP_DIR/latest.tar.gz; GET /cache/snapshot
+// streams the same archive to a peer. Default BACKUP_DIR is inside CACHE_DIR so
+// it sits on the same persistent volume, and is left out of the archive.
+const BACKUP_DIR = process.env.BACKUP_DIR || join(CACHE_DIR, "backups");
+const BACKUP_FILE = join(BACKUP_DIR, "latest.tar.gz");
+const BACKUP_EVERY_MS = 24 * 60 * 60 * 1000;
 
-  // Excludes the live DB (we VACUUM INTO a fresh one below) and the
-  // backups/ subdirectory (otherwise each backup would nest the previous
-  // one — quadratic growth across redeploys).
-  const setup = await runShell([
-    "set -e",
-    `mkdir -p ${stage}`,
-    `cd ${CACHE_DIR}`,
-    `find . -mindepth 1 -maxdepth 1 -not -name 'cache.db' -not -name 'cache.db-shm' -not -name 'cache.db-wal' -not -name 'backups' -exec cp -r {} ${stage}/ \\;`,
-  ].join(" && "));
-  if (setup.exitCode !== 0) {
-    await runShell(`rm -rf ${stage}`);
-    return { error: setup.stderr };
+// Archives the cache to `target` ("-" for stdout) and resolves to the running
+// tar. Everything heavy runs outside the server process at the lowest CPU
+// priority, so a backup of many gigabytes never holds up a request:
+//  - files are archived where they are: a stage directory holds only links to
+//    them, and tar follows the links, so no second copy is made first;
+//  - the database is copied with VACUUM INTO by a child process, which gives a
+//    consistent cache.db without stopping writes or blocking this thread;
+//  - half-written files (*.tmp) and the backups themselves are left out.
+async function archive(target: string) {
+  mkdirSync(BACKUP_DIR, { recursive: true });
+  const stage = join(BACKUP_DIR, `.stage-${process.pid}-${Date.now()}`);
+  await runShell(`mkdir -p '${stage}' && cd '${CACHE_DIR}' && find "$PWD" -mindepth 1 -maxdepth 1 ! -name backups ! -name 'cache.db*' -exec ln -s {} '${stage}/' \\;`);
+  if (existsSync(dbPath())) {
+    const copy = Bun.spawn(["nice", "-n", "19", process.execPath, "-e",
+      `import { Database } from "bun:sqlite"; new Database(process.env.LIVE_DB, { readonly: true }).run("VACUUM INTO '" + process.env.STAGE_DB.replace(/'/g, "''") + "'");`],
+      { env: { ...process.env, LIVE_DB: dbPath(), STAGE_DB: join(stage, "cache.db") }, stdout: "ignore", stderr: "ignore" });
+    if (await copy.exited !== 0) await runShell(`cp '${dbPath()}' '${stage}/cache.db'`);
   }
-
-  const liveDb = dbPath();
-  if (existsSync(liveDb)) {
-    try {
-      const db = new Database(liveDb, { readonly: true });
-      const stageDb = join(stage, "cache.db").replace(/'/g, "''");
-      db.run(`VACUUM INTO '${stageDb}'`);
-      db.close();
-    } catch (e) {
-      console.error("[cache] VACUUM INTO failed, copying live db as-is:", e);
-      await runShell(`cp ${liveDb} ${join(stage, "cache.db")}`);
-    }
-  }
-  return { stage };
+  return Bun.spawn(["sh", "-c", `nice -n 19 tar -czhf ${target} --exclude='*.tmp' -C '${stage}' . ; status=$? ; rm -rf '${stage}' ; exit $status`],
+    { stdout: "pipe", stderr: "pipe" });
 }
 
 cacheRouter.get("/snapshot", async (c) => {
-  const built = await buildSnapshotStage();
-  if ("error" in built) return c.json({ error: "snapshot setup failed", stderr: built.error }, 500);
-
-  // Stream tar's stdout directly to the client. Bytes start flowing
-  // immediately — no buffer-to-file step. Avoids Cloudflare 100s
-  // timeouts on large caches and keeps memory low.
-  const tar = Bun.spawn(
-    ["sh", "-c", `cd ${built.stage} && tar -czf - . ; status=$? ; rm -rf ${built.stage} ; exit $status`],
-    { stdout: "pipe", stderr: "pipe" },
-  );
-
-  return new Response(tar.stdout, {
+  // tar's stdout goes straight to the client, so bytes flow at once and
+  // nothing is buffered.
+  return new Response((await archive("-")).stdout, {
     headers: {
       "content-type": "application/gzip",
       "content-disposition": 'attachment; filename="cache-snapshot.tar.gz"',
@@ -539,59 +523,49 @@ cacheRouter.get("/snapshot", async (c) => {
   });
 });
 
-// POST /cache/backup — write a tar.gz to BACKUP_DIR/latest.tar.gz. Operators
-// curl this before `docker compose up -d --build` so the snapshot lives in
-// the PV (which is retained across redeploys). Atomic rename so a crashed
-// backup never leaves a half-written file behind.
-//
-// Default BACKUP_DIR is inside CACHE_DIR so it inherits the PV mount with
-// zero extra config — the snapshot routine knows to skip the `backups/`
-// subdir so backups don't recursively pack previous backups.
-//
-// Auth: admin-only. Same Bearer token as /admin/*. If ADMIN_TOKEN is unset,
-// the endpoint returns 401 (writing to the PV is not a public action).
-const BACKUP_DIR = process.env.BACKUP_DIR || join(CACHE_DIR, "backups");
-const BACKUP_FILE = join(BACKUP_DIR, "latest.tar.gz");
-
-// Single in-flight backup at a time. Two concurrent backups would race on
-// the same .tmp path and produce a truncated latest.tar.gz.
+// One backup at a time: two would race on the same .tmp file.
 let backupRunning = false;
+// Writes latest.tar.gz, replacing the previous one only once the new one is
+// whole. A .tmp left by a backup that was cut off is removed first.
+async function writeBackup(): Promise<{ sizeBytes: number } | { error: string }> {
+  if (backupRunning) return { error: "backup already in progress" };
+  backupRunning = true;
+  const tmp = `${BACKUP_FILE}.tmp`;
+  try {
+    mkdirSync(BACKUP_DIR, { recursive: true });
+    await runShell(`rm -rf '${tmp}' '${BACKUP_DIR}'/.stage-*`);
+    const tar = await archive(`'${tmp}'`);
+    if (await tar.exited !== 0) {
+      const stderr = await new Response(tar.stderr).text();
+      await runShell(`rm -f '${tmp}'`);
+      return { error: stderr || "tar failed" };
+    }
+    await rename(tmp, BACKUP_FILE);
+    return { sizeBytes: (await stat(BACKUP_FILE)).size };
+  } finally {
+    backupRunning = false;
+  }
+}
 
+// The cache is on a persistent volume, so a deploy does not lose it and has no
+// need to wait for a backup. The backup guards against a damaged cache
+// instead, and is taken here once a day, whenever the last one is older.
+const backupTimer = setInterval(async () => {
+  const age = await stat(BACKUP_FILE).then((info) => Date.now() - info.mtimeMs, () => Infinity);
+  if (age < BACKUP_EVERY_MS) return;
+  const done = await writeBackup();
+  console.log("[cache] daily backup:", "error" in done ? done.error : `${(done.sizeBytes / 1e9).toFixed(2)} GB`);
+}, 60 * 60 * 1000);
+backupTimer.unref?.();
+
+// Auth: admin-only, the same Bearer token as /admin/*.
 cacheRouter.post("/backup", async (c) => {
   if (!checkAdminAuth(c.req.header("authorization"))) {
     return c.json({ error: "unauthorized" }, 401);
   }
-  if (backupRunning) {
-    return c.json({ error: "backup already in progress" }, 409);
-  }
-  backupRunning = true;
-  try {
-    mkdirSync(BACKUP_DIR, { recursive: true });
-    const built = await buildSnapshotStage();
-    if ("error" in built) return c.json({ error: "snapshot setup failed", stderr: built.error }, 500);
-
-    const tmp = `${BACKUP_FILE}.tmp`;
-    const tar = Bun.spawn(
-      ["sh", "-c", `cd ${built.stage} && tar -czf ${tmp} . ; status=$? ; rm -rf ${built.stage} ; exit $status`],
-      { stdout: "pipe", stderr: "pipe" },
-    );
-    const exit = await tar.exited;
-    if (exit !== 0) {
-      const stderr = await new Response(tar.stderr).text();
-      await runShell(`rm -f ${tmp}`);
-      return c.json({ error: "tar failed", stderr }, 500);
-    }
-
-    await rename(tmp, BACKUP_FILE);
-    const info = await stat(BACKUP_FILE);
-    return c.json({
-      path: BACKUP_FILE,
-      sizeBytes: info.size,
-      writtenAt: Date.now(),
-    });
-  } finally {
-    backupRunning = false;
-  }
+  const done = await writeBackup();
+  if ("error" in done) return c.json({ error: done.error }, done.error === "backup already in progress" ? 409 : 500);
+  return c.json({ path: BACKUP_FILE, sizeBytes: done.sizeBytes, writtenAt: Date.now() });
 });
 
 cacheRouter.get("/backup", async (c) => {

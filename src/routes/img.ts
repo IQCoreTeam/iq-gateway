@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { readAsset, declaredEncodedSize, generateETag, decodeAssetData, detectImageType, parseRecord } from "../chain/solana";
-import { MAX_ENCODED_BYTES } from "./media";
+import { oneLargeAtATime, LARGE_ENCODED_BYTES } from "./media";
 import { imageCache, TTL, getDiskCache, setDiskCache } from "../cache";
 
 export const imgRouter = new Hono();
@@ -24,11 +24,11 @@ imgRouter.get("/:sig", async (c) => {
   }
 
   if (!buf) {
-    // An image address asked for a file far too large to be one (a video, an
-    // archive): refuse before reading its chunks.
-    if (((await declaredEncodedSize(sig)) ?? 0) > MAX_ENCODED_BYTES) return c.text("too large", 413);
     try {
-      const { data } = await readAsset(sig);
+      // A large file (a video asked for at an image address, a huge picture)
+      // waits its turn with the other large rebuilds instead of piling up.
+      const large = ((await declaredEncodedSize(sig)) ?? 0) > LARGE_ENCODED_BYTES;
+      const { data } = await (large ? oneLargeAtATime(() => readAsset(sig)) : readAsset(sig));
       if (!data) return c.text("not found", 404);
 
       buf = decodeAssetData(data);
