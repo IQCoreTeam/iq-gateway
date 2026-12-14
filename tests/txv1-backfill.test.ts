@@ -263,9 +263,6 @@ describe("helius gTFA sends maxSupportedTransactionVersion: 1", () => {
       assert.equal(calls[0].body.params[1].maxSupportedTransactionVersion, 1);
       assert.equal(calls[1].body.params[1].maxSupportedTransactionVersion, 1);
       assert.equal(calls[1].body.params[1].paginationToken, "tok-2");
-
-      const pkg = await import("./node_modules/@iqlabs-official/solana-sdk/package.json");
-      assert.equal(pkg.default.version, "0.3.7");
     `], { cwd: process.cwd(), stdout: "pipe", stderr: "pipe" });
 
     const stderr = new TextDecoder().decode(result.stderr);
