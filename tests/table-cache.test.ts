@@ -359,56 +359,6 @@ describe("/table/:pda/rows cache refresh", () => {
   });
 });
 
-describe("/table/:pda/rows kind filter", () => {
-  const KIND_PDA = "So11111111111111111111111111111111111111113";
-
-  test("returns only rows of the requested kind, with a cursor at the count", async () => {
-    signatures = ["k-t1", "k-i1", "k-t2", "k-i2", "k-t3"];
-    rowsBySig = new Map([
-      ["k-t1", { __txSignature: "k-t1", kind: "token", body: "{}" }],
-      ["k-i1", { __txSignature: "k-i1", kind: "image", body: "IMG" }],
-      ["k-t2", { __txSignature: "k-t2", kind: "token", body: "{}" }],
-      ["k-i2", { __txSignature: "k-i2", kind: "image", body: "IMG" }],
-      ["k-t3", { __txSignature: "k-t3", kind: "token", body: "{}" }],
-    ]);
-
-    const first = await tableRouter.request(`/${KIND_PDA}/rows?kind=token&limit=2`);
-    const firstBody = await first.json();
-    expect(first.status).toBe(200);
-    // Image rows are skipped entirely; the cursor is the last coin returned.
-    expect(firstBody.rows.map((r: Row) => r.__txSignature)).toEqual(["k-t1", "k-t2"]);
-    expect(firstBody.count).toBe(2);
-    expect(firstBody.nextCursor).toBe("k-t2");
-
-    const second = await tableRouter.request(`/${KIND_PDA}/rows?kind=token&limit=2&before=${firstBody.nextCursor}`);
-    const secondBody = await second.json();
-    expect(secondBody.rows.map((r: Row) => r.__txSignature)).toEqual(["k-t3"]);
-    // History exhausted past k-t3: no more pages.
-    expect(secondBody.nextCursor).toBeNull();
-  });
-
-  test("filtered and unfiltered pages use separate cache keys", async () => {
-    signatures = ["s-t1", "s-i1"];
-    rowsBySig = new Map([
-      ["s-t1", { __txSignature: "s-t1", kind: "token", body: "{}" }],
-      ["s-i1", { __txSignature: "s-i1", kind: "image", body: "IMG" }],
-    ]);
-    metaResponses.push(meta(1));
-
-    const all = await tableRouter.request(`/${KIND_PDA}/rows?limit=9`);
-    expect((await all.json()).rows.map((r: Row) => r.__txSignature)).toEqual(["s-t1", "s-i1"]);
-
-    const tokensOnly = await tableRouter.request(`/${KIND_PDA}/rows?kind=token&limit=9`);
-    expect((await tokensOnly.json()).rows.map((r: Row) => r.__txSignature)).toEqual(["s-t1"]);
-  });
-
-  test("rejects a malformed kind", async () => {
-    const bad = await tableRouter.request(`/${KIND_PDA}/rows?kind=TOKEN`);
-    expect(bad.status).toBe(400);
-    expect((await bad.json()).error).toBe("invalid kind");
-  });
-});
-
 describe("/table/:pda/threads notify injection", () => {
   test("notify injects a new top-level note into the cached threads response", async () => {
     signatures = ["sig-note-a"];

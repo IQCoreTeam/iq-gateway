@@ -293,63 +293,6 @@ async function fetchRowsCold(
   return entry;
 }
 
-// Cold path for a kind-filtered page. Walks the signature index in bounded
-// inner pages, resolves each page's rows (per-sig cache → RPC), and keeps only
-// rows of the requested kind until `limit` match or the scan cap is hit. The
-// heavy per-row decode happens once and is cached (24h); only the matching rows
-// cross the wire. Filtered entries skip background refresh, so they just expire
-// and refetch — fine for the low write rate of launch rows, and /notify still
-// warms the per-sig cache on fresh writes.
-const FILTER_SCAN_PAGE = 100;  // signatures resolved per inner scan page
-const FILTER_MAX_SCAN = 500;   // bound the cold decode per request
-
-async function fetchFilteredRowsCold(
-  tablePda: string,
-  key: string,
-  kind: string,
-  limit: number,
-  before: string | undefined,
-  ttl: number,
-): Promise<RowsCacheEntry> {
-  const matched: Record<string, unknown>[] = [];
-  let scanBefore = before;
-  let lastSig: string | null = null;
-  let scanned = 0;
-  let exhausted = false;
-
-  while (matched.length < limit && scanned < FILTER_MAX_SCAN) {
-    const sigs = await fetchRecentSignatures(tablePda, FILTER_SCAN_PAGE, scanBefore);
-    if (sigs.length === 0) { exhausted = true; break; }
-    scanned += sigs.length;
-    lastSig = sigs[sigs.length - 1];
-    const rows = await resolveRowsFromSignatures(sigs);
-    for (const r of rows) {
-      if ((r as { kind?: string }).kind === kind) matched.push(r);
-      if (matched.length >= limit) break;
-    }
-    if (sigs.length < FILTER_SCAN_PAGE) { exhausted = true; break; }
-    scanBefore = lastSig;
-  }
-
-  // Cursor is a real signature the client re-pages `before`: the last match
-  // when we stopped at the count, else the last sig scanned when the scan cap
-  // cut us short, else null at end of history.
-  let nextCursor: string | null = null;
-  if (matched.length >= limit) {
-    const last = matched[limit - 1] as { __txSignature?: string; signature?: string };
-    nextCursor = last.__txSignature ?? last.signature ?? lastSig;
-  } else if (!exhausted) {
-    nextCursor = lastSig;
-  }
-
-  const json = JSON.stringify(buildRowsResponse(tablePda, matched, limit, before, nextCursor));
-  const entry: RowsCacheEntry = { json };
-  rowsCache.set(key, entry, ttl);
-  if (matched.length > 0) setDiskCache("rows", key, json).catch(() => {});
-  console.log(`[rows:kind=${kind}] ${tablePda.slice(0,8)} scanned=${scanned} matched=${matched.length}`);
-  return entry;
-}
-
 async function fetchLastTimestamp(tablePda: string): Promise<number> {
   const meta = await getTableMetaCached(tablePda);
   return meta?.lastTimestamp ?? 0;
@@ -446,22 +389,12 @@ tableRouter.get("/:tablePda/rows", async (c) => {
   const limit = Math.min(Number(c.req.query("limit")) || 50, 100);
   const before = c.req.query("before") || undefined;
   const fresh = c.req.query("fresh") === "true";
-  // Optional server-side filter: return only rows whose `kind` matches (e.g.
-  // token). The server walks the signature index and ships just the matches,
-  // so a coin list is a few KB of token JSON instead of a feed page full of
-  // image/text bodies the client would download and discard.
-  const kind = c.req.query("kind") || undefined;
 
   if (!isValidPublicKey(tablePda)) {
     return c.json({ error: "invalid table PDA" }, 400);
   }
-  if (kind && !/^[a-z]{1,16}$/.test(kind)) {
-    return c.json({ error: "invalid kind" }, 400);
-  }
 
-  const key = kind
-    ? cacheKey(tablePda, "kind", kind, String(limit), before || "")
-    : cacheKey(tablePda, String(limit), before || "");
+  const key = cacheKey(tablePda, String(limit), before || "");
   const isHead = !before;
   const ttl = isHead ? HEAD_TTL : TTL.ROWS;
 
@@ -469,10 +402,7 @@ tableRouter.get("/:tablePda/rows", async (c) => {
     // Memory cache hit
     const mem = rowsCache.get(key);
     if (mem) {
-      // Head catch-up, skipped for kind-filtered entries: backgroundRefresh
-      // prepends raw head rows, which would smuggle other kinds into a
-      // filtered page. Filtered entries just expire and refetch cold.
-      if (isHead && !kind) refreshHead(tablePda, key, limit, ttl);
+      if (isHead) refreshHead(tablePda, key, limit, ttl);
       return respondWithEtag(c, { ...JSON.parse(mem.json), cached: true }, etagFor(mem.json));
     }
 
@@ -484,19 +414,16 @@ tableRouter.get("/:tablePda/rows", async (c) => {
       rowsCache.set(key, entry, ttl);
       // Lazy ingest on disk promote: the FTS5 index lives in a separate
       // table that disk-cache promotion alone doesn't touch.
-      if (isHead && !kind && entry.rows) lazyIngestRows(tablePda, entry.rows);
+      if (isHead && entry.rows) lazyIngestRows(tablePda, entry.rows);
       // A client polling at or past the memory TTL only ever lands here, so
       // the promoted page must catch up too or it never sees a new row.
-      if (isHead && !kind) refreshHead(tablePda, key, limit, ttl);
+      if (isHead) refreshHead(tablePda, key, limit, ttl);
       return respondWithEtag(c, { ...JSON.parse(json), cached: true }, etagFor(json));
     }
   }
 
   try {
-    const entry = await deduped(inflight, rowsInflightKey("fetch", key), () =>
-      kind
-        ? fetchFilteredRowsCold(tablePda, key, kind, limit, before, ttl)
-        : fetchRowsCold(tablePda, key, limit, before, ttl));
+    const entry = await deduped(inflight, rowsInflightKey("fetch", key), () => fetchRowsCold(tablePda, key, limit, before, ttl));
     return respondWithEtag(c, { ...JSON.parse(entry.json), cached: false }, etagFor(entry.json));
   } catch (e) {
     const message = e instanceof Error ? e.message : "unknown error";
