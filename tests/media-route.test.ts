@@ -135,33 +135,55 @@ test("any byte range of a large file comes straight off disk, exact to the byte"
   expect(f.reads()).toBe(1);
 });
 
-test("large rebuilds run one at a time while a small one is not made to wait", async () => {
-  const order: string[] = [];
-  const release: Array<() => void> = [];
+// a chain whose large files (ids not starting with "1") rebuild only when released
+function slowChain() {
+  const order: string[] = [], release: Array<() => void> = [];
   const app = new Hono();
   app.use("*", async (c, next) => {
     c.set("chain", { kind: "solana", network: "solana",
       declaredEncodedSize: async (id: string) => (id.startsWith("1") ? 4096 : 64 * 1024 * 1024),
       readSingleRow: async (id: string) => {
-        order.push("start " + id.slice(0, 2));
+        order.push("start " + id.slice(0, 4));
         if (!id.startsWith("1")) await new Promise<void>((resolve) => release.push(resolve));
-        order.push("end " + id.slice(0, 2));
+        order.push("end " + id.slice(0, 4));
         return { body: "data:video/mp4;base64,AQIDBA==" };
       } });
     await next();
   });
   app.route("/media", mediaRouter);
-  const big = (n: number) => bs58.encode(Buffer.alloc(64, 200 + n));
+  return { app, order, release, settle: () => new Promise((resolve) => setTimeout(resolve, 20)) };
+}
+
+test("a large file not yet rebuilt answers 'come back' at once, and thirty askers start one rebuild", async () => {
+  const { app, order, release, settle } = slowChain();
+  const id = bs58.encode(Buffer.alloc(64, 201));
+  const answers = await Promise.all(Array.from({ length: 30 }, () => app.request(`/media/${id}`, { headers: { Range: "bytes=0-3" } })));
+  for (const answer of answers) {
+    expect(answer.status).toBe(202);
+    expect(answer.headers.get("Retry-After")).toBe("5");
+    expect(await answer.json()).toEqual({ status: "preparing", retryAfterSeconds: 5 });
+  }
+  await settle();
+  expect(order).toEqual(["start " + id.slice(0, 4)]); // one rebuild, however many asked
+  release[0]!(); await settle();
+  const ready = await app.request(`/media/${id}`, { headers: { Range: "bytes=1-2" } });
+  expect(ready.status).toBe(206);
+  expect([...new Uint8Array(await ready.arrayBuffer())]).toEqual([2, 3]);
+  expect(order.length).toBe(2); // served from disk: no second rebuild
+});
+
+test("large rebuilds run one at a time while a small one is not made to wait", async () => {
+  const { app, order, release, settle } = slowChain();
+  const big = (n: number) => bs58.encode(Buffer.alloc(64, 210 + n));
   const small = "1" + bs58.encode(Buffer.alloc(64, 250)).slice(1);
-  const a = app.request(`/media/${big(1)}`), b = app.request(`/media/${big(2)}`);
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect((await app.request(`/media/${big(1)}`)).status).toBe(202);
+  expect((await app.request(`/media/${big(2)}`)).status).toBe(202);
+  await settle();
   expect((await app.request(`/media/${small}`)).status).toBe(200); // answered while both large ones are pending
-  expect(order.filter((o) => o.startsWith("start")).length).toBe(2); // one large + the small; the second large has not started
-  release[0]!(); await a;
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  release[1]!(); await b;
-  const starts = order.filter((o) => !o.includes(small.slice(0, 2)));
-  expect(starts.map((o) => o.split(" ")[0])).toEqual(["start", "end", "start", "end"]);
+  expect(order.filter((o) => o.startsWith("start")).length).toBe(2); // one large + the small; the second large waits its turn
+  release[0]!(); await settle();
+  release[1]!(); await settle();
+  expect(order.filter((o) => !o.includes(small.slice(0, 4))).map((o) => o.split(" ")[0])).toEqual(["start", "end", "start", "end"]);
 });
 
 test("a size the file declares never refuses it", async () => {
@@ -172,5 +194,7 @@ test("a size the file declares never refuses it", async () => {
     await next();
   });
   app.route("/media", mediaRouter);
+  expect((await app.request(`/media/${id}`)).status).toBe(202); // it is rebuilt, not refused
+  await new Promise((resolve) => setTimeout(resolve, 30));
   expect((await app.request(`/media/${id}`)).status).toBe(200);
 });

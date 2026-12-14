@@ -24,7 +24,13 @@ export const mediaCache = new MemoryCache<Stored>(2000);
 // reaching it means rebuilding the file, so it is kept: a page that embeds
 // such a file must not make every visitor pay for the rebuild again.
 const refused = new MemoryCache<string>(2000);
-const inflight = new Map<string, Promise<Stored | { error: string; status: 404 | 415 | 502 }>>();
+type Found = Stored | { error: string; status: 404 | 415 | 502 };
+const inflight = new Map<string, Promise<Found>>();
+// Large files being rebuilt right now. A request for one is told to come back
+// instead of being held open for minutes: the first starts the rebuild, every
+// later one is answered at once and starts nothing.
+const preparing = new Set<string>();
+const PREPARING = { status: "preparing", retryAfterSeconds: 5 };
 
 // Rebuilding a large file reads thousands of transactions and decodes each.
 // Large rebuilds wait their turn here, one at a time, so they never pile up;
@@ -88,41 +94,57 @@ mediaRouter.get("/:id", async (c) => {
   const no = refused.get(key);
   if (no) return c.json({ error: no }, 415);
 
-  let media: Stored | null = mediaCache.get(key);
-  if (!media) {
-    const found = await deduped(inflight, key, async () => {
-      // A file already on disk is served as it is, whatever its size.
-      const kept = await diskCachePath("media", id, chain.network);
-      if (kept) {
-        const stored = await describe(kept);
-        if (stored) return stored;
-      }
-      const large = ((await chain.declaredEncodedSize?.(id)) ?? 0) > LARGE_ENCODED_BYTES;
-      let row;
-      try { row = await (large ? oneLargeAtATime(() => chain.readSingleRow(id)) : chain.readSingleRow(id)); }
-      catch { return { error: "could not read inscription", status: 502 as const }; }
-      if (!row) return { error: "inscription not found", status: 404 as const };
-      const body = row.body ?? row.data;
-      if (typeof body !== "string") return { error: "unsupported media payload", status: 415 as const };
-      const head = HEAD.exec(body.slice(0, 1024));
-      if (!head || !MEDIA_TYPES.has(head[1].toLowerCase())) return { error: "unsupported media type", status: 415 as const };
-      // The payload must be well-formed base64, since ranges are cut from it by position.
-      const chars = body.length - head[0].length;
-      const base64 = /[A-Za-z0-9+/]*={0,2}/y;
-      base64.lastIndex = head[0].length;
-      if (!chars || chars % 4 || !base64.test(body) || base64.lastIndex !== body.length) return { error: "unsupported media type", status: 415 as const };
-      await setDiskCache("media", id, body, chain.network);
-      const path = await diskCachePath("media", id, chain.network);
-      const stored = path && await describe(path);
-      return stored || { error: "could not store media", status: 502 as const };
-    });
+  const comeBack = () => c.json(PREPARING, 202, { "Retry-After": String(PREPARING.retryAfterSeconds), "Cache-Control": "no-store", "Access-Control-Allow-Origin": "*" });
+  if (preparing.has(key)) return comeBack();
+
+  // What the rebuild found goes into the caches the next request reads.
+  const settle = (found: Found): Stored | null => {
     if ("error" in found) {
       if (found.status === 415) refused.set(key, found.error, TTL.META_IMMUTABLE);
-      return c.json({ error: found.error }, found.status);
+      return null;
     }
-    media = found;
-    mediaCache.set(key, media, TTL.META_IMMUTABLE);
+    mediaCache.set(key, found, TTL.META_IMMUTABLE);
+    return found;
+  };
+  const rebuild = (large: boolean) => deduped(inflight, key, async (): Promise<Found> => {
+    let row;
+    try { row = await (large ? oneLargeAtATime(() => chain.readSingleRow(id)) : chain.readSingleRow(id)); }
+    catch { return { error: "could not read inscription", status: 502 }; }
+    if (!row) return { error: "inscription not found", status: 404 };
+    const body = row.body ?? row.data;
+    if (typeof body !== "string") return { error: "unsupported media payload", status: 415 };
+    const head = HEAD.exec(body.slice(0, 1024));
+    if (!head || !MEDIA_TYPES.has(head[1].toLowerCase())) return { error: "unsupported media type", status: 415 };
+    // The payload must be well-formed base64, since ranges are cut from it by position.
+    const chars = body.length - head[0].length;
+    const base64 = /[A-Za-z0-9+/]*={0,2}/y;
+    base64.lastIndex = head[0].length;
+    if (!chars || chars % 4 || !base64.test(body) || base64.lastIndex !== body.length) return { error: "unsupported media type", status: 415 };
+    await setDiskCache("media", id, body, chain.network);
+    const path = await diskCachePath("media", id, chain.network);
+    return (path && await describe(path)) || { error: "could not store media", status: 502 };
+  });
+
+  let media: Stored | null = mediaCache.get(key);
+  if (!media) {
+    // A file already on disk is served as it is, whatever its size.
+    const kept = await diskCachePath("media", id, chain.network);
+    media = kept ? await describe(kept) : null;
+    if (media) mediaCache.set(key, media, TTL.META_IMMUTABLE);
   }
+  if (!media) {
+    if (((await chain.declaredEncodedSize?.(id)) ?? 0) > LARGE_ENCODED_BYTES) {
+      if (!preparing.has(key)) {
+        preparing.add(key);
+        rebuild(true).then(settle, () => {}).finally(() => preparing.delete(key));
+      }
+      return comeBack();
+    }
+    const found = await rebuild(false);
+    media = settle(found);
+    if ("error" in found) return c.json({ error: found.error }, found.status);
+  }
+  if (!media) return c.json({ error: "could not read inscription" }, 502);
 
   const headers: Record<string, string> = {
     "Content-Type": media.mime, "X-Content-Type-Options": "nosniff",
