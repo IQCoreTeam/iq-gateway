@@ -1,14 +1,16 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
+use futures_util::stream::{self, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -19,11 +21,13 @@ use crate::config::{
     is_valid_solana_pubkey, is_valid_solana_signature, parse_evm_network,
 };
 use crate::media::media_prewarm_src;
-use crate::routes::{AppState, NetworkQuery, blocked_451_response, json_error};
+use crate::routes::{AppState, NetworkQuery, blocked_451_response, insert_header, json_error};
 use crate::routes_media::schedule_media_prewarm;
 use crate::verified::VerifiedIngestChain;
 
 const HEAD_REFRESH_THROTTLE: Duration = Duration::from_secs(30);
+const SLICE_MAX: usize = 50;
+const SLICE_RPC_CONCURRENCY: usize = 8;
 
 #[derive(Debug, Deserialize)]
 struct NotifyRequestBody {
@@ -119,18 +123,12 @@ pub(crate) async fn solana_notify_handler(
                 true,
                 true,
             );
-            let row_json = serde_json::to_string(&row).unwrap_or_else(|_| "{}".to_string());
-            let record = DurableRowRecord {
-                network: NetworkMode::Solana.as_str().to_string(),
-                dbroot: String::new(),
-                table_name: pda.clone(),
-                tx_id: tx_sig.clone(),
-                signer,
-                block_time,
-                row_json: row_json.clone(),
-            };
-            if let Err(err) = state.cache.record_durable_row(&record, &pda, &row_json) {
-                return json_error(StatusCode::SERVICE_UNAVAILABLE, err.to_string());
+            match record_solana_durable_row(&state.cache, &pda, &tx_sig, &row, signer, block_time) {
+                Ok(()) => {}
+                Err(CacheError::Blocked451(reason)) => {
+                    return blocked_451_response(&tx_sig, &reason);
+                }
+                Err(err) => return json_error(StatusCode::SERVICE_UNAVAILABLE, err.to_string()),
             }
             state
                 .cache
@@ -248,12 +246,15 @@ pub(crate) async fn evm_notify_handler(
                 block_time,
                 row_json: row_json.clone(),
             };
-            if let Err(err) =
-                state
-                    .cache
-                    .record_durable_row(&record, &format!("{root}/{name}"), &row_json)
+            match state
+                .cache
+                .record_durable_row(&record, &format!("{root}/{name}"), &row_json)
             {
-                return json_error(StatusCode::SERVICE_UNAVAILABLE, err.to_string());
+                Ok(()) => {}
+                Err(CacheError::Blocked451(reason)) => {
+                    return blocked_451_response(&tx_hash, &reason);
+                }
+                Err(err) => return json_error(StatusCode::SERVICE_UNAVAILABLE, err.to_string()),
             }
             let table_key = format!("{}:{root}:{name}", net.as_str());
             state
@@ -316,6 +317,28 @@ pub(crate) struct RowsQuery {
     fresh: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub(crate) struct SliceQuery {
+    sigs: Option<String>,
+}
+
+fn hydrate_durable_row(rec: &DurableRowRecord) -> Option<Value> {
+    let mut row = serde_json::from_str::<Value>(&rec.row_json).ok()?;
+    if let Value::Object(ref mut map) = row {
+        map.entry("__txSignature")
+            .or_insert_with(|| Value::String(rec.tx_id.clone()));
+        if let Some(ref signer) = rec.signer {
+            map.entry("__signer")
+                .or_insert_with(|| Value::String(signer.clone()));
+        }
+        if let Some(bt) = rec.block_time {
+            map.entry("__blockTime")
+                .or_insert_with(|| Value::Number(bt.into()));
+        }
+    }
+    Some(row)
+}
+
 fn should_refresh_head(state: &AppState, key: &str) -> bool {
     let now = Instant::now();
     let mut map = state
@@ -331,23 +354,34 @@ fn should_refresh_head(state: &AppState, key: &str) -> bool {
     true
 }
 
+fn record_solana_durable_row(
+    cache: &CacheStore,
+    pda: &str,
+    tx_sig: &str,
+    row: &Value,
+    signer: Option<String>,
+    block_time: Option<i64>,
+) -> Result<(), CacheError> {
+    let row_json = serde_json::to_string(row).unwrap_or_else(|_| "{}".to_string());
+    let record = DurableRowRecord {
+        network: NetworkMode::Solana.as_str().to_string(),
+        dbroot: String::new(),
+        table_name: pda.to_string(),
+        tx_id: tx_sig.to_string(),
+        signer,
+        block_time,
+        row_json: row_json.clone(),
+    };
+    cache.record_durable_row(&record, pda, &row_json)
+}
+
 fn persist_discovered_solana_rows(
     cache: &CacheStore,
     pda: &str,
     discovered: Vec<(String, Value, Option<String>, Option<i64>)>,
 ) {
     for (tx_sig, row, signer, block_time) in discovered {
-        let row_json = serde_json::to_string(&row).unwrap_or_else(|_| "{}".to_string());
-        let record = DurableRowRecord {
-            network: NetworkMode::Solana.as_str().to_string(),
-            dbroot: String::new(),
-            table_name: pda.to_string(),
-            tx_id: tx_sig,
-            signer,
-            block_time,
-            row_json: row_json.clone(),
-        };
-        let _ = cache.record_durable_row(&record, pda, &row_json);
+        let _ = record_solana_durable_row(cache, pda, &tx_sig, &row, signer, block_time);
     }
 }
 
@@ -647,6 +681,204 @@ pub(crate) async fn solana_table_index_handler(
     Query(query): Query<RowsQuery>,
 ) -> Response {
     serve_solana_table_page(state, pda, query, true).await
+}
+
+pub(crate) async fn solana_slice_handler(
+    State(state): State<Arc<AppState>>,
+    Path(pda): Path<String>,
+    Query(query): Query<SliceQuery>,
+) -> Response {
+    if !is_valid_solana_pubkey(&pda) {
+        return json_error(StatusCode::BAD_REQUEST, "invalid table PDA");
+    }
+
+    let Some(sigs_raw) = query
+        .sigs
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return json_error(StatusCode::BAD_REQUEST, "sigs query parameter required");
+    };
+
+    let raw_parts: Vec<&str> = sigs_raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if raw_parts.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "no signatures provided");
+    }
+    if raw_parts.len() > SLICE_MAX {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!("max {SLICE_MAX} signatures per request"),
+        );
+    }
+
+    let mut requested_sigs = Vec::with_capacity(raw_parts.len());
+    let mut seen = HashSet::with_capacity(raw_parts.len());
+    for part in raw_parts {
+        if !is_valid_solana_signature(part) {
+            return json_error(StatusCode::BAD_REQUEST, "invalid Solana signature");
+        }
+        if seen.insert(part) {
+            requested_sigs.push(part.to_string());
+        }
+    }
+
+    match state.cache.is_blocked(&pda) {
+        Ok(Some(blocked)) => {
+            state
+                .metrics
+                .moderation_blocked_451_total
+                .fetch_add(1, Ordering::Relaxed);
+            return blocked_451_response(&pda, &blocked.reason);
+        }
+        Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        Ok(None) => {}
+    }
+
+    let mut allowed_sigs = Vec::with_capacity(requested_sigs.len());
+    let mut any_blocked = false;
+    for sig in &requested_sigs {
+        match state.cache.is_blocked(sig) {
+            Ok(Some(_)) => {
+                any_blocked = true;
+                state
+                    .metrics
+                    .moderation_blocked_451_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(None) => allowed_sigs.push(sig.clone()),
+            Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        }
+    }
+
+    let cached_records =
+        match state
+            .cache
+            .get_durable_rows_by_tx_ids("solana", "", &pda, &allowed_sigs)
+        {
+            Ok(recs) => recs,
+            Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        };
+
+    let mut resolved_by_sig: HashMap<String, Value> = HashMap::with_capacity(allowed_sigs.len());
+    for rec in &cached_records {
+        if let Some(row) = hydrate_durable_row(rec) {
+            resolved_by_sig.insert(rec.tx_id.clone(), row);
+        }
+    }
+
+    let uncached_sigs: Vec<String> = allowed_sigs
+        .iter()
+        .filter(|sig| !resolved_by_sig.contains_key(*sig))
+        .cloned()
+        .collect();
+    let all_from_cache = uncached_sigs.is_empty();
+
+    if !uncached_sigs.is_empty() {
+        let fetched: Vec<(String, NotifyVerification)> = stream::iter(uncached_sigs)
+            .map(|sig| {
+                let chain = Arc::clone(&state.chain);
+                let pda_ref = pda.clone();
+                async move {
+                    let outcome = chain.verify_solana_notify_tx(&pda_ref, &sig).await;
+                    (sig, outcome)
+                }
+            })
+            .buffer_unordered(SLICE_RPC_CONCURRENCY)
+            .collect()
+            .await;
+
+        let mut transient_err: Option<String> = None;
+        for (sig, outcome) in fetched {
+            match outcome {
+                NotifyVerification::Verified {
+                    row,
+                    signer,
+                    block_time,
+                } => {
+                    match record_solana_durable_row(
+                        &state.cache,
+                        &pda,
+                        &sig,
+                        &row,
+                        signer,
+                        block_time,
+                    ) {
+                        Ok(()) => {
+                            resolved_by_sig.insert(sig, row);
+                        }
+                        Err(CacheError::Blocked451(_)) => match state.cache.is_blocked(&pda) {
+                            Ok(Some(blocked)) => {
+                                return blocked_451_response(&pda, &blocked.reason);
+                            }
+                            Err(err) => {
+                                return json_error(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    err.to_string(),
+                                );
+                            }
+                            Ok(None) => {
+                                any_blocked = true;
+                            }
+                        },
+                        Err(err) => {
+                            return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
+                        }
+                    }
+                }
+                NotifyVerification::Unindexed
+                | NotifyVerification::FailedOnChain(_)
+                | NotifyVerification::ForeignTable(_) => {}
+                NotifyVerification::TransientRpcError(err) => {
+                    if transient_err.is_none() {
+                        transient_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = transient_err {
+            let mut res = json_error(
+                StatusCode::BAD_GATEWAY,
+                format!("upstream rpc error: {err}"),
+            );
+            res.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            return res;
+        }
+    }
+
+    let rows: Vec<Value> = requested_sigs
+        .iter()
+        .filter_map(|sig| resolved_by_sig.remove(sig))
+        .collect();
+    let row_count = rows.len();
+    let _ = state.verified.record_table_page_scan(
+        VerifiedIngestChain::IngestSolana,
+        requested_sigs.len(),
+        row_count,
+        false,
+    );
+
+    let mut res = Json(json!({
+        "tablePda": pda,
+        "rows": rows,
+        "count": row_count,
+        "cached": all_from_cache,
+    }))
+    .into_response();
+    insert_header(res.headers_mut(), "x-iq-verified", "true");
+    let cache_control = if any_blocked || row_count < requested_sigs.len() {
+        "no-store"
+    } else {
+        "public, max-age=60"
+    };
+    insert_header(res.headers_mut(), "cache-control", cache_control);
+    res
 }
 
 pub(crate) async fn evm_rows_handler(

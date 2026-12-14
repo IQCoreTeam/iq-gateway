@@ -589,6 +589,10 @@ impl CacheStore {
                 "DELETE FROM session_chunks WHERE tx_sig = ?1 OR session_pda = ?1",
                 params![target_id],
             )?;
+            conn.execute(
+                "DELETE FROM durable_row_index WHERE tx_id = ?1 OR table_name = ?1",
+                params![target_id],
+            )?;
         }
 
         let mut removed_bytes: u64 = 0;
@@ -1205,6 +1209,19 @@ impl CacheStore {
         let now = now_unix_secs();
         {
             let conn = self.conn.lock().map_err(|_| CacheError::LockPoisoned)?;
+            let denied_reason: Option<String> = conn
+                .query_row(
+                    "SELECT reason FROM blocked_content WHERE target_id = ?1 OR target_id = ?2 LIMIT 1",
+                    params![record.tx_id, record.table_name],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(reason) = denied_reason {
+                self.metrics
+                    .moderation_blocked_451_total
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(CacheError::Blocked451(reason));
+            }
             conn.execute(
                 "INSERT INTO durable_row_index(network, dbroot, table_name, tx_id, signer, block_time, row_json)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -1284,18 +1301,6 @@ impl CacheStore {
             None
         };
 
-        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<DurableRowRecord> {
-            Ok(DurableRowRecord {
-                network: r.get(0)?,
-                dbroot: r.get(1)?,
-                table_name: r.get(2)?,
-                tx_id: r.get(3)?,
-                signer: r.get(4)?,
-                block_time: r.get(5)?,
-                row_json: r.get(6)?,
-            })
-        };
-
         let mut out = Vec::new();
         if let Some((cursor_bt, cursor_tx)) = cursor_pos {
             let mut stmt = conn.prepare(
@@ -1320,7 +1325,7 @@ impl CacheStore {
                     cursor_tx,
                     limit_i64
                 ],
-                map_row,
+                durable_row_from_sql,
             )?;
             for row in rows {
                 out.push(row?);
@@ -1336,11 +1341,53 @@ impl CacheStore {
             )?;
             let rows = stmt.query_map(
                 params![network, dbroot, table_name, kind_filter, limit_i64],
-                map_row,
+                durable_row_from_sql,
             )?;
             for row in rows {
                 out.push(row?);
             }
+        }
+        Ok(out)
+    }
+
+    pub fn get_durable_rows_by_tx_ids(
+        &self,
+        network: &str,
+        dbroot: &str,
+        table_name: &str,
+        tx_ids: &[String],
+    ) -> Result<Vec<DurableRowRecord>, CacheError> {
+        if tx_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut bound: Vec<rusqlite::types::Value> = Vec::with_capacity(3 + tx_ids.len());
+        bound.push(rusqlite::types::Value::Text(network.to_string()));
+        bound.push(rusqlite::types::Value::Text(dbroot.to_string()));
+        bound.push(rusqlite::types::Value::Text(table_name.to_string()));
+        let mut placeholders = Vec::with_capacity(tx_ids.len());
+        for tx_id in tx_ids {
+            bound.push(rusqlite::types::Value::Text(tx_id.clone()));
+            placeholders.push(format!("?{}", bound.len()));
+        }
+        let sql = format!(
+            "SELECT network, dbroot, table_name, tx_id, signer, block_time, row_json
+             FROM durable_row_index
+             WHERE network = ?1 AND dbroot = ?2 AND table_name = ?3
+               AND tx_id IN ({})
+               AND NOT EXISTS (
+                   SELECT 1 FROM blocked_content b
+                   WHERE b.target_id = tx_id OR b.target_id = table_name
+               )",
+            placeholders.join(",")
+        );
+        let conn = self.conn.lock().map_err(|_| CacheError::LockPoisoned)?;
+        let mut stmt = conn.prepare(&sql)?;
+        let params_refs: Vec<&dyn rusqlite::ToSql> =
+            bound.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        let rows = stmt.query_map(params_refs.as_slice(), durable_row_from_sql)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
         }
         Ok(out)
     }
@@ -2136,6 +2183,18 @@ fn meta_path_for_bin(bin_path: &Path) -> PathBuf {
         s.push_str(".meta.json");
     }
     PathBuf::from(s)
+}
+
+fn durable_row_from_sql(r: &rusqlite::Row<'_>) -> rusqlite::Result<DurableRowRecord> {
+    Ok(DurableRowRecord {
+        network: r.get(0)?,
+        dbroot: r.get(1)?,
+        table_name: r.get(2)?,
+        tx_id: r.get(3)?,
+        signer: r.get(4)?,
+        block_time: r.get(5)?,
+        row_json: r.get(6)?,
+    })
 }
 
 fn remove_cache_file_and_meta(cache_dir: &Path, rel_path: &str) {

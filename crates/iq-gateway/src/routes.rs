@@ -242,6 +242,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(crate::routes_table::solana_table_index_handler),
         )
         .route(
+            "/table/{pda}/slice",
+            get(crate::routes_table::solana_slice_handler),
+        )
+        .route(
             "/table/{root}/{name}/rows",
             get(crate::routes_table::evm_rows_handler),
         )

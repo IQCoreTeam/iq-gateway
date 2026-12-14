@@ -13,7 +13,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use flate2::read::GzDecoder;
 use iq_gateway::auth::public_reader;
-use iq_gateway::cache::{CacheEntryType, CacheError};
+use iq_gateway::cache::{CacheEntryType, CacheError, DurableRowRecord};
 use iq_gateway::config::{GatewayConfig, NetworkMode, evm_network_spec};
 use iq_gateway::site::{rfc9530_sha256_digest, sandbox_subdomain_label, sha256_etag};
 use iq_gateway::verified::{
@@ -1653,5 +1653,547 @@ async fn test_all_four_gen_rust_state_machines_conformance() -> TestResult {
 
     let snap = v.snapshot();
     assert!(snap.transitions_executed >= 20);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_table_slice_validation_ordering_dedup_and_cap() -> TestResult {
+    let h = spawn_harness(None, 8, 32).await?;
+    let pda = make_sol_pubkey(110);
+
+    // 1. Invalid table PDA -> 400
+    let bad_pda = h
+        .client
+        .get(format!(
+            "{}/table/not-a-valid-pda/slice?sigs={}",
+            h.base_url,
+            make_sol_sig(1)
+        ))
+        .send()
+        .await?;
+    assert_eq!(bad_pda.status(), StatusCode::BAD_REQUEST);
+    let bad_pda_json: Value = bad_pda.json().await?;
+    assert_eq!(
+        bad_pda_json.get("error").and_then(Value::as_str),
+        Some("invalid table PDA")
+    );
+
+    // 2. Missing sigs query parameter -> 400 with exact upstream error shape
+    let missing_sigs = h
+        .client
+        .get(format!("{}/table/{pda}/slice", h.base_url))
+        .send()
+        .await?;
+    assert_eq!(missing_sigs.status(), StatusCode::BAD_REQUEST);
+    let missing_json: Value = missing_sigs.json().await?;
+    assert_eq!(
+        missing_json.get("error").and_then(Value::as_str),
+        Some("sigs query parameter required")
+    );
+
+    // 3. Empty sigs query parameter -> 400
+    let empty_sigs = h
+        .client
+        .get(format!("{}/table/{pda}/slice?sigs=", h.base_url))
+        .send()
+        .await?;
+    assert_eq!(empty_sigs.status(), StatusCode::BAD_REQUEST);
+    let empty_json: Value = empty_sigs.json().await?;
+    assert_eq!(
+        empty_json.get("error").and_then(Value::as_str),
+        Some("sigs query parameter required")
+    );
+
+    // 4. Commas-only sigs -> 400 "no signatures provided"
+    let commas_sigs = h
+        .client
+        .get(format!("{}/table/{pda}/slice?sigs=,,,", h.base_url))
+        .send()
+        .await?;
+    assert_eq!(commas_sigs.status(), StatusCode::BAD_REQUEST);
+    let commas_json: Value = commas_sigs.json().await?;
+    assert_eq!(
+        commas_json.get("error").and_then(Value::as_str),
+        Some("no signatures provided")
+    );
+
+    // 5. Invalid Solana signature -> 400
+    let bad_sig = h
+        .client
+        .get(format!(
+            "{}/table/{pda}/slice?sigs={},not-a-valid-sig",
+            h.base_url,
+            make_sol_sig(2)
+        ))
+        .send()
+        .await?;
+    assert_eq!(bad_sig.status(), StatusCode::BAD_REQUEST);
+    let bad_sig_json: Value = bad_sig.json().await?;
+    assert_eq!(
+        bad_sig_json.get("error").and_then(Value::as_str),
+        Some("invalid Solana signature")
+    );
+
+    // 6. More than SLICE_MAX (50) signatures -> 400 without hitting RPC
+    let fifty_one: Vec<String> = (100u8..151u8).map(make_sol_sig).collect();
+    let over_cap = h
+        .client
+        .get(format!(
+            "{}/table/{pda}/slice?sigs={}",
+            h.base_url,
+            fifty_one.join(",")
+        ))
+        .send()
+        .await?;
+    assert_eq!(over_cap.status(), StatusCode::BAD_REQUEST);
+    let over_cap_json: Value = over_cap.json().await?;
+    assert_eq!(
+        over_cap_json.get("error").and_then(Value::as_str),
+        Some("max 50 signatures per request")
+    );
+    assert_eq!(h.mock.sol_get_tx_calls.load(Ordering::SeqCst), 0);
+
+    // 7. Exactly SLICE_MAX (50) cached rows returned in exact requested order
+    let mut fifty_sigs = Vec::with_capacity(50);
+    for idx in 0u8..50u8 {
+        let sig = make_sol_sig(160u8.wrapping_add(idx));
+        let row_json = json!({
+            "__txSignature": sig,
+            "seq": idx,
+            "kind": "video",
+        })
+        .to_string();
+        h.state.cache.record_durable_row(
+            &DurableRowRecord {
+                network: "solana".to_string(),
+                dbroot: String::new(),
+                table_name: pda.clone(),
+                tx_id: sig.clone(),
+                signer: None,
+                block_time: Some(1_765_000_000 + i64::from(idx)),
+                row_json: row_json.clone(),
+            },
+            &pda,
+            &row_json,
+        )?;
+        fifty_sigs.push(sig);
+    }
+
+    let reversed: Vec<String> = fifty_sigs.iter().rev().cloned().collect();
+    let cap_ok = h
+        .client
+        .get(format!(
+            "{}/table/{pda}/slice?sigs={}",
+            h.base_url,
+            reversed.join(",")
+        ))
+        .send()
+        .await?;
+    assert_eq!(cap_ok.status(), StatusCode::OK);
+    let cap_json: Value = cap_ok.json().await?;
+    assert_eq!(
+        cap_json.get("tablePda").and_then(Value::as_str),
+        Some(pda.as_str())
+    );
+    assert_eq!(cap_json.get("count").and_then(Value::as_u64), Some(50));
+    assert_eq!(cap_json.get("cached").and_then(Value::as_bool), Some(true));
+    let cap_rows = cap_json
+        .get("rows")
+        .and_then(Value::as_array)
+        .ok_or("missing rows")?;
+    assert_eq!(cap_rows.len(), 50);
+    for (pos, expected_sig) in reversed.iter().enumerate() {
+        assert_eq!(
+            cap_rows[pos].get("__txSignature").and_then(Value::as_str),
+            Some(expected_sig.as_str())
+        );
+    }
+
+    // 8. Duplicate signatures are deduplicated while preserving first-seen order
+    let dup_query = format!(
+        "{},{},{},{},{}",
+        fifty_sigs[7], fifty_sigs[2], fifty_sigs[7], fifty_sigs[19], fifty_sigs[2]
+    );
+    let dup_resp = h
+        .client
+        .get(format!("{}/table/{pda}/slice?sigs={dup_query}", h.base_url))
+        .send()
+        .await?;
+    assert_eq!(dup_resp.status(), StatusCode::OK);
+    let dup_json: Value = dup_resp.json().await?;
+    assert_eq!(dup_json.get("count").and_then(Value::as_u64), Some(3));
+    let dup_sigs: Vec<&str> = dup_json["rows"]
+        .as_array()
+        .ok_or("missing rows")?
+        .iter()
+        .filter_map(|r| r.get("__txSignature").and_then(Value::as_str))
+        .collect();
+    assert_eq!(
+        dup_sigs,
+        vec![
+            fifty_sigs[7].as_str(),
+            fifty_sigs[2].as_str(),
+            fifty_sigs[19].as_str()
+        ]
+    );
+    assert_eq!(h.mock.sol_get_tx_calls.load(Ordering::SeqCst), 0);
+
+    // 9. OpenAPI schema exposes /table/{pda}/slice
+    let openapi: Value = h
+        .client
+        .get(format!("{}/openapi.json", h.base_url))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert!(openapi["paths"].get("/table/{pda}/slice").is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_table_slice_cache_hit_chain_fallback_headers_and_transient_error() -> TestResult {
+    let h = spawn_harness(None, 8, 32).await?;
+    let table_pda = make_sol_pubkey(120);
+    let other_pda = make_sol_pubkey(121);
+    let signer = make_sol_pubkey(122);
+    let video_src = make_sol_sig(129);
+
+    // Cached row without embedded __txSignature (verifies hydration for Blockzilla-style records)
+    let sig_cached = make_sol_sig(123);
+    let cached_raw = json!({
+        "src": make_sol_sig(128),
+        "title": "Cached SolTube Video",
+        "who": signer,
+    })
+    .to_string();
+    h.state.cache.record_durable_row(
+        &DurableRowRecord {
+            network: "solana".to_string(),
+            dbroot: String::new(),
+            table_name: table_pda.clone(),
+            tx_id: sig_cached.clone(),
+            signer: Some(signer.clone()),
+            block_time: Some(1_765_000_111),
+            row_json: cached_raw.clone(),
+        },
+        &table_pda,
+        &cached_raw,
+    )?;
+
+    // Uncached valid row in mock RPC referencing table_pda
+    let sig_rpc = make_sol_sig(124);
+    let rpc_row_str = json!({
+        "src": video_src,
+        "title": "Chain Fallback Video",
+        "who": signer,
+    })
+    .to_string();
+    h.mock.sol_txs.lock().await.insert(
+        sig_rpc.clone(),
+        sol_ok_tx(&rpc_row_str, &[&signer, &table_pda]),
+    );
+
+    // Foreign-table row (does not reference table_pda -> must be omitted)
+    let sig_foreign = make_sol_sig(125);
+    h.mock.sol_txs.lock().await.insert(
+        sig_foreign.clone(),
+        sol_ok_tx("{\"title\":\"Wrong Table\"}", &[&signer, &other_pda]),
+    );
+
+    // Failed on-chain tx (meta.err != null -> must be omitted)
+    let sig_failed = make_sol_sig(126);
+    h.mock.sol_txs.lock().await.insert(
+        sig_failed.clone(),
+        json!({
+            "meta": { "err": { "InstructionError": [0, "Custom"] } },
+            "transaction": { "message": { "accountKeys": [signer, table_pda] } },
+            "iq": { "data": "{\"title\":\"Failed Tx\"}" }
+        }),
+    );
+
+    // Unindexed tx (absent from mock RPC -> omitted)
+    let sig_unindexed = make_sol_sig(127);
+
+    // Mixed cache hit + chain fallback, with sig_rpc requested BEFORE sig_cached
+    let first = h
+        .client
+        .get(format!(
+            "{}/table/{table_pda}/slice?sigs={sig_rpc},{sig_foreign},{sig_cached},{sig_failed},{sig_unindexed}",
+            h.base_url
+        ))
+        .send()
+        .await?;
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(
+        first
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("*")
+    );
+    assert_eq!(
+        first
+            .headers()
+            .get("x-iq-verified")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    assert_eq!(
+        first
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let first_json: Value = first.json().await?;
+    assert_eq!(first_json["tablePda"], table_pda);
+    assert_eq!(first_json["cached"], false);
+    assert_eq!(first_json["count"], 2);
+    let rows = first_json["rows"].as_array().ok_or("missing rows")?;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["__txSignature"], sig_rpc);
+    assert_eq!(rows[0]["title"], "Chain Fallback Video");
+    assert_eq!(rows[0]["src"], video_src);
+    assert_eq!(rows[1]["__txSignature"], sig_cached);
+    assert_eq!(rows[1]["__signer"], signer);
+    assert_eq!(rows[1]["__blockTime"], 1_765_000_111);
+    assert_eq!(rows[1]["title"], "Cached SolTube Video");
+    // Exactly 4 RPC calls (sig_cached was served from durable cache)
+    assert_eq!(h.mock.sol_get_tx_calls.load(Ordering::SeqCst), 4);
+
+    // Second call for [sig_cached, sig_rpc] hits durable cache with 0 RPC calls and max-age=60
+    let second = h
+        .client
+        .get(format!(
+            "{}/table/{table_pda}/slice?sigs={sig_cached},{sig_rpc}",
+            h.base_url
+        ))
+        .send()
+        .await?;
+    assert_eq!(second.status(), StatusCode::OK);
+    assert_eq!(
+        second
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("public, max-age=60")
+    );
+    let second_json: Value = second.json().await?;
+    assert_eq!(second_json["cached"], true);
+    assert_eq!(second_json["count"], 2);
+    assert_eq!(second_json["rows"][0]["__txSignature"], sig_cached);
+    assert_eq!(second_json["rows"][1]["__txSignature"], sig_rpc);
+    assert_eq!(h.mock.sol_get_tx_calls.load(Ordering::SeqCst), 4);
+
+    // Transient RPC 429 fails closed with 502 no-store and recovers on retry
+    let sig_flaky = make_sol_sig(130);
+    h.mock.sol_txs.lock().await.insert(
+        sig_flaky.clone(),
+        sol_ok_tx("{\"title\":\"Recovered Row\"}", &[&signer, &table_pda]),
+    );
+    h.mock
+        .sol_transient_failures_left
+        .lock()
+        .await
+        .insert(sig_flaky.clone(), 1);
+    let flaky_502 = h
+        .client
+        .get(format!(
+            "{}/table/{table_pda}/slice?sigs={sig_flaky}",
+            h.base_url
+        ))
+        .send()
+        .await?;
+    assert_eq!(flaky_502.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        flaky_502
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let flaky_ok = h
+        .client
+        .get(format!(
+            "{}/table/{table_pda}/slice?sigs={sig_flaky}",
+            h.base_url
+        ))
+        .send()
+        .await?;
+    assert_eq!(flaky_ok.status(), StatusCode::OK);
+    let flaky_json: Value = flaky_ok.json().await?;
+    assert_eq!(flaky_json["count"], 1);
+    assert_eq!(flaky_json["rows"][0]["title"], "Recovered Row");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_table_slice_fail_closed_moderation_on_pda_and_individual_sig() -> TestResult {
+    let h = spawn_harness(None, 8, 32).await?;
+    let table_pda = make_sol_pubkey(140);
+    let signer = make_sol_pubkey(141);
+    let sig_a = make_sol_sig(142);
+    let sig_b = make_sol_sig(143);
+    let sig_c = make_sol_sig(144);
+    let sig_uncached_blocked = make_sol_sig(145);
+
+    for (sig, title) in [
+        (&sig_a, "Row A"),
+        (&sig_b, "Row B"),
+        (&sig_c, "Row C"),
+        (&sig_uncached_blocked, "Row D Blocked Before Read"),
+    ] {
+        h.mock.sol_txs.lock().await.insert(
+            sig.clone(),
+            sol_ok_tx(
+                &json!({ "title": title }).to_string(),
+                &[&signer, &table_pda],
+            ),
+        );
+    }
+
+    // Warm sig_a, sig_b, sig_c into durable cache via /slice
+    let warm = h
+        .client
+        .get(format!(
+            "{}/table/{table_pda}/slice?sigs={sig_a},{sig_b},{sig_c}",
+            h.base_url
+        ))
+        .send()
+        .await?;
+    assert_eq!(warm.status(), StatusCode::OK);
+    let warm_json: Value = warm.json().await?;
+    assert_eq!(warm_json["count"], 3);
+    let rpc_after_warm = h.mock.sol_get_tx_calls.load(Ordering::SeqCst);
+
+    // 1. Block individual cached sig_b and uncached sig_uncached_blocked
+    for target in [&sig_b, &sig_uncached_blocked] {
+        let blk = h
+            .client
+            .post(format!("{}/admin/block-data", h.base_url))
+            .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+            .json(&json!({ "id": target, "reason": "moderation test" }))
+            .send()
+            .await?;
+        assert_eq!(blk.status(), StatusCode::CREATED);
+    }
+
+    // Batch slice omits sig_b and sig_uncached_blocked without touching RPC, preserving [sig_a, sig_c]
+    let filtered = h
+        .client
+        .get(format!(
+            "{}/table/{table_pda}/slice?sigs={sig_a},{sig_b},{sig_uncached_blocked},{sig_c}",
+            h.base_url
+        ))
+        .send()
+        .await?;
+    assert_eq!(filtered.status(), StatusCode::OK);
+    assert_eq!(
+        filtered
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let filtered_json: Value = filtered.json().await?;
+    assert_eq!(filtered_json["count"], 2);
+    let filtered_sigs: Vec<&str> = filtered_json["rows"]
+        .as_array()
+        .ok_or("missing rows")?
+        .iter()
+        .filter_map(|r| r.get("__txSignature").and_then(Value::as_str))
+        .collect();
+    assert_eq!(filtered_sigs, vec![sig_a.as_str(), sig_c.as_str()]);
+    assert_eq!(
+        h.mock.sol_get_tx_calls.load(Ordering::SeqCst),
+        rpc_after_warm
+    );
+
+    // Single blocked sig never leaks and never hits RPC
+    let single_blocked = h
+        .client
+        .get(format!(
+            "{}/table/{table_pda}/slice?sigs={sig_b}",
+            h.base_url
+        ))
+        .send()
+        .await?;
+    assert_eq!(single_blocked.status(), StatusCode::OK);
+    assert_eq!(
+        single_blocked
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let single_json: Value = single_blocked.json().await?;
+    assert_eq!(single_json["count"], 0);
+    assert_eq!(single_json["rows"], json!([]));
+    assert_eq!(
+        h.mock.sol_get_tx_calls.load(Ordering::SeqCst),
+        rpc_after_warm
+    );
+
+    // 2. Block the entire table PDA -> HTTP 451 no-store with 0 RPC calls
+    let blk_pda = h
+        .client
+        .post(format!("{}/admin/block-data", h.base_url))
+        .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+        .json(&json!({ "id": table_pda, "reason": "table blocked" }))
+        .send()
+        .await?;
+    assert_eq!(blk_pda.status(), StatusCode::CREATED);
+
+    let pda_451 = h
+        .client
+        .get(format!(
+            "{}/table/{table_pda}/slice?sigs={sig_a},{sig_c}",
+            h.base_url
+        ))
+        .send()
+        .await?;
+    assert_eq!(pda_451.status(), StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS);
+    assert_eq!(
+        pda_451
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let pda_451_json: Value = pda_451.json().await?;
+    assert_eq!(pda_451_json["id"], table_pda);
+    assert_eq!(pda_451_json["reason"], "table blocked");
+    assert_eq!(
+        h.mock.sol_get_tx_calls.load(Ordering::SeqCst),
+        rpc_after_warm
+    );
+
+    // 3. Unblock table PDA -> non-blocked rows recover cleanly via chain fallback, sig_b stays suppressed
+    let unblk_pda = h
+        .client
+        .delete(format!("{}/admin/block-data/{table_pda}", h.base_url))
+        .header("authorization", format!("Bearer {ADMIN_TOKEN}"))
+        .send()
+        .await?;
+    assert_eq!(unblk_pda.status(), StatusCode::OK);
+
+    let recovered = h
+        .client
+        .get(format!(
+            "{}/table/{table_pda}/slice?sigs={sig_a},{sig_b},{sig_c}",
+            h.base_url
+        ))
+        .send()
+        .await?;
+    assert_eq!(recovered.status(), StatusCode::OK);
+    let recovered_json: Value = recovered.json().await?;
+    assert_eq!(recovered_json["count"], 2);
+    let recovered_sigs: Vec<&str> = recovered_json["rows"]
+        .as_array()
+        .ok_or("missing rows")?
+        .iter()
+        .filter_map(|r| r.get("__txSignature").and_then(Value::as_str))
+        .collect();
+    assert_eq!(recovered_sigs, vec![sig_a.as_str(), sig_c.as_str()]);
     Ok(())
 }

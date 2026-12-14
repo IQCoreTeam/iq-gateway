@@ -170,6 +170,7 @@ const HOME_HTML: &str = r#"<!doctype html>
 <div class="ep"><code>POST /v1/query</code><span class="desc">Structured SQLite query over indexed inscriptions (writers, tables, kinds, slot range)</span></div>
 <div class="ep"><code>GET /search?q=...</code><span class="desc">FTS5 full-text catalog search across rows and inscriptions</span></div>
 <div class="ep"><code>GET /table/{pda}/rows?kind=</code><span class="desc">Durable SQLite-indexed rows with optional kind filter + background head refresh</span></div>
+<div class="ep"><code>GET /table/{pda}/slice?sigs=</code><span class="desc">Fetch up to 50 table rows by signature in requested order (cache-first + verified chain fallback)</span></div>
 <div class="ep"><code>POST /table/{pda}/notify</code><span class="desc">Fail-closed on-chain verified row ingest + async media pre-warm + SSE fan-out</span></div>
 <div class="ep"><code>GET /table/{pda}/subscribe</code><span class="desc">Bounded SSE live stream (hello / row / 30s ping)</span></div>
 <div class="ep"><code>GET /data/{id} · /meta/{id} · /img/{id} · /view/{id}</code><span class="desc">Verified asset data, metadata, SolTube poster unwrap, CSP-sandboxed viewer</span></div>
@@ -835,6 +836,11 @@ pub fn build_openapi_spec(version: &str) -> Value {
             "/table/{pda}/rows",
             "get",
             "Paginated Solana table rows with optional ?kind= filter and background head refresh",
+        ),
+        (
+            "/table/{pda}/slice",
+            "get",
+            "Fetch up to 50 Solana table rows by comma-separated ?sigs= in requested order (451-safe)",
         ),
         (
             "/table/{pda}/notify",
