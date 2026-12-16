@@ -2,7 +2,7 @@ import { test, expect } from "bun:test";
 import "./helpers/cache-fixture";
 import { Hono } from "hono";
 import bs58 from "bs58";
-import { mediaRouter, mediaCache } from "../src/routes/media";
+import { mediaRouter, mediaCache, isDeclaredNonMedia } from "../src/routes/media";
 import { getDiskCache } from "../src/cache";
 
 let serial = 1;
@@ -197,4 +197,58 @@ test("a size the file declares never refuses it", async () => {
   expect((await app.request(`/media/${id}`)).status).toBe(202); // it is rebuilt, not refused
   await new Promise((resolve) => setTimeout(resolve, 30));
   expect((await app.request(`/media/${id}`)).status).toBe(200);
+});
+
+test("large non-media inscriptions return 415 immediately without entering the rebuild queue", async () => {
+  const modelId = bs58.encode(Buffer.alloc(64, 240));
+  const videoId = bs58.encode(Buffer.alloc(64, 241));
+  let metaCalls = 0;
+  const readCalls: string[] = [];
+  const app = new Hono();
+  app.use("*", async (c, next) => {
+    c.set("chain", {
+      kind: "solana",
+      network: "solana",
+      declaredMediaMeta: async (id: string) => {
+        metaCalls++;
+        if (id === modelId) return { encodedBytes: 1_270_000_000, filetype: "application/octet-stream" };
+        return { encodedBytes: 25 * 1024 * 1024, filetype: "video/mp4" };
+      },
+      readSingleRow: async (id: string) => {
+        readCalls.push(id);
+        return { body: "data:video/mp4;base64,AQIDBA==" };
+      },
+    });
+    await next();
+  });
+  app.route("/media", mediaRouter);
+
+  // Non-media binary blob is rejected at once and never invokes readSingleRow
+  expect((await app.request(`/media/${modelId}`)).status).toBe(415);
+  expect(readCalls).toEqual([]);
+  // Subsequent requests hit the cached refusal without touching chain metadata again
+  const callsAfterFirst = metaCalls;
+  expect((await app.request(`/media/${modelId}`)).status).toBe(415);
+  expect(metaCalls).toBe(callsAfterFirst);
+
+  // Real video immediately queues and finishes without waiting behind the model
+  expect((await app.request(`/media/${videoId}`)).status).toBe(202);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  expect((await app.request(`/media/${videoId}`)).status).toBe(200);
+  expect(readCalls).toEqual([videoId]);
+});
+
+test("isDeclaredNonMedia rejects binary/active types while allowing media and JSON/text envelopes", () => {
+  expect(isDeclaredNonMedia("application/octet-stream")).toBe(true);
+  expect(isDeclaredNonMedia("text/html; charset=utf-8")).toBe(true);
+  expect(isDeclaredNonMedia("image/svg+xml")).toBe(true);
+  expect(isDeclaredNonMedia("application/pdf")).toBe(true);
+  expect(isDeclaredNonMedia("video/mp4")).toBe(false);
+  expect(isDeclaredNonMedia("image/webp")).toBe(false);
+  expect(isDeclaredNonMedia("audio/wav")).toBe(false);
+  expect(isDeclaredNonMedia("json")).toBe(false);
+  expect(isDeclaredNonMedia("application/json")).toBe(false);
+  expect(isDeclaredNonMedia("text/plain")).toBe(false);
+  expect(isDeclaredNonMedia(undefined)).toBe(false);
+  expect(isDeclaredNonMedia("")).toBe(false);
 });
