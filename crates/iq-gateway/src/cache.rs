@@ -1728,6 +1728,24 @@ impl CacheStore {
         Ok(present)
     }
 
+    pub fn present_session_chunk_sigs(
+        &self,
+        session_pda: &str,
+        writer: &str,
+    ) -> Result<HashSet<String>, CacheError> {
+        let conn = self.conn.lock().map_err(|_| CacheError::LockPoisoned)?;
+        let mut sigs = HashSet::new();
+        let mut stmt = conn.prepare_cached(
+            "SELECT tx_sig FROM session_chunks
+             WHERE session_pda = ?1 AND writer = ?2 AND tx_sig IS NOT NULL AND tx_sig != ''",
+        )?;
+        let rows = stmt.query_map(params![session_pda, writer], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            sigs.insert(row?);
+        }
+        Ok(sigs)
+    }
+
     pub fn read_session_chunk(
         &self,
         session_pda: &str,

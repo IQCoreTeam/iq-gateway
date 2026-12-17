@@ -1119,6 +1119,14 @@ impl ChainClient {
             before = last_sig;
         }
 
+        let cached_sigs = self
+            .cache
+            .present_session_chunk_sigs(session_pda, writer_pubkey)
+            .unwrap_or_default();
+        if !cached_sigs.is_empty() {
+            sigs.retain(|sig| !cached_sigs.contains(sig));
+        }
+
         let concurrency = if self.config.helius_enabled {
             SESSION_FETCH_CONCURRENCY_HELIUS
         } else {
@@ -1272,17 +1280,23 @@ impl ChainClient {
         resolved_total: Option<usize>,
         present: &mut HashSet<u32>,
     ) {
-        let Some(helius_url) = self
+        let helius_urls: Vec<&str> = self
             .config
             .solana_rpc_endpoints
             .iter()
-            .find(|u| u.contains("helius-rpc.com") || u.contains("helius.dev"))
-        else {
+            .map(String::as_str)
+            .filter(|u| u.contains("helius-rpc.com") || u.contains("helius.dev"))
+            .collect();
+        if helius_urls.is_empty() {
             return;
-        };
+        }
 
+        const GTFA_PAGE_MAX_ATTEMPTS: usize = 4;
         let mut pagination_token: Option<String> = None;
-        let max_pages = resolved_total.map_or(1000, |t| t.div_ceil(100) + 10);
+        let max_pages = resolved_total.map_or(1000, |t| {
+            t.div_ceil(100).saturating_mul(2).saturating_add(100)
+        });
+        let mut endpoint_cursor = 0usize;
         for _ in 0..max_pages {
             let mut opts = json!({
                 "limit": 100,
@@ -1292,22 +1306,38 @@ impl ChainClient {
             if let Some(ref tok) = pagination_token {
                 opts["paginationToken"] = Value::String(tok.clone());
             }
-            let Ok(res) = self
-                .solana_rpc_single(
-                    helius_url,
-                    "getTransactionsForAddress",
-                    &json!([session_pda, opts]),
-                )
-                .await
-            else {
+            let params = json!([session_pda, opts]);
+            let mut page_res: Option<Value> = None;
+            for attempt in 0..GTFA_PAGE_MAX_ATTEMPTS {
+                let url = helius_urls[(endpoint_cursor + attempt) % helius_urls.len()];
+                match self
+                    .solana_rpc_single(url, "getTransactionsForAddress", &params)
+                    .await
+                {
+                    Ok(v) => {
+                        endpoint_cursor = (endpoint_cursor + attempt) % helius_urls.len();
+                        page_res = Some(v);
+                        break;
+                    }
+                    Err(e) => {
+                        let non_retryable = e.contains("-32601")
+                            || e.contains("Method not found")
+                            || e.contains("solana rpc http 401")
+                            || e.contains("solana rpc http 403");
+                        if non_retryable || attempt + 1 >= GTFA_PAGE_MAX_ATTEMPTS {
+                            break;
+                        }
+                        let backoff_ms = 250u64.saturating_mul(1u64 << attempt.min(4));
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    }
+                }
+            }
+            let Some(res) = page_res else {
                 return;
             };
             let Some(data) = res.get("data").and_then(Value::as_array) else {
                 return;
             };
-            if data.is_empty() {
-                break;
-            }
             let mut batch = Vec::new();
             for tx in data {
                 let slot = tx.get("slot").and_then(Value::as_u64);
@@ -1342,13 +1372,15 @@ impl ChainClient {
             {
                 break;
             }
-            pagination_token = res
+            let next_token = res
                 .get("paginationToken")
                 .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
-            if pagination_token.is_none() || data.len() < 100 {
+            if next_token.is_none() || next_token == pagination_token {
                 break;
             }
+            pagination_token = next_token;
         }
     }
 
@@ -3120,5 +3152,245 @@ mod tests {
             }
         });
         assert!(extract_send_code_from_rpc_tx(&unsigned_hop, &writer).is_none());
+    }
+
+    fn encode_test_post_chunk(index: u32, chunk: &str) -> String {
+        let mut out = Vec::new();
+        out.extend_from_slice(&crate::tx_filter::POST_CHUNK_DISCRIMINATOR);
+        out.extend_from_slice(&index.to_le_bytes());
+        let len = u32::try_from(chunk.len()).unwrap_or(0);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(chunk.as_bytes());
+        out.push(0);
+        out.push(0);
+        bs58::encode(out).into_string()
+    }
+
+    #[tokio::test]
+    async fn gtfa_retries_short_pages_and_fallback_skips_cached_sigs() {
+        use axum::{Router, extract::State, http::StatusCode, routing::post};
+        use std::sync::atomic::AtomicUsize;
+
+        let writer = bs58::encode([33u8; 32]).into_string();
+        let session = bs58::encode([44u8; 32]).into_string();
+        let sig0 = bs58::encode([50u8; 64]).into_string();
+        let sig1 = bs58::encode([51u8; 64]).into_string();
+        let sig2 = bs58::encode([52u8; 64]).into_string();
+
+        let make_tx = |sig: &str, idx: u32, text: &str| {
+            json!({
+                "slot": 100u64 + u64::from(idx),
+                "meta": { "err": Value::Null },
+                "transaction": {
+                    "signatures": [sig],
+                    "message": {
+                        "header": { "numRequiredSignatures": 1 },
+                        "accountKeys": [
+                            { "pubkey": writer, "signer": true, "writable": true },
+                            { "pubkey": session, "signer": false, "writable": true },
+                            { "pubkey": IQLABS_PROGRAM_ID_STR, "signer": false, "writable": false }
+                        ],
+                        "instructions": [{
+                            "programId": IQLABS_PROGRAM_ID_STR,
+                            "accounts": [writer, session],
+                            "data": encode_test_post_chunk(idx, text)
+                        }]
+                    }
+                }
+            })
+        };
+
+        #[derive(Clone)]
+        struct MockState {
+            gtfa_page2_attempts: Arc<AtomicUsize>,
+            get_tx_sigs: Arc<std::sync::Mutex<Vec<String>>>,
+            tx0: Value,
+            tx1: Value,
+            tx2: Value,
+            sig0: String,
+            sig1: String,
+            sig2: String,
+        }
+
+        let mock_state = MockState {
+            gtfa_page2_attempts: Arc::new(AtomicUsize::new(0)),
+            get_tx_sigs: Arc::new(std::sync::Mutex::new(Vec::new())),
+            tx0: make_tx(&sig0, 0, "hello "),
+            tx1: make_tx(&sig1, 1, "solana "),
+            tx2: make_tx(&sig2, 2, "world"),
+            sig0: sig0.clone(),
+            sig1: sig1.clone(),
+            sig2: sig2.clone(),
+        };
+
+        let app = Router::new()
+            .route(
+                "/helius-rpc.com",
+                post(
+                    |State(st): State<MockState>, axum::Json(body): axum::Json<Value>| async move {
+                        let method = body
+                            .get("method")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        match method {
+                            "getTransactionsForAddress" => {
+                                let tok = body
+                                    .pointer("/params/1/paginationToken")
+                                    .and_then(Value::as_str);
+                                match tok {
+                                    None => (
+                                        StatusCode::OK,
+                                        axum::Json(json!({
+                                            "jsonrpc": "2.0",
+                                            "id": 1,
+                                            "result": {
+                                                "data": [st.tx0],
+                                                "paginationToken": "cursor-2"
+                                            }
+                                        })),
+                                    ),
+                                    Some("cursor-2") => {
+                                        let n = st
+                                            .gtfa_page2_attempts
+                                            .fetch_add(1, Ordering::SeqCst);
+                                        if n == 0 {
+                                            return (
+                                                StatusCode::TOO_MANY_REQUESTS,
+                                                axum::Json(json!({ "error": "429" })),
+                                            );
+                                        }
+                                        // Return chunk 1 only so chunk 2 exercises the cached-sig-skipping fallback
+                                        (
+                                            StatusCode::OK,
+                                            axum::Json(json!({
+                                                "jsonrpc": "2.0",
+                                                "id": 1,
+                                                "result": {
+                                                    "data": [st.tx1]
+                                                }
+                                            })),
+                                        )
+                                    }
+                                    _ => (
+                                        StatusCode::OK,
+                                        axum::Json(json!({
+                                            "jsonrpc": "2.0",
+                                            "id": 1,
+                                            "result": { "data": [] }
+                                        })),
+                                    ),
+                                }
+                            }
+                            "getSignaturesForAddress" => (
+                                StatusCode::OK,
+                                axum::Json(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 1,
+                                    "result": [
+                                        { "signature": st.sig2, "err": Value::Null },
+                                        { "signature": st.sig1, "err": Value::Null },
+                                        { "signature": st.sig0, "err": Value::Null }
+                                    ]
+                                })),
+                            ),
+                            "getTransaction" => {
+                                let sig = body
+                                    .pointer("/params/0")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string();
+                                if let Ok(mut guard) = st.get_tx_sigs.lock() {
+                                    guard.push(sig.clone());
+                                }
+                                let tx = if sig == st.sig2 {
+                                    st.tx2
+                                } else if sig == st.sig1 {
+                                    st.tx1
+                                } else {
+                                    st.tx0
+                                };
+                                (
+                                    StatusCode::OK,
+                                    axum::Json(json!({
+                                        "jsonrpc": "2.0",
+                                        "id": 1,
+                                        "result": tx
+                                    })),
+                                )
+                            }
+                            _ => (
+                                StatusCode::OK,
+                                axum::Json(json!({ "jsonrpc": "2.0", "id": 1, "result": Value::Null })),
+                            ),
+                        }
+                    },
+                ),
+            )
+            .with_state(mock_state.clone());
+
+        let Ok(listener) = tokio::net::TcpListener::bind("127.0.0.1:0").await else {
+            return;
+        };
+        let Ok(addr) = listener.local_addr() else {
+            return;
+        };
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = tempfile::tempdir();
+        let Ok(tmp) = tmp else {
+            server_task.abort();
+            return;
+        };
+        let metrics = Arc::new(crate::metrics::GatewayMetrics::default());
+        let verified = Arc::new(crate::verified::VerifiedControllers::new(Arc::clone(
+            &metrics,
+        )));
+        let Ok(cache) = crate::cache::CacheStore::open(
+            tmp.path().to_path_buf(),
+            64 * 1024 * 1024,
+            Arc::clone(&metrics),
+            Arc::clone(&verified),
+        ) else {
+            server_task.abort();
+            return;
+        };
+        let cache = Arc::new(cache);
+        let cfg = GatewayConfig {
+            cache_dir: tmp.path().to_path_buf(),
+            helius_enabled: true,
+            solana_rpc_endpoints: vec![format!("http://{addr}/helius-rpc.com")],
+            ..GatewayConfig::default()
+        };
+        let Ok(client) = ChainClient::new(cfg, Arc::clone(&cache), metrics, verified) else {
+            server_task.abort();
+            return;
+        };
+
+        let outcome = client
+            .ensure_session_chunks_in_cache(&session, &writer, Some(3))
+            .await;
+        assert!(matches!(outcome, ReadOutcome::Found(3)));
+
+        // Page 2 had to retry once after 429 (2 attempts total) despite short page 1 (< 100 items)
+        assert_eq!(mock_state.gtfa_page2_attempts.load(Ordering::SeqCst), 2);
+        // Chunks 0 and 1 were cached by gTFA, so fallback getTransaction MUST ONLY fetch sig2!
+        let fetched = mock_state
+            .get_tx_sigs
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        assert_eq!(fetched, vec![sig2.clone()]);
+
+        let cached_sigs = cache
+            .present_session_chunk_sigs(&session, &writer)
+            .unwrap_or_default();
+        assert_eq!(cached_sigs.len(), 3);
+        assert!(cached_sigs.contains(&sig0));
+        assert!(cached_sigs.contains(&sig1));
+        assert!(cached_sigs.contains(&sig2));
+
+        server_task.abort();
     }
 }
