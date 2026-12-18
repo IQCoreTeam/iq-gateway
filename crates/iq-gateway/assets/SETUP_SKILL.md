@@ -32,7 +32,7 @@ Use this skill whenever a human asks you to deploy, upgrade, migrate, or verify 
 | **Rust v2 (`vibestack-rust`)** | Production VPS, Akash, low-RAM boxes, all-in-one binary | ~30-80 MiB RSS | **Built-in** (zero sidecar) | **Built-in** (`--features blockzilla-r2`) |
 | **Bun/TS v2 (`vibestack-next`)** | Upstream IQCoreTeam parity, JS/TS hacking | ~150-350 MiB RSS | Via `IQ_TPU_RELAY_URL` sidecar | Via `BLOCKZILLA_GETBLOCK_URL` fallback |
 
-Both tracks share the same **221/221 Dafny-verified specs**, multi-chain routing (`solana`, `sepolia`, `monad`, `monadTestnet`, `robinhood`), SQLite WAL + FTS5 `/search`, stream-to-disk `/media/:id`, composite `(sha256, network)` `/dedup/:sha256`, PR `#40` chunked `/site` (`HTTP 206`), `_site.json` policy, HTTP `451` moderation, and `POST /v1/query`.
+Both tracks share the same **221/221 Dafny-verified specs**, multi-chain routing (`solana`, `sepolia`, `monad`, `monadTestnet`, `robinhood`, `bsc`), SQLite WAL + FTS5 `/search`, stream-to-disk `/media/:id`, composite `(sha256, network)` `/dedup/:sha256`, PR `#40` chunked `/site` (`HTTP 206`), `_site.json` policy, HTTP `451` moderation, and `POST /v1/query`.
 
 ---
 

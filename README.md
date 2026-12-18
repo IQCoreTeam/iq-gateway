@@ -3,7 +3,7 @@
 Formally verified, Dafny-proved (**221/221 obligations**), single-binary native Rust implementation of **IQ Gateway v2** (`#![forbid(unsafe_code)]`, Rust edition 2024, zero `unwrap`/`expect`/`panic` in production code).
 
 One single binary gives you:
-- **Multi-chain HTTP cache** (`solana` + `sepolia`, `monad`, `monadTestnet`, `robinhood`)
+- **Multi-chain HTTP cache** (`solana` + `sepolia`, `monad`, `monadTestnet`, `robinhood`, `bsc`)
 - **PR `#40` Verified Chunked `/site` streaming** (`HTTP 206`/`416` + `HEAD` + `$CACHE_DIR/site-verified-objects` LRU + sanitized `_site.json` policy)
 - **Stream-to-Disk Media & SolTube engine** (`base64`/`z85`/`base128`, flat RAM, passive HLS `.m3u8`/`.ts`, composite `(sha256, network)` `/dedup/:sha256`, SolTube poster `/img` unwrap)
 - **Embedded In-Process QUIC TPU Relay + Verified Staged Ingest** (`POST /tpu/blast` + `0` `getTransaction` chunk reads on large uploads — zero sidecar required)

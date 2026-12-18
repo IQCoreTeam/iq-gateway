@@ -2197,3 +2197,128 @@ async fn test_table_slice_fail_closed_moderation_on_pda_and_individual_sig() -> 
     assert_eq!(recovered_sigs, vec![sig_a.as_str(), sig_c.as_str()]);
     Ok(())
 }
+
+#[tokio::test]
+async fn test_bsc_health_and_network_routing_parity() -> TestResult {
+    let h = spawn_harness(None, 8, 32).await?;
+
+    // 1. /health chains includes "bsc"
+    let health_resp = h.client.get(format!("{}/health", h.base_url)).send().await?;
+    assert_eq!(health_resp.status(), StatusCode::OK);
+    let health_json: Value = health_resp.json().await?;
+    let chains: Vec<&str> = health_json["chains"]
+        .as_array()
+        .ok_or("missing chains array")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(chains.contains(&"bsc"), "chains missing bsc: {chains:?}");
+
+    // 2. ?network=bsc resolves /data/{txHash} via BSC RPC
+    let bsc_contract = evm_network_spec(NetworkMode::Bsc)
+        .ok_or("missing bsc spec")?
+        .contract_address;
+    let bsc_data_tx = make_evm_tx_hash(71);
+    h.mock.evm_txs.lock().await.insert(
+        bsc_data_tx.clone(),
+        json!({
+            "to": bsc_contract,
+            "from": VALID_EVM_WALLET_RICH,
+            "iq": { "data": "hello bsc mainnet", "metadata": "{\"chain\":\"bsc\"}" }
+        }),
+    );
+    h.mock
+        .evm_receipts
+        .lock()
+        .await
+        .insert(bsc_data_tx.clone(), json!({ "status": "0x1" }));
+
+    let data_resp = h
+        .client
+        .get(format!("{}/data/{bsc_data_tx}?network=bsc", h.base_url))
+        .send()
+        .await?;
+    assert_eq!(data_resp.status(), StatusCode::OK);
+    let data_json: Value = data_resp.json().await?;
+    assert_eq!(data_json["data"], "hello bsc mainnet");
+
+    // 3. /table/{root}/{table}/notify?network=bsc enforces BSC contract address and indexes rows
+    let bsc_wrong_to = make_evm_tx_hash(72);
+    h.mock.evm_txs.lock().await.insert(
+        bsc_wrong_to.clone(),
+        json!({
+            "to": "0x9999999999999999999999999999999999999999",
+            "from": VALID_EVM_WALLET_RICH,
+            "iq": { "dbRootId": "bscapp", "tableName": "board", "fnName": "dbCodeIn", "data": "{\"msg\":\"wrong_contract\"}" }
+        }),
+    );
+    h.mock
+        .evm_receipts
+        .lock()
+        .await
+        .insert(bsc_wrong_to.clone(), json!({ "status": "0x1" }));
+    let wrong_to_resp = h
+        .client
+        .post(format!(
+            "{}/table/bscapp/board/notify?network=bsc",
+            h.base_url
+        ))
+        .json(&json!({ "txHash": bsc_wrong_to }))
+        .send()
+        .await?;
+    assert_eq!(wrong_to_resp.status(), StatusCode::FORBIDDEN);
+
+    let bsc_good_row = make_evm_tx_hash(73);
+    h.mock.evm_txs.lock().await.insert(
+        bsc_good_row.clone(),
+        json!({
+            "to": bsc_contract,
+            "from": VALID_EVM_WALLET_RICH,
+            "iq": { "dbRootId": "bscapp", "tableName": "board", "fnName": "dbInstructionCodeIn", "data": "{\"msg\":\"bsc_verified_row\"}" }
+        }),
+    );
+    h.mock
+        .evm_receipts
+        .lock()
+        .await
+        .insert(bsc_good_row.clone(), json!({ "status": "0x1" }));
+    let notify_resp = h
+        .client
+        .post(format!(
+            "{}/table/bscapp/board/notify?network=bsc",
+            h.base_url
+        ))
+        .json(&json!({ "txHash": bsc_good_row }))
+        .send()
+        .await?;
+    assert_eq!(notify_resp.status(), StatusCode::OK);
+
+    let rows_resp = h
+        .client
+        .get(format!("{}/table/bscapp/board/rows?network=bsc", h.base_url))
+        .send()
+        .await?;
+    assert_eq!(rows_resp.status(), StatusCode::OK);
+    let rows_json: Value = rows_resp.json().await?;
+    assert_eq!(rows_json["count"], 1);
+
+    // 4. /dedup/{sha256}?network=bsc accepts bsc (404 unindexed) and rejects unknown networks (400)
+    let dummy_sha = "a".repeat(64);
+    let dedup_bsc = h
+        .client
+        .get(format!("{}/dedup/{dummy_sha}?network=bsc", h.base_url))
+        .send()
+        .await?;
+    assert_eq!(dedup_bsc.status(), StatusCode::NOT_FOUND);
+
+    let dedup_bad = h
+        .client
+        .get(format!("{}/dedup/{dummy_sha}?network=notachain", h.base_url))
+        .send()
+        .await?;
+    assert_eq!(dedup_bad.status(), StatusCode::BAD_REQUEST);
+    let bad_body = dedup_bad.text().await?;
+    assert!(bad_body.contains("bsc"), "error body missing bsc: {bad_body}");
+
+    Ok(())
+}

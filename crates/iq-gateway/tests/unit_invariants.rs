@@ -12,7 +12,10 @@ use iq_gateway::cache::{
     CacheEntryType, CacheStore, DurableRowRecord, TTL_ENS_SECS, TTL_INDEX_SECS, TTL_ROWS_SECS,
     TTL_SNS_SECS, TTL_USER_SECS,
 };
-use iq_gateway::config::{GatewayConfig, NetworkMode, parse_network, parse_size_bytes};
+use iq_gateway::config::{
+    DEFAULT_BSC_DEPLOY_BLOCK, GatewayConfig, NetworkMode, evm_network_spec, parse_network,
+    parse_size_bytes,
+};
 use iq_gateway::metrics::GatewayMetrics;
 use iq_gateway::site::{is_safe_site_path, parse_manifest};
 use iq_gateway::verified::VerifiedControllers;
@@ -55,9 +58,29 @@ fn test_per_type_ttls_and_network_parsing_and_constant_time_auth() -> TestResult
     assert_eq!(parse_network("monad")?, NetworkMode::Monad);
     assert_eq!(parse_network("monadTestnet")?, NetworkMode::MonadTestnet);
     assert_eq!(parse_network("robinhood")?, NetworkMode::Robinhood);
+    assert_eq!(parse_network("bsc")?, NetworkMode::Bsc);
+    assert_eq!(NetworkMode::Bsc.as_str(), "bsc");
+    assert!(NetworkMode::Bsc.is_evm());
+    assert!(NetworkMode::all_names().contains(&"bsc"));
+    assert!(NetworkMode::evm_networks().contains(&NetworkMode::Bsc));
+    let unknown_err = parse_network("unknown-chain")
+        .err()
+        .ok_or("expected unknown network error")?;
+    assert!(unknown_err.to_string().contains("bsc"));
     assert!(parse_network("__proto__").is_err());
     assert!(parse_network("constructor").is_err());
     assert!(parse_network("prototype").is_err());
+
+    let bsc_spec = evm_network_spec(NetworkMode::Bsc).ok_or("missing bsc spec")?;
+    assert_eq!(bsc_spec.network, NetworkMode::Bsc);
+    assert_eq!(bsc_spec.chain_id, 56);
+    assert_eq!(bsc_spec.default_rpc, "https://bsc-dataseed.bnbchain.org");
+    assert_eq!(
+        bsc_spec.contract_address,
+        "0x88af59e58C7E5DcbE7cc12972B90cff3fEEF7223"
+    );
+    assert_eq!(bsc_spec.currency, "BNB");
+    assert_eq!(bsc_spec.explorer, "https://bscscan.com");
 
     assert_eq!(parse_size_bytes("10GB"), Some(10 * 1024 * 1024 * 1024));
     assert_eq!(parse_size_bytes("64MB"), Some(64 * 1024 * 1024));
@@ -258,5 +281,49 @@ async fn test_sse_live_notify_push_and_site_path_traversal_400() -> TestResult {
     let row_text = std::str::from_utf8(&row_chunk)?;
     assert!(row_text.contains("event: row"));
     assert!(row_text.contains("live sse hello"));
+    Ok(())
+}
+
+#[test]
+fn test_bsc_env_overrides_and_deploy_block_defaults() -> TestResult {
+    let default_cfg = GatewayConfig::default();
+    assert_eq!(
+        default_cfg.evm_rpc_url(NetworkMode::Bsc),
+        Some("https://bsc-dataseed.bnbchain.org")
+    );
+    assert_eq!(
+        default_cfg.evm_contract_address(NetworkMode::Bsc),
+        Some("0x88af59e58C7E5DcbE7cc12972B90cff3fEEF7223")
+    );
+    assert_eq!(
+        default_cfg.evm_deploy_block(NetworkMode::Bsc),
+        Some(DEFAULT_BSC_DEPLOY_BLOCK)
+    );
+    assert_eq!(default_cfg.evm_deploy_block(NetworkMode::Bsc), Some(140_027_903));
+
+    let env_map: BTreeMap<&str, &str> = BTreeMap::from([
+        ("IQETH_RPC_ENDPOINT", "https://fallback-evm.example"),
+        ("IQETH_RPC_BSC", "https://bsc-custom.example/rpc"),
+        ("IQETH_DEPLOY_BLOCK_BSC", "145000000"),
+        ("IQETH_DEPLOY_BLOCK_SEPOLIA", "7000000"),
+        ("IQETH_DEFAULT_NETWORK", "bsc"),
+    ]);
+    let cfg = GatewayConfig::from_env_with(|k| env_map.get(k).map(|v| (*v).to_string()));
+    assert_eq!(
+        cfg.evm_rpc_url(NetworkMode::Bsc),
+        Some("https://bsc-custom.example/rpc")
+    );
+    assert_eq!(
+        cfg.evm_rpc_url(NetworkMode::Robinhood),
+        Some("https://fallback-evm.example")
+    );
+    assert_eq!(cfg.evm_deploy_block(NetworkMode::Bsc), Some(145_000_000));
+    assert_eq!(cfg.evm_deploy_block(NetworkMode::Sepolia), Some(7_000_000));
+    assert_eq!(cfg.default_evm_network, NetworkMode::Bsc);
+
+    // Invalid non-numeric deploy block keeps built-in BSC default.
+    let bad_env: BTreeMap<&str, &str> = BTreeMap::from([("IQETH_DEPLOY_BLOCK_BSC", "not-a-number")]);
+    let bad_cfg = GatewayConfig::from_env_with(|k| bad_env.get(k).map(|v| (*v).to_string()));
+    assert_eq!(bad_cfg.evm_deploy_block(NetworkMode::Bsc), Some(140_027_903));
     Ok(())
 }

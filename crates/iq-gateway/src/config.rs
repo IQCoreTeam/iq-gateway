@@ -28,6 +28,7 @@ pub const DEFAULT_SITE_CHUNK_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 pub const DEFAULT_BLOCKZILLA_TIMEOUT_MS: u64 = 2_500;
 pub const DEFAULT_BLOCKZILLA_ARCHIVE_URL: &str =
     "https://pub-97348740d6ef467aa2f1b4b62daa98dc.r2.dev/compact-v2/blockzilla-20261004";
+pub const DEFAULT_BSC_DEPLOY_BLOCK: u64 = 140_027_903;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum NetworkMode {
@@ -36,6 +37,7 @@ pub enum NetworkMode {
     Monad,
     MonadTestnet,
     Robinhood,
+    Bsc,
 }
 
 impl NetworkMode {
@@ -46,6 +48,7 @@ impl NetworkMode {
             Self::Monad => "monad",
             Self::MonadTestnet => "monadTestnet",
             Self::Robinhood => "robinhood",
+            Self::Bsc => "bsc",
         }
     }
 
@@ -54,7 +57,14 @@ impl NetworkMode {
     }
 
     pub fn all_names() -> &'static [&'static str] {
-        &["solana", "sepolia", "monad", "monadTestnet", "robinhood"]
+        &[
+            "solana",
+            "sepolia",
+            "monad",
+            "monadTestnet",
+            "robinhood",
+            "bsc",
+        ]
     }
 
     pub fn evm_networks() -> &'static [NetworkMode] {
@@ -63,6 +73,7 @@ impl NetworkMode {
             Self::Monad,
             Self::MonadTestnet,
             Self::Robinhood,
+            Self::Bsc,
         ]
     }
 }
@@ -112,13 +123,21 @@ pub fn evm_network_spec(network: NetworkMode) -> Option<EvmNetworkSpec> {
             currency: "ETH",
             explorer: "https://robinhoodchain.blockscout.com",
         }),
+        NetworkMode::Bsc => Some(EvmNetworkSpec {
+            network: NetworkMode::Bsc,
+            chain_id: 56,
+            default_rpc: "https://bsc-dataseed.bnbchain.org",
+            contract_address: "0x88af59e58C7E5DcbE7cc12972B90cff3fEEF7223",
+            currency: "BNB",
+            explorer: "https://bscscan.com",
+        }),
     }
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum NetworkError {
     #[error(
-        "invalid network '{0}': expected one of solana, sepolia, monad, monadTestnet, robinhood"
+        "invalid network '{0}': expected one of solana, sepolia, monad, monadTestnet, robinhood, bsc"
     )]
     UnknownNetwork(String),
     #[error("network '{0}' is not an EVM network")]
@@ -134,6 +153,7 @@ pub fn parse_network(raw: &str) -> Result<NetworkMode, NetworkError> {
         "monad" => Ok(NetworkMode::Monad),
         "monadTestnet" => Ok(NetworkMode::MonadTestnet),
         "robinhood" => Ok(NetworkMode::Robinhood),
+        "bsc" => Ok(NetworkMode::Bsc),
         other => Err(NetworkError::UnknownNetwork(other.to_string())),
     }
 }
@@ -277,6 +297,7 @@ pub struct GatewayConfig {
     pub blockzilla_archive_url: String,
     pub evm_rpc_endpoints: BTreeMap<NetworkMode, String>,
     pub evm_contract_overrides: BTreeMap<NetworkMode, String>,
+    pub evm_deploy_blocks: BTreeMap<NetworkMode, u64>,
     pub default_evm_network: NetworkMode,
     pub sse_max_per_table: usize,
     pub sse_max_global: usize,
@@ -295,6 +316,8 @@ impl Default for GatewayConfig {
                 evm_rpc_endpoints.insert(net, spec.default_rpc.to_string());
             }
         }
+        let mut evm_deploy_blocks = BTreeMap::new();
+        evm_deploy_blocks.insert(NetworkMode::Bsc, DEFAULT_BSC_DEPLOY_BLOCK);
         Self {
             host: DEFAULT_HOST.to_string(),
             port: DEFAULT_PORT,
@@ -315,6 +338,7 @@ impl Default for GatewayConfig {
             blockzilla_archive_url: DEFAULT_BLOCKZILLA_ARCHIVE_URL.to_string(),
             evm_rpc_endpoints,
             evm_contract_overrides: BTreeMap::new(),
+            evm_deploy_blocks,
             default_evm_network: NetworkMode::Sepolia,
             sse_max_per_table: DEFAULT_SSE_MAX_PER_TABLE,
             sse_max_global: DEFAULT_SSE_MAX_GLOBAL,
@@ -329,97 +353,92 @@ impl Default for GatewayConfig {
 
 impl GatewayConfig {
     pub fn from_env() -> Self {
+        Self::from_env_with(|key| std::env::var(key).ok())
+    }
+
+    pub fn from_env_with<F>(mut get_env: F) -> Self
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
         let mut cfg = Self::default();
 
-        if let Ok(host) = std::env::var("HOST")
+        if let Some(host) = get_env("HOST")
             && !host.trim().is_empty()
         {
             cfg.host = host.trim().to_string();
         }
-        if let Ok(port_str) = std::env::var("PORT")
+        if let Some(port_str) = get_env("PORT")
             && let Ok(port) = port_str.trim().parse::<u16>()
         {
             cfg.port = port;
         }
-        if let Ok(dir) = std::env::var("CACHE_DIR")
+        if let Some(dir) = get_env("CACHE_DIR")
             && !dir.trim().is_empty()
         {
             cfg.cache_dir = PathBuf::from(dir.trim());
         }
-        if let Ok(size_str) = std::env::var("MAX_CACHE_SIZE")
+        if let Some(size_str) = get_env("MAX_CACHE_SIZE")
             && let Some(bytes) = parse_size_bytes(&size_str)
         {
             cfg.max_cache_bytes = bytes;
         }
-        if let Ok(raw) = std::env::var("SITE_CHUNK_CACHE_BYTES")
+        if let Some(raw) = get_env("SITE_CHUNK_CACHE_BYTES")
             && let Ok(bytes) = raw.trim().parse::<u64>()
         {
             cfg.site_chunk_cache_bytes = bytes;
         }
-        if let Some(mib_str) = std::env::var("IQ_MAX_MEDIA_MIB")
-            .ok()
+        if let Some(mib_str) = get_env("IQ_MAX_MEDIA_MIB")
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                std::env::var("MAX_MEDIA_MIB")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            })
+            .or_else(|| get_env("MAX_MEDIA_MIB").filter(|s| !s.trim().is_empty()))
             && let Some(mib) = parse_media_mib(&mib_str)
         {
             cfg.max_media_mib = mib;
         }
-        if let Ok(dir) = std::env::var("IQ_STAGED_CHUNK_DIR")
+        if let Some(dir) = get_env("IQ_STAGED_CHUNK_DIR")
             && !dir.trim().is_empty()
         {
             cfg.staged_chunk_dir = Some(PathBuf::from(dir.trim()));
         }
-        if let Ok(raw) = std::env::var("IQ_TPU_STAGE_MAX_FILES")
+        if let Some(raw) = get_env("IQ_TPU_STAGE_MAX_FILES")
             && let Ok(n) = raw.trim().parse::<usize>()
             && n > 0
         {
             cfg.tpu.stage_max_files = n;
         }
-        if let Ok(raw) = std::env::var("IQ_TPU_STAGE_MAX_BYTES")
+        if let Some(raw) = get_env("IQ_TPU_STAGE_MAX_BYTES")
             && let Some(bytes) = parse_size_bytes(&raw)
             && bytes > 0
         {
             cfg.tpu.stage_max_bytes = bytes;
         }
-        if let Ok(tpu_mode) = std::env::var("IQ_TPU_MODE") {
+        if let Some(tpu_mode) = get_env("IQ_TPU_MODE") {
             let trimmed = tpu_mode.trim().to_ascii_lowercase();
             match trimmed.as_str() {
                 "local-mock" => {
-                    let validators = std::env::var("IQ_TPU_MOCK_VALIDATORS")
-                        .ok()
+                    let validators = get_env("IQ_TPU_MOCK_VALIDATORS")
                         .and_then(|v| v.trim().parse::<usize>().ok())
                         .filter(|&n| n > 0)
                         .unwrap_or(2);
                     cfg.tpu.mode = TpuMode::LocalMock { validators };
                 }
                 "mainnet" | "mainnet-dry-run" => {
-                    let rpc_url = std::env::var("IQ_TPU_RPC_URL")
-                        .ok()
+                    let rpc_url = get_env("IQ_TPU_RPC_URL")
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| DEFAULT_SOLANA_RPC.to_string());
                     let confirm_mainnet_send = trimmed == "mainnet"
                         && matches!(
-                            std::env::var("IQ_TPU_CONFIRM_MAINNET_SEND")
-                                .ok()
+                            get_env("IQ_TPU_CONFIRM_MAINNET_SEND")
                                 .as_deref()
                                 .map(str::trim),
                             Some("1" | "true" | "TRUE" | "yes")
                         );
-                    let lookahead_slots = std::env::var("IQ_TPU_LOOKAHEAD_SLOTS")
-                        .ok()
+                    let lookahead_slots = get_env("IQ_TPU_LOOKAHEAD_SLOTS")
                         .and_then(|v| v.trim().parse::<u64>().ok())
                         .filter(|&n| n >= 4)
                         .unwrap_or(16);
                     let prefer_forwards = matches!(
-                        std::env::var("IQ_TPU_PREFER_FORWARDS")
-                            .ok()
-                            .as_deref()
-                            .map(str::trim),
+                        get_env("IQ_TPU_PREFER_FORWARDS").as_deref().map(str::trim),
                         Some("1" | "true" | "TRUE")
                     );
                     cfg.tpu.mode = TpuMode::Mainnet {
@@ -432,20 +451,19 @@ impl GatewayConfig {
                 _ => {}
             }
         }
-        if let Ok(token) = std::env::var("ADMIN_TOKEN") {
+        if let Some(token) = get_env("ADMIN_TOKEN") {
             let trimmed = token.trim();
             if !trimmed.is_empty() {
                 cfg.admin_token = Some(trimmed.to_string());
             }
         }
-        if let Ok(domain) = std::env::var("SITE_SANDBOX_DOMAIN") {
+        if let Some(domain) = get_env("SITE_SANDBOX_DOMAIN") {
             let normalized = domain.trim().trim_start_matches('.').to_ascii_lowercase();
             if !normalized.is_empty() {
                 cfg.site_sandbox_domain = Some(normalized);
             }
         }
-        let cluster = std::env::var("SOLANA_CLUSTER")
-            .ok()
+        let cluster = get_env("SOLANA_CLUSTER")
             .map(|s| s.trim().to_ascii_lowercase())
             .unwrap_or_else(|| "mainnet-beta".to_string());
         let helius_base = match cluster.as_str() {
@@ -461,14 +479,9 @@ impl GatewayConfig {
             }
         };
         if let Some(base) = helius_base {
-            let raw_keys = std::env::var("HELIUS_API_KEYS")
-                .ok()
+            let raw_keys = get_env("HELIUS_API_KEYS")
                 .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    std::env::var("HELIUS_API_KEY")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                });
+                .or_else(|| get_env("HELIUS_API_KEY").filter(|s| !s.trim().is_empty()));
             if let Some(keys_str) = raw_keys {
                 for key in keys_str.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                     push_unique(format!("{base}/?api-key={key}"));
@@ -476,11 +489,11 @@ impl GatewayConfig {
                 }
             }
         }
-        if let Ok(list) = std::env::var("SOLANA_RPC_ENDPOINTS") {
+        if let Some(list) = get_env("SOLANA_RPC_ENDPOINTS") {
             for url in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                 push_unique(url.to_string());
             }
-        } else if let Ok(single) = std::env::var("SOLANA_RPC_ENDPOINT")
+        } else if let Some(single) = get_env("SOLANA_RPC_ENDPOINT")
             && !single.trim().is_empty()
         {
             push_unique(single);
@@ -488,37 +501,36 @@ impl GatewayConfig {
         if !solana_urls.is_empty() {
             cfg.solana_rpc_endpoints = solana_urls;
         }
-        if let Ok(backup) = std::env::var("SOLANA_BACKUP_RPC_URL")
+        if let Some(backup) = get_env("SOLANA_BACKUP_RPC_URL")
             && !backup.trim().is_empty()
         {
             cfg.solana_backup_rpc_url = Some(backup.trim().to_string());
         }
-        if let Ok(delay_str) = std::env::var("RPC_HEDGE_DELAY_MS")
+        if let Some(delay_str) = get_env("RPC_HEDGE_DELAY_MS")
             && let Ok(ms) = delay_str.trim().parse::<u64>()
         {
             cfg.rpc_hedge_delay_ms = ms;
         }
-        if let Ok(url) = std::env::var("BLOCKZILLA_GETBLOCK_URL") {
+        if let Some(url) = get_env("BLOCKZILLA_GETBLOCK_URL") {
             let trimmed = url.trim().trim_end_matches('/');
             if !trimmed.is_empty() {
                 cfg.blockzilla_getblock_url = Some(trimmed.to_string());
             }
         }
-        if let Ok(raw) = std::env::var("BLOCKZILLA_TIMEOUT_MS")
+        if let Some(raw) = get_env("BLOCKZILLA_TIMEOUT_MS")
             && let Ok(ms) = raw.trim().parse::<u64>()
             && ms >= 100
         {
             cfg.blockzilla_timeout_ms = ms;
         }
-        if let Ok(url) = std::env::var("BLOCKZILLA_ARCHIVE_URL") {
+        if let Some(url) = get_env("BLOCKZILLA_ARCHIVE_URL") {
             let trimmed = url.trim().trim_end_matches('/');
             if !trimmed.is_empty() {
                 cfg.blockzilla_archive_url = trimmed.to_string();
             }
         }
 
-        let fallback_evm = std::env::var("IQETH_RPC_ENDPOINT")
-            .ok()
+        let fallback_evm = get_env("IQETH_RPC_ENDPOINT")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
@@ -527,9 +539,10 @@ impl GatewayConfig {
             (NetworkMode::Monad, "IQETH_RPC_MONAD"),
             (NetworkMode::MonadTestnet, "IQETH_RPC_MONADTESTNET"),
             (NetworkMode::Robinhood, "IQETH_RPC_ROBINHOOD"),
+            (NetworkMode::Bsc, "IQETH_RPC_BSC"),
         ];
         for (net, key) in env_keys {
-            if let Ok(url) = std::env::var(key)
+            if let Some(url) = get_env(key)
                 && !url.trim().is_empty()
             {
                 cfg.evm_rpc_endpoints.insert(net, url.trim().to_string());
@@ -538,47 +551,62 @@ impl GatewayConfig {
             }
         }
 
-        if let Ok(def_net) = std::env::var("IQETH_DEFAULT_NETWORK")
+        let deploy_block_keys = [
+            (NetworkMode::Sepolia, "IQETH_DEPLOY_BLOCK_SEPOLIA"),
+            (NetworkMode::Monad, "IQETH_DEPLOY_BLOCK_MONAD"),
+            (NetworkMode::MonadTestnet, "IQETH_DEPLOY_BLOCK_MONADTESTNET"),
+            (NetworkMode::Robinhood, "IQETH_DEPLOY_BLOCK_ROBINHOOD"),
+            (NetworkMode::Bsc, "IQETH_DEPLOY_BLOCK_BSC"),
+        ];
+        for (net, key) in deploy_block_keys {
+            if let Some(raw) = get_env(key)
+                && let Ok(block) = raw.trim().parse::<u64>()
+            {
+                cfg.evm_deploy_blocks.insert(net, block);
+            }
+        }
+
+        if let Some(def_net) = get_env("IQETH_DEFAULT_NETWORK")
             && let Ok(parsed) = parse_network(def_net.trim())
             && parsed.is_evm()
         {
             cfg.default_evm_network = parsed;
         }
 
-        if let Ok(v) = std::env::var("SSE_MAX_PER_TABLE")
+        if let Some(v) = get_env("SSE_MAX_PER_TABLE")
             && let Ok(n) = v.trim().parse::<usize>()
             && n > 0
         {
             cfg.sse_max_per_table = n;
         }
-        if let Ok(v) = std::env::var("SSE_MAX_GLOBAL")
+        if let Some(v) = get_env("SSE_MAX_GLOBAL")
             && let Ok(n) = v.trim().parse::<usize>()
             && n > 0
         {
             cfg.sse_max_global = n;
         }
-        if let Ok(v) = std::env::var("IQ_BT_PEER_BIND")
+        if let Some(v) = get_env("IQ_BT_PEER_BIND")
             && !v.trim().is_empty()
         {
             cfg.bt_peer_bind = Some(v.trim().to_string());
         }
-        if let Ok(v) = std::env::var("IQ_BT_PUBLIC_ADDR")
+        if let Some(v) = get_env("IQ_BT_PUBLIC_ADDR")
             && !v.trim().is_empty()
         {
             cfg.bt_public_addr = Some(v.trim().to_string());
         }
-        if let Ok(v) = std::env::var("IQ_BT_UPSTREAM_GATEWAY") {
+        if let Some(v) = get_env("IQ_BT_UPSTREAM_GATEWAY") {
             let trimmed = v.trim().trim_end_matches('/');
             if !trimmed.is_empty() {
                 cfg.bt_upstream_gateway = Some(trimmed.to_string());
             }
         }
-        if let Ok(v) = std::env::var("IQ_BT_PEER_ONLY")
+        if let Some(v) = get_env("IQ_BT_PEER_ONLY")
             && matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES")
         {
             cfg.bt_peer_only = true;
         }
-        if let Ok(v) = std::env::var("VERSION")
+        if let Some(v) = get_env("VERSION")
             && !v.trim().is_empty()
         {
             cfg.version = v.trim().to_string();
@@ -589,6 +617,10 @@ impl GatewayConfig {
 
     pub fn evm_rpc_url(&self, net: NetworkMode) -> Option<&str> {
         self.evm_rpc_endpoints.get(&net).map(String::as_str)
+    }
+
+    pub fn evm_deploy_block(&self, net: NetworkMode) -> Option<u64> {
+        self.evm_deploy_blocks.get(&net).copied()
     }
 
     pub fn evm_contract_address(&self, net: NetworkMode) -> Option<&str> {
