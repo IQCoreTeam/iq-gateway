@@ -138,16 +138,19 @@ export function detectImageType(buf: Buffer): string | null {
   return null;
 }
 
+function assetReadSpeed() {
+  return assetReadRps === undefined
+    ? undefined
+    : { maxRps: assetReadRps, maxConcurrency: getQueueConfig().concurrency };
+}
+
 export async function readAsset(txSig: string) {
   const tx = await withRetry(() =>
     solConnection.getTransaction(txSig, { maxSupportedTransactionVersion: 1 }),
   );
   if (!tx) throw new Error("transaction not found");
 
-  const result = await iqlabs.reader.readUserInventoryCodeInFromTx(tx,
-    assetReadRps === undefined ? undefined : {
-      maxRps: assetReadRps, maxConcurrency: getQueueConfig().concurrency,
-    });
+  const result = await iqlabs.reader.readUserInventoryCodeInFromTx(tx, assetReadSpeed());
   const signer = tx.transaction.message.getAccountKeys().get(0)?.toBase58();
 
   return {
@@ -158,22 +161,38 @@ export async function readAsset(txSig: string) {
   };
 }
 
-// The encoded length an inscription declares in its own transaction, read
-// before any of its chunks. Rebuilding a file means decoding every chunk in
-// one stretch of this single thread, so a caller with a size limit asks this
-// first instead of assembling hundreds of megabytes only to refuse them.
+// The encoded length and declared filetype an inscription records in its own
+// finalize transaction, read before any of its chunks. Rebuilding a large file
+// reads thousands of chunks on this single thread, so /media checks this first
+// to reject non-media blobs (e.g. .gguf / application/octet-stream, text/html)
+// before queuing them ahead of real videos.
 // null when the transaction does not say (a table row, an inline write).
 const CHUNK_CHARS = { v1: 3600, legacy: 850 }; // the SDK's chunk sizes per transaction version
-export async function declaredEncodedSize(txSig: string): Promise<number | null> {
+export interface DeclaredMediaMeta {
+  encodedBytes: number | null;
+  filetype?: string;
+}
+export async function declaredMediaMeta(txSig: string): Promise<DeclaredMediaMeta | null> {
   try {
     const [{ metadata }, tx] = await Promise.all([
       iqlabs.reader.readInventoryMetadata(txSig),
       solConnection.getTransaction(txSig, { maxSupportedTransactionVersion: 1 }),
     ]);
-    const chunks = Number(JSON.parse(metadata).total_chunks);
-    if (!Number.isFinite(chunks) || !tx) return null;
-    return chunks * ((tx.version as unknown) === 1 ? CHUNK_CHARS.v1 : CHUNK_CHARS.legacy);
+    const parsed = JSON.parse(metadata) as Record<string, unknown>;
+    const chunks = Number(parsed?.total_chunks);
+    const encodedBytes = Number.isFinite(chunks) && chunks > 0 && tx
+      ? chunks * ((tx.version as unknown) === 1 ? CHUNK_CHARS.v1 : CHUNK_CHARS.legacy)
+      : null;
+    const rawType = typeof parsed?.filetype === "string" ? parsed.filetype.trim().toLowerCase() : "";
+    const filetype = rawType.length > 0 ? rawType : undefined;
+    if (encodedBytes === null && !filetype) return null;
+    return { encodedBytes, ...(filetype ? { filetype } : {}) };
   } catch { return null; }
+}
+
+export async function declaredEncodedSize(txSig: string): Promise<number | null> {
+  const meta = await declaredMediaMeta(txSig);
+  return meta?.encodedBytes ?? null;
 }
 
 export async function listUserAssets(userPubkey: string, limit = 20, before?: string) {
@@ -272,10 +291,16 @@ export async function readSingleRow(
       // a Helius raw tx — kills one redundant RPC on the Helius-succeeded-but-
       // undecodable path (see readMultipleRows fallback).
       const needTx = !preloaded || preloaded.signer === undefined || preloaded.blockTime === undefined;
-      const [codeIn, tx] = await Promise.all([
-        iqlabs.reader.readCodeIn(sig),
-        needTx ? solConnection.getTransaction(sig, { maxSupportedTransactionVersion: 1 }) : Promise.resolve(null),
-      ]);
+      const speed = assetReadSpeed();
+      let codeIn: { data: string | null; metadata: string };
+      let tx = null;
+      if (needTx) {
+        tx = await solConnection.getTransaction(sig, { maxSupportedTransactionVersion: 1 });
+        if (!tx) throw new Error("transaction not found");
+        codeIn = await iqlabs.reader.readUserInventoryCodeInFromTx(tx, speed);
+      } else {
+        codeIn = await iqlabs.reader.readCodeIn(sig, speed);
+      }
       const signer = preloaded?.signer ?? tx?.transaction.message.getAccountKeys().get(0)?.toBase58();
       const blockTime = preloaded?.blockTime ?? (tx?.blockTime ?? undefined);
       return formatRow(sig, codeIn.data, codeIn.metadata, signer, blockTime, preloaded?.onChainPath);
