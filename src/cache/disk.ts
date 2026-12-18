@@ -40,21 +40,27 @@ function pathFor(network: Network, type: string, key: string): string {
   return join(base, type, hashKey(key) + ext);
 }
 
-// Disk cache is permanent for immutable on-chain data (rows, meta, img).
-// User data is mutable (profile updates, connections) so it still expires.
-const DISK_TTL: Partial<Record<string, number>> = {
-  user: 2 * 60 * 1000,    // 2 minutes — mutable profile/connection data
+// Immutable on-chain payloads (meta, img, media, site, site-file) stay permanent on disk.
+// Mutable or derived caches (user, rows, sns, ens) expire so stale snapshots do not accumulate.
+const ROWS_DISK_TTL_MS = (() => {
+  const raw = Number(process.env.ROWS_DISK_TTL_MS);
+  return Number.isFinite(raw) && raw > 0 ? raw : 24 * 60 * 60 * 1000;
+})();
+
+export const DISK_TTL: Partial<Record<string, number>> = {
+  user: 2 * 60 * 1000,      // 2 minutes: mutable profile/connection data
+  rows: ROWS_DISK_TTL_MS,   // 24 hours: paginated row snapshots and indexes
+  sns: 24 * 60 * 60 * 1000, // 24 hours: mutable SNS domain records
+  ens: 24 * 60 * 60 * 1000, // 24 hours: mutable ENS domain records
 };
 
 type CacheType = "meta" | "img" | "media" | "rows" | "user" | "render" | "view" | "site" | "site-file" | "signer-index" | "sns" | "ens";
 
-// Where an entry's file is, or null when there is none. Large payloads are
-// read from here in pieces instead of being loaded whole.
-export async function diskCachePath(
+async function resolveDiskEntry(
   type: CacheType,
   key: string,
-  network: Network = DEFAULT_NETWORK,
-): Promise<string | null> {
+  network: Network,
+): Promise<{ path: string; createdAt: number } | null> {
   const sk = storeKey(network, type, key);
   const entry = await getEntry(sk, DISK_TTL[type]);
   if (!entry) return null;
@@ -63,10 +69,30 @@ export async function diskCachePath(
   // from a peer (where the stored path may be relative to a different
   // CACHE_DIR) still resolve.
   for (const path of [entry.path, pathFor(network, type, key)]) {
-    if (await Bun.file(path).exists()) return path;
+    if (await Bun.file(path).exists()) return { path, createdAt: entry.createdAt };
   }
   await removeEntry(sk);
   return null;
+}
+
+// Where an entry's file is, or null when there is none. Large payloads are
+// read from here in pieces instead of being loaded whole.
+export async function diskCachePath(
+  type: CacheType,
+  key: string,
+  network: Network = DEFAULT_NETWORK,
+): Promise<string | null> {
+  return (await resolveDiskEntry(type, key, network))?.path ?? null;
+}
+
+export async function getDiskCacheWithMeta(
+  type: CacheType,
+  key: string,
+  network: Network = DEFAULT_NETWORK,
+): Promise<{ data: Buffer; createdAt: number } | null> {
+  const entry = await resolveDiskEntry(type, key, network);
+  if (!entry) return null;
+  try { return { data: await readFile(entry.path), createdAt: entry.createdAt }; } catch { return null; }
 }
 
 export async function getDiskCache(
@@ -74,9 +100,7 @@ export async function getDiskCache(
   key: string,
   network: Network = DEFAULT_NETWORK,
 ): Promise<Buffer | null> {
-  const path = await diskCachePath(type, key, network);
-  if (!path) return null;
-  try { return await readFile(path); } catch { return null; }
+  return (await getDiskCacheWithMeta(type, key, network))?.data ?? null;
 }
 
 let writeSeq = 0;
