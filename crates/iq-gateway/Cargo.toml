@@ -1,0 +1,52 @@
+[package]
+name = "iq-gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+default-run = "iq-gateway"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+blockzilla-r2 = ["dep:blockzilla-compact-v2-reader", "dep:blockzilla-model"]
+
+[dependencies]
+iq_gateway_rust_gen = { path = "../../gen", features = ["std", "json", "tokio", "axum"] }
+blockzilla-compact-v2-reader = { git = "https://github.com/blockzilla-dev/blockzilla.git", rev = "c826109", features = ["http"], optional = true }
+blockzilla-model = { git = "https://github.com/blockzilla-dev/blockzilla.git", rev = "c826109", optional = true }
+arc-swap = "1.7"
+axum = { version = "0.8" }
+bytes = "1"
+ed25519-dalek = { version = "2.2", features = ["rand_core"] }
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-util = { version = "0.7", features = ["io"] }
+futures-util = "0.3"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+quinn-udp = { version = "0.5", features = ["fast-apple-datapath"] }
+rand = "0.8"
+rayon = "1.10"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+socket2 = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+base64 = "0.22"
+hex = "0.4"
+bs58 = "0.5"
+flate2 = "1"
+tar = "0.4"
+subtle = "2.6"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+thiserror = "2"
+tempfile = "3"
+
+[dev-dependencies]
+http-body-util = "0.1"
