@@ -84,7 +84,7 @@ export function buildEvmWrapper(network: NetworkMode) {
     listUserAssets: reader.listUserAssets,
     readUserState: reader.readUserState,
     fetchUserConnections: reader.fetchUserConnections,
-    getSignerSigs: evmSignerSigs,
+    getSignerSigs: (signer: string, limit = 100) => evmSignerSigs(signer, limit, network),
     getTableMetaCached,
     getRpcMetrics: reader.getRpcMetrics,
     generateETag: evmETag,

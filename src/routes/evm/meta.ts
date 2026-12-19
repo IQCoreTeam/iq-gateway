@@ -61,18 +61,19 @@ metaRouter.get("/:txHash", async (c) => {
 
   const name = raw.symbol || raw.filename?.replace(/\.[^.]+$/, "") || "IQ Asset";
 
+  const netQuery = network ? `?network=${encodeURIComponent(network)}` : "";
   const metaplex = {
     name,
     symbol: raw.symbol || "IQ",
     description: raw.description || "on chain data storage",
-    image: `${baseUrl}/img/${txHash}.png`,
-    external_url: `${baseUrl}/asset/${txHash}`,
+    image: `${baseUrl}/img/${txHash}.png${netQuery}`,
+    external_url: `${baseUrl}/asset/${txHash}${netQuery}`,
     attributes: raw.attributes || [
       { trait_type: "Storage", value: "On-chain" },
       { trait_type: "Protocol", value: "IQLabs" },
     ],
     properties: {
-      files: [{ uri: `${baseUrl}/img/${txHash}.png`, type: raw.filetype || "image/png" }],
+      files: [{ uri: `${baseUrl}/img/${txHash}.png${netQuery}`, type: raw.filetype || "image/png" }],
       category: "image",
     },
   };

@@ -153,7 +153,8 @@ renderRouter.get("/:txHash", async (c) => {
       const { data } = await chain.readAsset(txHash);
       if (!data) return c.text("not found", 404);
       const decoded = chain.decodeAssetData(data);
-      if (chain.detectImageType(decoded)) return c.redirect(`/img/${txHash}`, 302);
+      const netQuery = network ? `?network=${encodeURIComponent(network)}` : "";
+      if (chain.detectImageType(decoded)) return c.redirect(`/img/${txHash}${netQuery}`, 302);
       const text = decoded.toString("utf-8");
       const svg = generateSvg(text, txHash);
       if (isPng) {

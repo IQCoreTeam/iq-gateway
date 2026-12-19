@@ -12,8 +12,15 @@ export const viewRouter = new Hono<EvmEnv>();
 // Robinhood, etc). The footer carries two actions on the ON-CHAIN side: a
 // how-to-check guide (a :target modal, no inline JS so it survives CSP) and a
 // direct explorer link, so a reader can verify the raw on-chain write.
-export function renderHtmlPage(text: string, txHash: string, baseUrl: string, explorerTxUrl: string): string {
+export function renderHtmlPage(
+  text: string,
+  txHash: string,
+  baseUrl: string,
+  explorerTxUrl: string,
+  network?: string,
+): string {
   const short = txHash.slice(0, 10) + "..." + txHash.slice(-8);
+  const netQuery = network ? `?network=${encodeURIComponent(network)}` : "";
 
   let displayContent: string;
   let isJson = false;
@@ -33,7 +40,7 @@ export function renderHtmlPage(text: string, txHash: string, baseUrl: string, ex
 <title>IQLabs — ${escapeMarkup(short)}</title>
 <meta property="og:title" content="IQLabs Inscription"/>
 <meta property="og:description" content="${escapeMarkup(text.slice(0, 200))}"/>
-<meta property="og:image" content="${baseUrl}/render/${txHash}"/>
+<meta property="og:image" content="${baseUrl}/render/${txHash}${netQuery}"/>
 <style>
 * { margin:0; padding:0; box-sizing:border-box; }
 body {
@@ -147,7 +154,8 @@ viewRouter.get("/:txHash", async (c) => {
     }
   }
 
-  if (chain.detectImageType(buf)) return c.redirect(`/img/${txHash}`, 302);
+  const netQuery = network ? `?network=${encodeURIComponent(network)}` : "";
+  if (chain.detectImageType(buf)) return c.redirect(`/img/${txHash}${netQuery}`, 302);
 
   const text = buf.toString("utf-8");
   const proto = c.req.header("X-Forwarded-Proto") || "https";
@@ -155,7 +163,7 @@ viewRouter.get("/:txHash", async (c) => {
   const basePath = process.env.BASE_PATH || "";
   const baseUrl = `${proto}://${host}${basePath}`;
   const explorerTxUrl = `${NETWORKS[network as NetworkMode].explorer}/tx/${txHash}`;
-  const html = renderHtmlPage(text, txHash, baseUrl, explorerTxUrl);
+  const html = renderHtmlPage(text, txHash, baseUrl, explorerTxUrl, network);
 
   const etag = chain.generateETag(html);
   if (c.req.header("If-None-Match") === etag) return c.body(null, 304);
