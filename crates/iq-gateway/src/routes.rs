@@ -65,7 +65,9 @@ pub struct AppState {
     pub inflight_media: Arc<InflightFetches<Result<MediaDiskRecord, MediaError>>>,
     pub inflight_torrent: Arc<InflightFetches<Result<Arc<TorrentMeta>, TorrentResolveError>>>,
     pub inflight_head_refresh: Arc<InflightFetches<()>>,
+    pub inflight_evm_backfill: Arc<InflightFetches<()>>,
     pub head_refresh_at: std::sync::Mutex<HashMap<String, Instant>>,
+    pub evm_backfill_abort_at: std::sync::Mutex<HashMap<String, Instant>>,
     pub prewarm: Arc<MediaPrewarmQueue>,
     pub sse: Arc<SseHub>,
     pub tpu: Option<Arc<TpuRelay>>,
@@ -101,6 +103,7 @@ impl AppState {
         let inflight_media = Arc::new(InflightFetches::new(Arc::clone(&metrics)));
         let inflight_torrent = Arc::new(InflightFetches::new(Arc::clone(&metrics)));
         let inflight_head_refresh = Arc::new(InflightFetches::new(Arc::clone(&metrics)));
+        let inflight_evm_backfill = Arc::new(InflightFetches::new(Arc::clone(&metrics)));
         let prewarm = Arc::new(MediaPrewarmQueue::new());
         let sse = Arc::new(SseHub::new(
             config.sse_max_per_table,
@@ -142,7 +145,9 @@ impl AppState {
             inflight_media,
             inflight_torrent,
             inflight_head_refresh,
+            inflight_evm_backfill,
             head_refresh_at: std::sync::Mutex::new(HashMap::new()),
+            evm_backfill_abort_at: std::sync::Mutex::new(HashMap::new()),
             prewarm,
             sse,
             tpu,
@@ -256,6 +261,22 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/gate/{root}/{table}/check/{wallet}",
             get(crate::routes_table::evm_gate_handler),
+        )
+        .route(
+            "/user/{address}/posts",
+            get(crate::routes_user::user_posts_handler),
+        )
+        .route(
+            "/user/{address}/profile",
+            get(crate::routes_user::user_profile_handler),
+        )
+        .route(
+            "/user/{address}/state",
+            get(crate::routes_user::user_state_handler),
+        )
+        .route(
+            "/user/{address}/sessions",
+            get(crate::routes_user::user_sessions_handler),
         )
         .route("/cache/snapshot", get(cache_snapshot_handler))
         .route("/cache/manifest.json", get(cache_manifest_handler))
@@ -633,6 +654,8 @@ pub(crate) fn resolve_validated_tx_network(
 struct DataAssetResponse<'a> {
     id: &'a str,
     signature: &'a str,
+    #[serde(rename = "txHash", skip_serializing_if = "Option::is_none")]
+    tx_hash: Option<&'a str>,
     chain: &'a str,
     data: &'a str,
     metadata: &'a str,
@@ -641,6 +664,8 @@ struct DataAssetResponse<'a> {
     #[serde(rename = "blockTime")]
     block_time_camel: Option<i64>,
     slot: Option<u64>,
+    #[serde(rename = "blockNumber", skip_serializing_if = "Option::is_none")]
+    block_number: Option<u64>,
 }
 
 async fn data_handler(
@@ -666,6 +691,7 @@ async fn data_handler(
             let response_payload = DataAssetResponse {
                 id: &asset.id,
                 signature: &asset.id,
+                tx_hash: net.is_evm().then_some(asset.id.as_str()),
                 chain: &asset.chain,
                 data: &asset.data,
                 metadata: &asset.metadata,
@@ -673,6 +699,7 @@ async fn data_handler(
                 block_time: asset.block_time,
                 block_time_camel: asset.block_time,
                 slot: asset.slot,
+                block_number: if net.is_evm() { asset.slot } else { None },
             };
             let body_bytes = match serde_json::to_vec(&response_payload) {
                 Ok(b) => b,
@@ -843,6 +870,7 @@ async fn meta_handler(
         .filter(|s| !s.is_empty());
     let filename_stem = raw_meta
         .get("filename")
+        .or_else(|| raw_meta.get("handle"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(|f| f.rsplit_once('.').map_or(f, |(stem, _)| stem))
@@ -856,6 +884,7 @@ async fn meta_handler(
         .unwrap_or("on chain data storage");
     let filetype = raw_meta
         .get("filetype")
+        .or_else(|| raw_meta.get("typeField"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or("image/png");
@@ -865,8 +894,13 @@ async fn meta_handler(
             { "trait_type": "Protocol", "value": "IQLabs" }
         ])
     });
-    let image_url = format!("{base_url}/img/{id}.png");
-    let external_url = format!("{base_url}/view/{id}");
+    let net_query = if net.is_evm() {
+        format!("?network={}", net.as_str())
+    } else {
+        String::new()
+    };
+    let image_url = format!("{base_url}/img/{id}.png{net_query}");
+    let external_url = format!("{base_url}/view/{id}{net_query}");
 
     let payload = json!({
         "name": name,
@@ -1091,6 +1125,26 @@ async fn view_handler(
         }
     };
 
+    let net_query = if net.is_evm() {
+        format!("?network={}", net.as_str())
+    } else {
+        String::new()
+    };
+
+    if net.is_evm() {
+        let decoded = unwrap_image_envelope(decode_asset_bytes(&asset.data));
+        if sniff_image_mime(&decoded).is_some() {
+            let mut res = StatusCode::FOUND.into_response();
+            insert_header(
+                res.headers_mut(),
+                "location",
+                &format!("/img/{id}{net_query}"),
+            );
+            insert_header(res.headers_mut(), "cache-control", "no-store");
+            return res;
+        }
+    }
+
     let raw_proto = headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok());
@@ -1107,6 +1161,7 @@ async fn view_handler(
     let safe_signer = escape_html(asset.signer.as_deref().unwrap_or("-"));
     let safe_preview = escape_html(&asset.data);
     let safe_base_url = escape_html(&base_url);
+    let safe_net_query = escape_html(&net_query);
 
     let html = format!(
         "<!DOCTYPE html>\n\
@@ -1116,8 +1171,8 @@ async fn view_handler(
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"/>\n\
 <title>IQ Gateway Viewer - {safe_id}</title>\n\
 <meta property=\"og:title\" content=\"IQ Gateway Inscription\"/>\n\
-<meta property=\"og:url\" content=\"{safe_base_url}/view/{safe_id}\"/>\n\
-<meta property=\"og:image\" content=\"{safe_base_url}/img/{safe_id}\"/>\n\
+<meta property=\"og:url\" content=\"{safe_base_url}/view/{safe_id}{safe_net_query}\"/>\n\
+<meta property=\"og:image\" content=\"{safe_base_url}/img/{safe_id}{safe_net_query}\"/>\n\
 </head>\n\
 <body>\n\
 <main data-chain=\"{safe_chain}\" data-id=\"{safe_id}\">\n\
@@ -1275,9 +1330,16 @@ pub(crate) async fn serve_site_request(
             } else {
                 format!("https://{expected_sandbox_host}/{trimmed}")
             };
+            let mut params = Vec::new();
             if let Some(v) = query.get("v") {
-                location.push_str("?v=");
-                location.push_str(v);
+                params.push(format!("v={v}"));
+            }
+            if net.is_evm() {
+                params.push(format!("network={}", net.as_str()));
+            }
+            if !params.is_empty() {
+                location.push('?');
+                location.push_str(&params.join("&"));
             }
             let mut res = StatusCode::FOUND.into_response();
             insert_header(res.headers_mut(), "location", &location);

@@ -15,7 +15,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::cache::{CacheEntryType, CacheError, CacheStore, DurableRowRecord, ReadOutcome};
-use crate::chain::NotifyVerification;
+use crate::chain::{EvmBackfillError, NotifyVerification};
 use crate::config::{
     MAX_NOTIFY_BODY_BYTES_HTTP, NetworkMode, is_valid_evm_address, is_valid_evm_tx_hash,
     is_valid_solana_pubkey, is_valid_solana_signature, parse_evm_network,
@@ -26,6 +26,7 @@ use crate::routes_media::schedule_media_prewarm;
 use crate::verified::VerifiedIngestChain;
 
 const HEAD_REFRESH_THROTTLE: Duration = Duration::from_secs(30);
+const EVM_BACKFILL_ABORT_THROTTLE: Duration = Duration::from_secs(5 * 60);
 const SLICE_MAX: usize = 50;
 const SLICE_RPC_CONCURRENCY: usize = 8;
 
@@ -881,6 +882,52 @@ pub(crate) async fn solana_slice_handler(
     res
 }
 
+fn should_skip_aborted_evm_backfill(state: &AppState, key: &str, fresh: bool) -> bool {
+    if fresh {
+        return false;
+    }
+    let now = Instant::now();
+    let map = state
+        .evm_backfill_abort_at
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.get(key)
+        .is_some_and(|last| now.saturating_duration_since(*last) < EVM_BACKFILL_ABORT_THROTTLE)
+}
+
+fn record_evm_backfill_abort(state: &AppState, key: &str) {
+    let mut map = state
+        .evm_backfill_abort_at
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.insert(key.to_string(), Instant::now());
+}
+
+fn clear_evm_backfill_abort(state: &AppState, key: &str) {
+    let mut map = state
+        .evm_backfill_abort_at
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.remove(key);
+}
+
+fn hydrate_evm_durable_row(rec: &DurableRowRecord) -> Option<Value> {
+    let mut row = serde_json::from_str::<Value>(&rec.row_json).ok()?;
+    if let Value::Object(ref mut map) = row {
+        map.entry("__txHash")
+            .or_insert_with(|| Value::String(rec.tx_id.clone()));
+        if let Some(ref signer) = rec.signer {
+            map.entry("__signer")
+                .or_insert_with(|| Value::String(signer.clone()));
+        }
+        if let Some(bt) = rec.block_time {
+            map.entry("__blockTime")
+                .or_insert_with(|| Value::Number(bt.into()));
+        }
+    }
+    Some(row)
+}
+
 pub(crate) async fn evm_rows_handler(
     State(state): State<Arc<AppState>>,
     Path((root, name)): Path<(String, String)>,
@@ -891,15 +938,88 @@ pub(crate) async fn evm_rows_handler(
         Err(err) => return json_error(StatusCode::BAD_REQUEST, err.to_string()),
     };
     let limit = query.limit.unwrap_or(50).clamp(1, 100);
-    match state
-        .cache
-        .list_durable_rows(net.as_str(), &root, &name, limit)
-    {
+    let fresh = matches!(query.fresh.as_deref(), Some("1" | "true"));
+    let kind_filter = query
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let before_cursor = query
+        .before
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let backfill_key = format!("{}:{root}:{name}", net.as_str());
+    if !should_skip_aborted_evm_backfill(&state, &backfill_key, fresh) {
+        let state_ref = Arc::clone(&state);
+        let root_ref = root.clone();
+        let name_ref = name.clone();
+        let key_ref = backfill_key.clone();
+        let _ = state
+            .inflight_evm_backfill
+            .run(&backfill_key, move || async move {
+                match state_ref
+                    .chain
+                    .backfill_evm_table_logs(net, &root_ref, &name_ref)
+                    .await
+                {
+                    Ok(res) => {
+                        clear_evm_backfill_abort(&state_ref, &key_ref);
+                        if res.recorded > 0 {
+                            state_ref
+                                .cache
+                                .invalidate_prefix(CacheEntryType::Rows, &key_ref);
+                        }
+                    }
+                    Err(EvmBackfillError::NonRangeAbort {
+                        reason,
+                        rpc_message,
+                        from_block,
+                        to_block,
+                        ..
+                    }) => {
+                        record_evm_backfill_abort(&state_ref, &key_ref);
+                        tracing::warn!(
+                            network = net.as_str(),
+                            dbroot = root_ref,
+                            table = name_ref,
+                            from_block,
+                            to_block,
+                            reason,
+                            rpc_message,
+                            "evm eth_getLogs backfill aborted (non-range error)"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            network = net.as_str(),
+                            dbroot = root_ref,
+                            table = name_ref,
+                            error = %err,
+                            "evm eth_getLogs backfill skipped"
+                        );
+                    }
+                }
+            })
+            .await;
+    }
+
+    match state.cache.list_durable_rows_filtered(
+        net.as_str(),
+        &root,
+        &name,
+        kind_filter,
+        before_cursor,
+        limit,
+    ) {
         Ok(records) => {
-            let rows: Vec<Value> = records
-                .iter()
-                .filter_map(|r| serde_json::from_str::<Value>(&r.row_json).ok())
-                .collect();
+            let rows: Vec<Value> = records.iter().filter_map(hydrate_evm_durable_row).collect();
+            let next_cursor = if rows.len() >= limit {
+                records.last().map(|r| r.tx_id.clone())
+            } else {
+                None
+            };
             let _ = state.verified.record_table_page_scan(
                 VerifiedIngestChain::IngestEvm,
                 records.len(),
@@ -912,6 +1032,8 @@ pub(crate) async fn evm_rows_handler(
                 "tableName": name,
                 "count": rows.len(),
                 "limit": limit,
+                "before": before_cursor,
+                "nextCursor": next_cursor,
                 "rows": rows,
             }))
             .into_response()

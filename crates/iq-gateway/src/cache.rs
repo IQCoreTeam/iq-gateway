@@ -210,6 +210,21 @@ pub struct DurableRowRecord {
     pub row_json: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvmTableSyncState {
+    pub network: String,
+    pub dbroot: String,
+    pub table_name: String,
+    pub synced_from_block: u64,
+    pub synced_to_block: u64,
+    pub complete: bool,
+}
+
+/// Canonical network-isolated signer index key (`${network}:${addr_lower}`).
+pub fn evm_signer_scope_key(network: &str, signer: &str) -> String {
+    format!("{}:{}", network.trim(), signer.trim().to_ascii_lowercase())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RefIndexRecord {
@@ -355,6 +370,30 @@ impl CacheStore {
             );
             CREATE INDEX IF NOT EXISTS idx_durable_rows_table
                 ON durable_row_index(network, dbroot, table_name, block_time DESC);
+
+            CREATE TABLE IF NOT EXISTS evm_table_sync_state (
+                network TEXT NOT NULL,
+                dbroot TEXT NOT NULL,
+                table_name TEXT NOT NULL,
+                synced_from_block INTEGER NOT NULL,
+                synced_to_block INTEGER NOT NULL,
+                complete INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (network, dbroot, table_name)
+            );
+
+            CREATE TABLE IF NOT EXISTS evm_signer_index (
+                scope_key TEXT NOT NULL,
+                network TEXT NOT NULL,
+                signer_lower TEXT NOT NULL,
+                tx_hash TEXT NOT NULL,
+                block_number INTEGER,
+                block_time INTEGER,
+                recorded_at INTEGER NOT NULL,
+                PRIMARY KEY (scope_key, tx_hash)
+            );
+            CREATE INDEX IF NOT EXISTS idx_evm_signer_scope_recent
+                ON evm_signer_index(scope_key, recorded_at DESC, tx_hash DESC);
 
             CREATE TABLE IF NOT EXISTS content_dedup (
                 sha256 TEXT NOT NULL,
@@ -591,6 +630,10 @@ impl CacheStore {
             )?;
             conn.execute(
                 "DELETE FROM durable_row_index WHERE tx_id = ?1 OR table_name = ?1",
+                params![target_id],
+            )?;
+            conn.execute(
+                "DELETE FROM evm_signer_index WHERE tx_hash = ?1",
                 params![target_id],
             )?;
         }
@@ -1385,6 +1428,202 @@ impl CacheStore {
         let params_refs: Vec<&dyn rusqlite::ToSql> =
             bound.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
         let rows = stmt.query_map(params_refs.as_slice(), durable_row_from_sql)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn has_durable_row(
+        &self,
+        network: &str,
+        dbroot: &str,
+        table_name: &str,
+        tx_id: &str,
+    ) -> Result<bool, CacheError> {
+        let conn = self.conn.lock().map_err(|_| CacheError::LockPoisoned)?;
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM durable_row_index
+                 WHERE network = ?1 AND dbroot = ?2 AND table_name = ?3 AND tx_id = ?4
+                 LIMIT 1",
+                params![network, dbroot, table_name, tx_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn get_evm_table_sync_state(
+        &self,
+        network: &str,
+        dbroot: &str,
+        table_name: &str,
+    ) -> Result<Option<EvmTableSyncState>, CacheError> {
+        let conn = self.conn.lock().map_err(|_| CacheError::LockPoisoned)?;
+        let found = conn
+            .query_row(
+                "SELECT network, dbroot, table_name, synced_from_block, synced_to_block, complete
+                 FROM evm_table_sync_state
+                 WHERE network = ?1 AND dbroot = ?2 AND table_name = ?3",
+                params![network, dbroot, table_name],
+                |r| {
+                    let from_raw: i64 = r.get(3)?;
+                    let to_raw: i64 = r.get(4)?;
+                    let complete_raw: i64 = r.get(5)?;
+                    Ok(EvmTableSyncState {
+                        network: r.get(0)?,
+                        dbroot: r.get(1)?,
+                        table_name: r.get(2)?,
+                        synced_from_block: u64::try_from(from_raw).unwrap_or(0),
+                        synced_to_block: u64::try_from(to_raw).unwrap_or(0),
+                        complete: complete_raw != 0,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(found)
+    }
+
+    pub fn set_evm_table_sync_state(&self, state: &EvmTableSyncState) -> Result<(), CacheError> {
+        let now = now_unix_secs();
+        let from_i64 = i64::try_from(state.synced_from_block).unwrap_or(i64::MAX);
+        let to_i64 = i64::try_from(state.synced_to_block).unwrap_or(i64::MAX);
+        let complete_i64 = i64::from(state.complete);
+        let conn = self.conn.lock().map_err(|_| CacheError::LockPoisoned)?;
+        conn.execute(
+            "INSERT INTO evm_table_sync_state(network, dbroot, table_name, synced_from_block, synced_to_block, complete, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(network, dbroot, table_name) DO UPDATE SET
+               synced_from_block = excluded.synced_from_block,
+               synced_to_block = excluded.synced_to_block,
+               complete = excluded.complete,
+               updated_at = excluded.updated_at",
+            params![
+                state.network,
+                state.dbroot,
+                state.table_name,
+                from_i64,
+                to_i64,
+                complete_i64,
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Records a verified EVM transaction hash in the network-isolated signer index,
+    /// keyed by `${network}:${addr_lower}` so Robinhood and BSC never cross-leak.
+    pub fn record_evm_signer_tx(
+        &self,
+        network: &str,
+        signer: &str,
+        tx_hash: &str,
+        block_number: Option<u64>,
+        block_time: Option<i64>,
+    ) -> Result<(), CacheError> {
+        const MAX_SIGNER_TXS: i64 = 2_000;
+        let trimmed_signer = signer.trim();
+        let trimmed_hash = tx_hash.trim();
+        if trimmed_signer.is_empty() || trimmed_hash.is_empty() {
+            return Ok(());
+        }
+        let signer_lower = trimmed_signer.to_ascii_lowercase();
+        let scope_key = evm_signer_scope_key(network, &signer_lower);
+        let now = now_unix_secs();
+        let block_num_i64 = block_number.map(|b| i64::try_from(b).unwrap_or(i64::MAX));
+
+        let conn = self.conn.lock().map_err(|_| CacheError::LockPoisoned)?;
+        let is_denied: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM blocked_content WHERE target_id = ?1 LIMIT 1",
+                params![trimmed_hash],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if is_denied.is_some() {
+            return Ok(());
+        }
+        conn.execute(
+            "INSERT INTO evm_signer_index(scope_key, network, signer_lower, tx_hash, block_number, block_time, recorded_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(scope_key, tx_hash) DO UPDATE SET
+               block_number = COALESCE(excluded.block_number, evm_signer_index.block_number),
+               block_time = COALESCE(excluded.block_time, evm_signer_index.block_time),
+               recorded_at = MAX(evm_signer_index.recorded_at, excluded.recorded_at)",
+            params![
+                scope_key,
+                network,
+                signer_lower,
+                trimmed_hash,
+                block_num_i64,
+                block_time,
+                now,
+            ],
+        )?;
+        let _ = conn.execute(
+            "DELETE FROM evm_signer_index
+             WHERE scope_key = ?1
+               AND tx_hash NOT IN (
+                   SELECT tx_hash FROM evm_signer_index
+                   WHERE scope_key = ?1
+                   ORDER BY COALESCE(block_number, 0) DESC, recorded_at DESC, tx_hash DESC
+                   LIMIT ?2
+               )",
+            params![scope_key, MAX_SIGNER_TXS],
+        );
+        Ok(())
+    }
+
+    pub fn list_evm_signer_tx_hashes(
+        &self,
+        network: &str,
+        signer: &str,
+        limit: usize,
+    ) -> Result<Vec<String>, CacheError> {
+        let scope_key = evm_signer_scope_key(network, signer);
+        let limit_i64 = i64::try_from(limit.clamp(1, 500)).unwrap_or(100);
+        let conn = self.conn.lock().map_err(|_| CacheError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT e.tx_hash
+             FROM evm_signer_index e
+             WHERE e.scope_key = ?1
+               AND NOT EXISTS (SELECT 1 FROM blocked_content b WHERE b.target_id = e.tx_hash)
+             ORDER BY COALESCE(e.block_number, 0) DESC, e.recorded_at DESC, e.tx_hash DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![scope_key, limit_i64], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_solana_signer_sigs(
+        &self,
+        signer: &str,
+        limit: usize,
+    ) -> Result<Vec<String>, CacheError> {
+        let limit_i64 = i64::try_from(limit.clamp(1, 500)).unwrap_or(100);
+        let conn = self.conn.lock().map_err(|_| CacheError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT tx_id
+             FROM (
+                 SELECT tx_id, COALESCE(block_time, 0) AS ord
+                 FROM durable_row_index
+                 WHERE network = 'solana' AND signer = ?1
+                 UNION ALL
+                 SELECT sig AS tx_id, COALESCE(block_time, slot, 0) AS ord
+                 FROM ref_index
+                 WHERE network = 'solana' AND writer = ?1
+             ) t
+             WHERE NOT EXISTS (SELECT 1 FROM blocked_content b WHERE b.target_id = t.tx_id)
+             ORDER BY ord DESC, tx_id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![signer, limit_i64], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);

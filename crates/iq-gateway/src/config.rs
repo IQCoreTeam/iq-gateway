@@ -29,6 +29,9 @@ pub const DEFAULT_BLOCKZILLA_TIMEOUT_MS: u64 = 2_500;
 pub const DEFAULT_BLOCKZILLA_ARCHIVE_URL: &str =
     "https://pub-97348740d6ef467aa2f1b4b62daa98dc.r2.dev/compact-v2/blockzilla-20261004";
 pub const DEFAULT_BSC_DEPLOY_BLOCK: u64 = 140_027_903;
+pub const DEFAULT_EVM_LOGS_SPAN: u64 = 50_000;
+pub const DEFAULT_EVM_LOGS_MIN_SPAN: u64 = 50;
+pub const DEFAULT_EVM_LOGS_MAX_CHUNKS: usize = 400;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum NetworkMode {
@@ -298,6 +301,8 @@ pub struct GatewayConfig {
     pub evm_rpc_endpoints: BTreeMap<NetworkMode, String>,
     pub evm_contract_overrides: BTreeMap<NetworkMode, String>,
     pub evm_deploy_blocks: BTreeMap<NetworkMode, u64>,
+    pub evm_logs_span: u64,
+    pub evm_logs_min_span: u64,
     pub default_evm_network: NetworkMode,
     pub sse_max_per_table: usize,
     pub sse_max_global: usize,
@@ -339,6 +344,8 @@ impl Default for GatewayConfig {
             evm_rpc_endpoints,
             evm_contract_overrides: BTreeMap::new(),
             evm_deploy_blocks,
+            evm_logs_span: DEFAULT_EVM_LOGS_SPAN,
+            evm_logs_min_span: DEFAULT_EVM_LOGS_MIN_SPAN,
             default_evm_network: NetworkMode::Sepolia,
             sse_max_per_table: DEFAULT_SSE_MAX_PER_TABLE,
             sse_max_global: DEFAULT_SSE_MAX_GLOBAL,
@@ -564,6 +571,19 @@ impl GatewayConfig {
             {
                 cfg.evm_deploy_blocks.insert(net, block);
             }
+        }
+
+        if let Some(raw) = get_env("IQETH_LOGS_SPAN")
+            && let Ok(span) = raw.trim().parse::<u64>()
+            && span >= 1
+        {
+            cfg.evm_logs_span = span;
+        }
+        if let Some(raw) = get_env("IQETH_LOGS_MIN_SPAN")
+            && let Ok(min_span) = raw.trim().parse::<u64>()
+            && min_span >= 1
+        {
+            cfg.evm_logs_min_span = min_span;
         }
 
         if let Some(def_net) = get_env("IQETH_DEFAULT_NETWORK")

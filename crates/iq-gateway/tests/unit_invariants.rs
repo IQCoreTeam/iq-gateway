@@ -12,9 +12,10 @@ use iq_gateway::cache::{
     CacheEntryType, CacheStore, DurableRowRecord, TTL_ENS_SECS, TTL_INDEX_SECS, TTL_ROWS_SECS,
     TTL_SNS_SECS, TTL_USER_SECS,
 };
+use iq_gateway::chain::{EvmRpcError, classify_evm_get_logs_non_range_error};
 use iq_gateway::config::{
-    DEFAULT_BSC_DEPLOY_BLOCK, GatewayConfig, NetworkMode, evm_network_spec, parse_network,
-    parse_size_bytes,
+    DEFAULT_BSC_DEPLOY_BLOCK, DEFAULT_EVM_LOGS_MIN_SPAN, DEFAULT_EVM_LOGS_SPAN, GatewayConfig,
+    NetworkMode, evm_network_spec, parse_network, parse_size_bytes,
 };
 use iq_gateway::metrics::GatewayMetrics;
 use iq_gateway::site::{is_safe_site_path, parse_manifest};
@@ -299,7 +300,10 @@ fn test_bsc_env_overrides_and_deploy_block_defaults() -> TestResult {
         default_cfg.evm_deploy_block(NetworkMode::Bsc),
         Some(DEFAULT_BSC_DEPLOY_BLOCK)
     );
-    assert_eq!(default_cfg.evm_deploy_block(NetworkMode::Bsc), Some(140_027_903));
+    assert_eq!(
+        default_cfg.evm_deploy_block(NetworkMode::Bsc),
+        Some(140_027_903)
+    );
 
     let env_map: BTreeMap<&str, &str> = BTreeMap::from([
         ("IQETH_RPC_ENDPOINT", "https://fallback-evm.example"),
@@ -322,8 +326,77 @@ fn test_bsc_env_overrides_and_deploy_block_defaults() -> TestResult {
     assert_eq!(cfg.default_evm_network, NetworkMode::Bsc);
 
     // Invalid non-numeric deploy block keeps built-in BSC default.
-    let bad_env: BTreeMap<&str, &str> = BTreeMap::from([("IQETH_DEPLOY_BLOCK_BSC", "not-a-number")]);
+    let bad_env: BTreeMap<&str, &str> =
+        BTreeMap::from([("IQETH_DEPLOY_BLOCK_BSC", "not-a-number")]);
     let bad_cfg = GatewayConfig::from_env_with(|k| bad_env.get(k).map(|v| (*v).to_string()));
-    assert_eq!(bad_cfg.evm_deploy_block(NetworkMode::Bsc), Some(140_027_903));
+    assert_eq!(
+        bad_cfg.evm_deploy_block(NetworkMode::Bsc),
+        Some(140_027_903)
+    );
+    assert_eq!(default_cfg.evm_logs_span, DEFAULT_EVM_LOGS_SPAN);
+    assert_eq!(default_cfg.evm_logs_min_span, DEFAULT_EVM_LOGS_MIN_SPAN);
+
+    let span_env: BTreeMap<&str, &str> =
+        BTreeMap::from([("IQETH_LOGS_SPAN", "10000"), ("IQETH_LOGS_MIN_SPAN", "25")]);
+    let span_cfg = GatewayConfig::from_env_with(|k| span_env.get(k).map(|v| (*v).to_string()));
+    assert_eq!(span_cfg.evm_logs_span, 10_000);
+    assert_eq!(span_cfg.evm_logs_min_span, 25);
+
+    // Zero or invalid spans keep defaults.
+    let zero_env: BTreeMap<&str, &str> =
+        BTreeMap::from([("IQETH_LOGS_SPAN", "0"), ("IQETH_LOGS_MIN_SPAN", "0")]);
+    let zero_cfg = GatewayConfig::from_env_with(|k| zero_env.get(k).map(|v| (*v).to_string()));
+    assert_eq!(zero_cfg.evm_logs_span, DEFAULT_EVM_LOGS_SPAN);
+    assert_eq!(zero_cfg.evm_logs_min_span, DEFAULT_EVM_LOGS_MIN_SPAN);
+
+    // Non-range error classifier rules (BSC -32005, EIP-4444, -32601, rate/auth vs range hints).
+    assert_eq!(
+        classify_evm_get_logs_non_range_error(&EvmRpcError {
+            code: Some(-32005),
+            http_status: None,
+            message: "limit exceeded".to_string(),
+        }),
+        Some("RPC limit exceeded (-32005)")
+    );
+    assert_eq!(
+        classify_evm_get_logs_non_range_error(&EvmRpcError {
+            code: Some(-32005),
+            http_status: None,
+            message: "query returned more than 10000 results".to_string(),
+        }),
+        None
+    );
+    assert_eq!(
+        classify_evm_get_logs_non_range_error(&EvmRpcError {
+            code: Some(4444),
+            http_status: None,
+            message: "history pruned".to_string(),
+        }),
+        Some("pruned history (4444)")
+    );
+    assert_eq!(
+        classify_evm_get_logs_non_range_error(&EvmRpcError {
+            code: Some(-32601),
+            http_status: None,
+            message: "method not found".to_string(),
+        }),
+        Some("eth_getLogs unsupported (-32601)")
+    );
+    assert_eq!(
+        classify_evm_get_logs_non_range_error(&EvmRpcError {
+            code: None,
+            http_status: Some(429),
+            message: "evm rpc http 429".to_string(),
+        }),
+        Some("RPC rate/auth/method limit")
+    );
+    assert_eq!(
+        classify_evm_get_logs_non_range_error(&EvmRpcError {
+            code: Some(-32000),
+            http_status: None,
+            message: "block range is too wide".to_string(),
+        }),
+        None
+    );
     Ok(())
 }

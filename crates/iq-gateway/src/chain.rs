@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,9 +16,17 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::blockzilla::BlockzillaGetBlockClient;
-use crate::cache::{CacheStore, ReadOutcome, SessionChunkRecord};
+use crate::cache::{
+    CacheError, CacheStore, DurableRowRecord, EvmTableSyncState, ReadOutcome, SessionChunkRecord,
+};
 use crate::config::{
-    GatewayConfig, NetworkMode, is_valid_solana_pubkey, is_valid_solana_signature,
+    DEFAULT_EVM_LOGS_MAX_CHUNKS, GatewayConfig, NetworkMode, is_valid_evm_tx_hash,
+    is_valid_solana_pubkey, is_valid_solana_signature,
+};
+use crate::evm_abi::{
+    DecodedEvmCall, SEL_USER_METADATA, SEL_USER_TX_CHAIN_TAIL, TOPIC0_DB_CODE_IN_EVENT,
+    decode_abi_bytes_return, decode_abi_string_return, decode_evm_calldata_hex,
+    encode_address_call, evm_seed_bytes, evm_seed_hex, is_evm_chain_end, parse_address_from_topic,
 };
 use crate::media::{MediaError, decode_inline_data_url};
 use crate::metrics::GatewayMetrics;
@@ -40,6 +49,7 @@ const SIGS_FOR_ADDRESS_EXTRA_PAGES: usize = 20;
 const STATUS_BATCH_SIZE: usize = 200;
 const MAX_STAGED_SELECTIVE_FALLBACK_CHUNKS: usize = 5_000;
 const MAX_SEND_CODE_HOPS: usize = 4096;
+const MAX_EVM_ASSEMBLED_BYTES: usize = 128 * 1024 * 1024;
 const CHUNK_RPC_MAX_RETRIES: usize = 3;
 const SESSION_FETCH_CONCURRENCY_PUBLIC: usize = 6;
 const SESSION_FETCH_CONCURRENCY_HELIUS: usize = 16;
@@ -171,6 +181,153 @@ pub enum NotifyVerification {
     FailedOnChain(String),
     ForeignTable(String),
     TransientRpcError(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvmRpcError {
+    pub code: Option<i64>,
+    pub http_status: Option<u16>,
+    pub message: String,
+}
+
+impl fmt::Display for EvmRpcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.code, self.http_status) {
+            (Some(code), _) => write!(f, "evm rpc error ({code}): {}", self.message),
+            (None, Some(status)) => write!(f, "evm rpc http {status}: {}", self.message),
+            (None, None) => f.write_str(&self.message),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvmBackfillResult {
+    pub recorded: usize,
+    pub scanned_from: u64,
+    pub scanned_to: u64,
+    pub complete: bool,
+    pub rpc_log_calls: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EvmBackfillError {
+    NonRangeAbort {
+        reason: &'static str,
+        rpc_message: String,
+        from_block: u64,
+        to_block: u64,
+        rpc_log_calls: usize,
+    },
+    Rpc {
+        message: String,
+        rpc_log_calls: usize,
+    },
+    Config(String),
+    Cache(String),
+}
+
+impl fmt::Display for EvmBackfillError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NonRangeAbort {
+                reason,
+                rpc_message,
+                from_block,
+                to_block,
+                ..
+            } => write!(
+                f,
+                "eth_getLogs aborted ({reason}, skipping span halving) at blocks {from_block}-{to_block}: {rpc_message}"
+            ),
+            Self::Rpc { message, .. } => write!(f, "eth_getLogs failed: {message}"),
+            Self::Config(msg) => write!(f, "evm backfill config error: {msg}"),
+            Self::Cache(msg) => write!(f, "evm backfill cache error: {msg}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvmUserState {
+    pub metadata: Option<String>,
+    pub tx_chain_tail: String,
+}
+
+fn contains_ascii_word_ci(haystack_lower: &str, word: &str) -> bool {
+    let bytes = haystack_lower.as_bytes();
+    let wlen = word.len();
+    if wlen == 0 || bytes.len() < wlen {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(rel) = haystack_lower[start..].find(word) {
+        let idx = start + rel;
+        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let right_idx = idx + wlen;
+        let right_ok = right_idx == bytes.len() || !bytes[right_idx].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn has_get_logs_range_hint(msg_lower: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "block", "blocks", "range", "span", "window", "result", "results", "log", "logs",
+    ];
+    const PHRASES: &[&str] = &["response size", "too large", "too wide"];
+    WORDS.iter().any(|w| contains_ascii_word_ci(msg_lower, w))
+        || PHRASES.iter().any(|p| msg_lower.contains(p))
+}
+
+fn has_pruned_history_hint(msg_lower: &str) -> bool {
+    contains_ascii_word_ci(msg_lower, "pruned")
+        || msg_lower.contains("missing trie node")
+        || (contains_ascii_word_ci(msg_lower, "historical") && msg_lower.contains("not available"))
+}
+
+fn has_rate_or_auth_hint(msg_lower: &str) -> bool {
+    const WORDS: &[&str] = &["429", "unauthorized", "forbidden", "401", "403"];
+    const PHRASES: &[&str] = &[
+        "rate limit",
+        "rate-limit",
+        "too many requests",
+        "method not found",
+        "method not supported",
+        "method not allowed",
+    ];
+    WORDS.iter().any(|w| contains_ascii_word_ci(msg_lower, w))
+        || PHRASES.iter().any(|p| msg_lower.contains(p))
+}
+
+/// Classifies `eth_getLogs` errors that halving the block span cannot resolve
+/// (e.g. public BSC RPC `-32005` bare `"limit exceeded"`, EIP-4444 code `4444`
+/// pruned history, `-32601` unsupported method, or HTTP 401/403/429 rate/auth
+/// limits). Returns a short reason string to bail immediately, or `None` when
+/// adaptive span halving should be attempted.
+pub fn classify_evm_get_logs_non_range_error(err: &EvmRpcError) -> Option<&'static str> {
+    let msg_lower = err.message.to_ascii_lowercase();
+    if err.code == Some(4444) || has_pruned_history_hint(&msg_lower) {
+        return Some("pruned history (4444)");
+    }
+    if err.code == Some(-32005) {
+        return if has_get_logs_range_hint(&msg_lower) {
+            None
+        } else {
+            Some("RPC limit exceeded (-32005)")
+        };
+    }
+    if err.code == Some(-32601) {
+        return Some("eth_getLogs unsupported (-32601)");
+    }
+    if (matches!(err.http_status, Some(401 | 403 | 429)) || has_rate_or_auth_hint(&msg_lower))
+        && !has_get_logs_range_hint(&msg_lower)
+    {
+        return Some("RPC rate/auth/method limit");
+    }
+    None
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -478,16 +635,17 @@ impl ChainClient {
         }
     }
 
-    async fn evm_rpc(
+    async fn evm_rpc_raw(
         &self,
         net: NetworkMode,
         method: &str,
         params: Value,
-    ) -> Result<Value, String> {
-        let url = self
-            .config
-            .evm_rpc_url(net)
-            .ok_or_else(|| format!("no EVM RPC configured for {}", net.as_str()))?;
+    ) -> Result<Value, EvmRpcError> {
+        let url = self.config.evm_rpc_url(net).ok_or_else(|| EvmRpcError {
+            code: None,
+            http_status: None,
+            message: format!("no EVM RPC configured for {}", net.as_str()),
+        })?;
         self.metrics.rpc_calls_total.fetch_add(1, Ordering::Relaxed);
         let payload = json!({
             "jsonrpc": "2.0",
@@ -505,28 +663,64 @@ impl ChainClient {
                 self.metrics
                     .rpc_errors_total
                     .fetch_add(1, Ordering::Relaxed);
-                format!("evm rpc transport error: {e}")
+                EvmRpcError {
+                    code: None,
+                    http_status: None,
+                    message: format!("evm rpc transport error: {e}"),
+                }
             })?;
         let status = resp.status();
-        if status.as_u16() == 429 || status.is_server_error() {
+        if !status.is_success() {
             self.metrics
                 .rpc_errors_total
                 .fetch_add(1, Ordering::Relaxed);
-            return Err(format!("evm rpc http {}", status.as_u16()));
+            let code_num = status.as_u16();
+            return Err(EvmRpcError {
+                code: None,
+                http_status: Some(code_num),
+                message: format!("evm rpc http {code_num}"),
+            });
         }
         let body = resp.json::<Value>().await.map_err(|e| {
             self.metrics
                 .rpc_errors_total
                 .fetch_add(1, Ordering::Relaxed);
-            format!("evm rpc json decode error: {e}")
+            EvmRpcError {
+                code: None,
+                http_status: None,
+                message: format!("evm rpc json decode error: {e}"),
+            }
         })?;
-        if let Some(err) = body.get("error") {
+        if let Some(err) = body.get("error")
+            && !err.is_null()
+        {
             self.metrics
                 .rpc_errors_total
                 .fetch_add(1, Ordering::Relaxed);
-            return Err(format!("evm rpc error: {err}"));
+            let code = err.get("code").and_then(Value::as_i64);
+            let message = err
+                .get("message")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| err.to_string());
+            return Err(EvmRpcError {
+                code,
+                http_status: None,
+                message,
+            });
         }
         Ok(body.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    async fn evm_rpc(
+        &self,
+        net: NetworkMode,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, String> {
+        self.evm_rpc_raw(net, method, params)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     async fn solana_rpc_chunk_retry(&self, method: &str, params: Value) -> Result<Value, String> {
@@ -1440,6 +1634,112 @@ impl ChainClient {
         ReadOutcome::Found(assembled)
     }
 
+    async fn fetch_evm_block_timestamp(&self, net: NetworkMode, block_num: u64) -> Option<i64> {
+        let block = self
+            .evm_rpc(
+                net,
+                "eth_getBlockByNumber",
+                json!([format!("0x{block_num:x}"), false]),
+            )
+            .await
+            .ok()?;
+        block
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(parse_u128_decimal_or_hex)
+            .and_then(|v| i64::try_from(v).ok())
+    }
+
+    /// Walks an EVM `sendCode(string[],string,uint8,uint8)` linked list backwards via
+    /// `beforeTx` until `""` / `"Genesis"`, verifying `receipt.status == 1` at every hop.
+    async fn read_evm_send_code_chain(
+        &self,
+        net: NetworkMode,
+        tail_tx_hash: &str,
+    ) -> ReadOutcome<(String, usize)> {
+        self.read_evm_send_code_chain_inner(net, tail_tx_hash, Vec::new(), HashSet::new())
+            .await
+    }
+
+    async fn read_evm_send_code_chain_inner(
+        &self,
+        net: NetworkMode,
+        start_cursor: &str,
+        mut batches: Vec<Vec<String>>,
+        mut visited: HashSet<String>,
+    ) -> ReadOutcome<(String, usize)> {
+        let mut cursor = start_cursor.trim().to_string();
+        let mut hops = 0usize;
+        let mut total_bytes: usize = batches.iter().flat_map(|b| b.iter()).map(String::len).sum();
+
+        while !is_evm_chain_end(&cursor) {
+            if hops >= MAX_SEND_CODE_HOPS || !is_valid_evm_tx_hash(&cursor) {
+                return ReadOutcome::PermanentMiss;
+            }
+            let lower = cursor.to_ascii_lowercase();
+            if !visited.insert(lower) {
+                return ReadOutcome::PermanentMiss;
+            }
+
+            let chunk_tx = match self
+                .evm_rpc(net, "eth_getTransactionByHash", json!([cursor]))
+                .await
+            {
+                Ok(v) => v,
+                Err(err) => return ReadOutcome::TransientError(err),
+            };
+            if chunk_tx.is_null() {
+                return ReadOutcome::PermanentMiss;
+            }
+            let chunk_receipt = match self
+                .evm_rpc(net, "eth_getTransactionReceipt", json!([cursor]))
+                .await
+            {
+                Ok(v) => v,
+                Err(err) => return ReadOutcome::TransientError(err),
+            };
+            if chunk_receipt.is_null() {
+                return ReadOutcome::PermanentMiss;
+            }
+            let status_ok = chunk_receipt
+                .get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|s| parse_u128_decimal_or_hex(s) == Some(1));
+            if !status_ok {
+                return ReadOutcome::PermanentMiss;
+            }
+
+            let Some(input_hex) = evm_tx_input_hex(&chunk_tx) else {
+                return ReadOutcome::PermanentMiss;
+            };
+            let Some(DecodedEvmCall::SendCode {
+                codes, before_tx, ..
+            }) = decode_evm_calldata_hex(input_hex)
+            else {
+                return ReadOutcome::PermanentMiss;
+            };
+
+            for piece in &codes {
+                total_bytes = total_bytes.saturating_add(piece.len());
+                if total_bytes > MAX_EVM_ASSEMBLED_BYTES {
+                    return ReadOutcome::PermanentMiss;
+                }
+            }
+            batches.push(codes);
+            cursor = before_tx;
+            hops += 1;
+        }
+
+        batches.reverse();
+        let mut assembled = String::with_capacity(total_bytes);
+        for batch in batches {
+            for piece in batch {
+                assembled.push_str(&piece);
+            }
+        }
+        ReadOutcome::Found((assembled, hops))
+    }
+
     async fn read_evm_asset(&self, net: NetworkMode, tx_hash: &str) -> ReadOutcome<ChainAsset> {
         let tx = match self
             .evm_rpc(net, "eth_getTransactionByHash", json!([tx_hash]))
@@ -1494,37 +1794,296 @@ impl ChainClient {
             return ReadOutcome::PermanentMiss;
         }
 
-        let fn_kind = classify_evm_call(&tx);
-        let walk =
-            self.verified
-                .verify_evm_read_walk(1, fn_kind, &[VerifiedTxExecOutcome::TxConfirmedOk]);
-        let Ok((state, _path_idx, data_idx)) = walk else {
-            return ReadOutcome::PermanentMiss;
-        };
-        if state.cache_disposition != VerifiedCacheWriteDisposition::CacheStoreVerified {
-            return ReadOutcome::TransientError("evm txv1 read did not verify".to_string());
-        }
-
-        let Some(data) = extract_evm_tx_payload(&tx, usize::try_from(data_idx).unwrap_or(3)) else {
-            return ReadOutcome::PermanentMiss;
-        };
         let signer = tx
             .get("from")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
         let slot = receipt
             .get("blockNumber")
+            .or_else(|| tx.get("blockNumber"))
             .and_then(Value::as_str)
             .and_then(parse_u128_decimal_or_hex)
             .and_then(|v| u64::try_from(v).ok());
+        let block_time = match slot {
+            Some(bn) => self.fetch_evm_block_timestamp(net, bn).await,
+            None => None,
+        };
+
+        let decoded_abi = evm_tx_input_hex(&tx).and_then(decode_evm_calldata_hex);
+        let (data, metadata, fn_kind, total_chunks) = if let Some(call) = decoded_abi {
+            match call {
+                DecodedEvmCall::UserInventoryCodeIn {
+                    handle,
+                    tail_tx,
+                    type_field,
+                    offset,
+                    before_user_tx,
+                } => {
+                    let meta_json = json!({
+                        "handle": handle,
+                        "typeField": type_field,
+                        "offset": offset,
+                        "beforeUserTx": before_user_tx,
+                    })
+                    .to_string();
+                    if is_evm_chain_end(&tail_tx) {
+                        (handle, meta_json, VerifiedEvmCallKind::EvmDbCodeIn, 1usize)
+                    } else {
+                        match self.read_evm_send_code_chain(net, &tail_tx).await {
+                            ReadOutcome::Found((full, hops)) => (
+                                full,
+                                meta_json,
+                                VerifiedEvmCallKind::EvmDbCodeIn,
+                                hops.saturating_add(1),
+                            ),
+                            ReadOutcome::PermanentMiss => {
+                                let _ = self.verified.verify_evm_read_walk(
+                                    2,
+                                    VerifiedEvmCallKind::EvmDbCodeIn,
+                                    &[
+                                        VerifiedTxExecOutcome::TxConfirmedOk,
+                                        VerifiedTxExecOutcome::TxMissing,
+                                    ],
+                                );
+                                return ReadOutcome::PermanentMiss;
+                            }
+                            ReadOutcome::TransientError(err) => {
+                                let _ = self.verified.verify_evm_read_walk(
+                                    2,
+                                    VerifiedEvmCallKind::EvmDbCodeIn,
+                                    &[
+                                        VerifiedTxExecOutcome::TxConfirmedOk,
+                                        VerifiedTxExecOutcome::TxRpcError,
+                                    ],
+                                );
+                                return ReadOutcome::TransientError(err);
+                            }
+                        }
+                    }
+                }
+                DecodedEvmCall::SendCode {
+                    codes, before_tx, ..
+                } => {
+                    let mut initial_visited = HashSet::new();
+                    initial_visited.insert(tx_hash.to_ascii_lowercase());
+                    match self
+                        .read_evm_send_code_chain_inner(
+                            net,
+                            &before_tx,
+                            vec![codes],
+                            initial_visited,
+                        )
+                        .await
+                    {
+                        ReadOutcome::Found((full, extra_hops)) => (
+                            full,
+                            String::new(),
+                            VerifiedEvmCallKind::EvmDbCodeIn,
+                            extra_hops.saturating_add(1),
+                        ),
+                        ReadOutcome::PermanentMiss => {
+                            let _ = self.verified.verify_evm_read_walk(
+                                2,
+                                VerifiedEvmCallKind::EvmDbCodeIn,
+                                &[
+                                    VerifiedTxExecOutcome::TxConfirmedOk,
+                                    VerifiedTxExecOutcome::TxMissing,
+                                ],
+                            );
+                            return ReadOutcome::PermanentMiss;
+                        }
+                        ReadOutcome::TransientError(err) => {
+                            let _ = self.verified.verify_evm_read_walk(
+                                2,
+                                VerifiedEvmCallKind::EvmDbCodeIn,
+                                &[
+                                    VerifiedTxExecOutcome::TxConfirmedOk,
+                                    VerifiedTxExecOutcome::TxRpcError,
+                                ],
+                            );
+                            return ReadOutcome::TransientError(err);
+                        }
+                    }
+                }
+                DecodedEvmCall::DbCodeIn {
+                    on_chain_path,
+                    metadata,
+                    ..
+                } => {
+                    if is_evm_chain_end(&on_chain_path) {
+                        (
+                            metadata,
+                            String::new(),
+                            VerifiedEvmCallKind::EvmDbCodeIn,
+                            1usize,
+                        )
+                    } else {
+                        match self.read_evm_send_code_chain(net, &on_chain_path).await {
+                            ReadOutcome::Found((full, hops)) => (
+                                full,
+                                metadata,
+                                VerifiedEvmCallKind::EvmDbCodeIn,
+                                hops.saturating_add(1),
+                            ),
+                            ReadOutcome::PermanentMiss => {
+                                let _ = self.verified.verify_evm_read_walk(
+                                    2,
+                                    VerifiedEvmCallKind::EvmDbCodeIn,
+                                    &[
+                                        VerifiedTxExecOutcome::TxConfirmedOk,
+                                        VerifiedTxExecOutcome::TxMissing,
+                                    ],
+                                );
+                                return ReadOutcome::PermanentMiss;
+                            }
+                            ReadOutcome::TransientError(err) => {
+                                let _ = self.verified.verify_evm_read_walk(
+                                    2,
+                                    VerifiedEvmCallKind::EvmDbCodeIn,
+                                    &[
+                                        VerifiedTxExecOutcome::TxConfirmedOk,
+                                        VerifiedTxExecOutcome::TxRpcError,
+                                    ],
+                                );
+                                return ReadOutcome::TransientError(err);
+                            }
+                        }
+                    }
+                }
+                DecodedEvmCall::DbInstructionCodeIn {
+                    on_chain_path,
+                    metadata,
+                    ..
+                } => {
+                    if is_evm_chain_end(&on_chain_path) {
+                        (
+                            metadata,
+                            String::new(),
+                            VerifiedEvmCallKind::EvmDbInstructionCodeIn,
+                            1usize,
+                        )
+                    } else {
+                        match self.read_evm_send_code_chain(net, &on_chain_path).await {
+                            ReadOutcome::Found((full, hops)) => (
+                                full,
+                                metadata,
+                                VerifiedEvmCallKind::EvmDbInstructionCodeIn,
+                                hops.saturating_add(1),
+                            ),
+                            ReadOutcome::PermanentMiss => {
+                                let _ = self.verified.verify_evm_read_walk(
+                                    2,
+                                    VerifiedEvmCallKind::EvmDbInstructionCodeIn,
+                                    &[
+                                        VerifiedTxExecOutcome::TxConfirmedOk,
+                                        VerifiedTxExecOutcome::TxMissing,
+                                    ],
+                                );
+                                return ReadOutcome::PermanentMiss;
+                            }
+                            ReadOutcome::TransientError(err) => {
+                                let _ = self.verified.verify_evm_read_walk(
+                                    2,
+                                    VerifiedEvmCallKind::EvmDbInstructionCodeIn,
+                                    &[
+                                        VerifiedTxExecOutcome::TxConfirmedOk,
+                                        VerifiedTxExecOutcome::TxRpcError,
+                                    ],
+                                );
+                                return ReadOutcome::TransientError(err);
+                            }
+                        }
+                    }
+                }
+                DecodedEvmCall::WalletConnectionCodeIn {
+                    on_chain_path,
+                    metadata,
+                    ..
+                } => {
+                    if is_evm_chain_end(&on_chain_path) {
+                        (
+                            metadata,
+                            String::new(),
+                            VerifiedEvmCallKind::EvmWalletConnectionCodeIn,
+                            1usize,
+                        )
+                    } else {
+                        match self.read_evm_send_code_chain(net, &on_chain_path).await {
+                            ReadOutcome::Found((full, hops)) => (
+                                full,
+                                metadata,
+                                VerifiedEvmCallKind::EvmWalletConnectionCodeIn,
+                                hops.saturating_add(1),
+                            ),
+                            ReadOutcome::PermanentMiss => {
+                                let _ = self.verified.verify_evm_read_walk(
+                                    2,
+                                    VerifiedEvmCallKind::EvmWalletConnectionCodeIn,
+                                    &[
+                                        VerifiedTxExecOutcome::TxConfirmedOk,
+                                        VerifiedTxExecOutcome::TxMissing,
+                                    ],
+                                );
+                                return ReadOutcome::PermanentMiss;
+                            }
+                            ReadOutcome::TransientError(err) => {
+                                let _ = self.verified.verify_evm_read_walk(
+                                    2,
+                                    VerifiedEvmCallKind::EvmWalletConnectionCodeIn,
+                                    &[
+                                        VerifiedTxExecOutcome::TxConfirmedOk,
+                                        VerifiedTxExecOutcome::TxRpcError,
+                                    ],
+                                );
+                                return ReadOutcome::TransientError(err);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let fn_kind = classify_evm_call(&tx);
+            let data_idx =
+                usize::try_from(iq_gateway_rust_gen::txv1_read::evm_data_arg_index(fn_kind).max(3))
+                    .unwrap_or(3);
+            let Some(data) = extract_evm_tx_payload(&tx, data_idx) else {
+                return ReadOutcome::PermanentMiss;
+            };
+            let mock_meta = tx
+                .pointer("/iq/metadata")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            (data, mock_meta, fn_kind, 1usize)
+        };
+
+        let verified_hops = total_chunks.clamp(1, 64);
+        let outcomes = vec![VerifiedTxExecOutcome::TxConfirmedOk; verified_hops];
+        let walk = self.verified.verify_evm_read_walk(
+            i64::try_from(verified_hops).unwrap_or(1),
+            fn_kind,
+            &outcomes,
+        );
+        let Ok((state, _path_idx, _data_idx)) = walk else {
+            return ReadOutcome::PermanentMiss;
+        };
+        if state.cache_disposition != VerifiedCacheWriteDisposition::CacheStoreVerified {
+            return ReadOutcome::TransientError("evm txv1 read did not verify".to_string());
+        }
+
+        if let Some(ref s) = signer {
+            let _ = self
+                .cache
+                .record_evm_signer_tx(net.as_str(), s, tx_hash, slot, block_time);
+        }
 
         ReadOutcome::Found(ChainAsset {
             id: tx_hash.to_string(),
             chain: net.as_str().to_string(),
             data,
-            metadata: String::new(),
+            metadata,
             signer,
-            block_time: None,
+            block_time,
             slot,
         })
     }
@@ -1614,13 +2173,37 @@ impl ChainClient {
     /// - Confirms `tx.to` matches the network's canonical IQ contract address (else `ForeignTable` -> 403).
     /// - Confirms `receipt.status == 1` (else `FailedOnChain` -> 400).
     /// - Confirms decoded `(dbRootId, tableName)` match the route (else `ForeignTable` -> 403).
-    /// - Decodes the row strictly from chain data.
+    /// - Decodes real Solidity ABI calldata (including multi-chunk `sendCode` chains) strictly from chain data.
     pub async fn verify_evm_notify_tx(
         &self,
         net: NetworkMode,
         db_root: &str,
         table_name: &str,
         tx_hash: &str,
+    ) -> NotifyVerification {
+        let mut block_ts_cache = HashMap::new();
+        self.verify_evm_table_tx_inner(
+            net,
+            db_root,
+            table_name,
+            tx_hash,
+            None,
+            None,
+            &mut block_ts_cache,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn verify_evm_table_tx_inner(
+        &self,
+        net: NetworkMode,
+        db_root: &str,
+        table_name: &str,
+        tx_hash: &str,
+        fallback_signer: Option<&str>,
+        hint_block_number: Option<u64>,
+        block_ts_cache: &mut HashMap<u64, Option<i64>>,
     ) -> NotifyVerification {
         let tx = match self
             .evm_rpc(net, "eth_getTransactionByHash", json!([tx_hash]))
@@ -1662,40 +2245,127 @@ impl ChainClient {
             }
         }
 
-        if let Some(iq_obj) = tx.get("iq") {
-            let tx_root = iq_obj.get("dbRootId").and_then(Value::as_str).unwrap_or("");
-            let tx_table = iq_obj
-                .get("tableName")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if tx_root != db_root || tx_table != table_name {
-                return NotifyVerification::ForeignTable(format!(
-                    "transaction belongs to ({tx_root}/{tx_table}), not ({db_root}/{table_name})"
-                ));
-            }
-        } else if let Some(args) = tx.get("decodedArgs").and_then(Value::as_array) {
-            let tx_root = args.first().and_then(Value::as_str).unwrap_or("");
-            let tx_table = args.get(1).and_then(Value::as_str).unwrap_or("");
-            if tx_root != db_root || tx_table != table_name {
-                return NotifyVerification::ForeignTable(format!(
-                    "decoded transaction belongs to ({tx_root}/{tx_table}), not ({db_root}/{table_name})"
-                ));
-            }
-        }
+        let payload_str = if let Some(decoded) =
+            evm_tx_input_hex(&tx).and_then(decode_evm_calldata_hex)
+        {
+            let expected_root = evm_seed_bytes(db_root);
+            let expected_table = evm_seed_bytes(table_name);
+            let (on_chain_path, metadata) = match decoded {
+                DecodedEvmCall::DbCodeIn {
+                    db_root_id,
+                    table_seed,
+                    on_chain_path,
+                    metadata,
+                    ..
+                }
+                | DecodedEvmCall::DbInstructionCodeIn {
+                    db_root_id,
+                    table_seed,
+                    on_chain_path,
+                    metadata,
+                    ..
+                } => {
+                    if db_root_id != expected_root || table_seed != expected_table {
+                        return NotifyVerification::ForeignTable(format!(
+                            "ABI transaction seeds do not match ({db_root}/{table_name})"
+                        ));
+                    }
+                    (on_chain_path, metadata)
+                }
+                DecodedEvmCall::WalletConnectionCodeIn {
+                    db_root_id,
+                    connection_seed,
+                    on_chain_path,
+                    metadata,
+                    ..
+                } => {
+                    if db_root_id != expected_root || connection_seed != expected_table {
+                        return NotifyVerification::ForeignTable(format!(
+                            "connection transaction does not match ({db_root}/{table_name})"
+                        ));
+                    }
+                    (on_chain_path, metadata)
+                }
+                DecodedEvmCall::UserInventoryCodeIn { .. } | DecodedEvmCall::SendCode { .. } => {
+                    return NotifyVerification::ForeignTable(
+                        "transaction is not a table DbCodeIn write".to_string(),
+                    );
+                }
+            };
 
-        let fn_kind = classify_evm_call(&tx);
-        let data_idx =
-            usize::try_from(iq_gateway_rust_gen::txv1_read::evm_data_arg_index(fn_kind).max(3))
-                .unwrap_or(3);
-        let Some(payload_str) = extract_evm_tx_payload(&tx, data_idx) else {
-            return NotifyVerification::FailedOnChain(
-                "evm transaction contains no decodable IQ row".to_string(),
-            );
+            if is_evm_chain_end(&on_chain_path) {
+                metadata
+            } else {
+                match self.read_evm_send_code_chain(net, &on_chain_path).await {
+                    ReadOutcome::Found((full, _hops)) => full,
+                    ReadOutcome::PermanentMiss => {
+                        return NotifyVerification::FailedOnChain(
+                            "evm linked-list chunk chain incomplete or reverted".to_string(),
+                        );
+                    }
+                    ReadOutcome::TransientError(err) => {
+                        return NotifyVerification::TransientRpcError(err);
+                    }
+                }
+            }
+        } else {
+            if let Some(iq_obj) = tx.get("iq") {
+                let tx_root = iq_obj.get("dbRootId").and_then(Value::as_str).unwrap_or("");
+                let tx_table = iq_obj
+                    .get("tableName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if tx_root != db_root || tx_table != table_name {
+                    return NotifyVerification::ForeignTable(format!(
+                        "transaction belongs to ({tx_root}/{tx_table}), not ({db_root}/{table_name})"
+                    ));
+                }
+            } else if let Some(args) = tx.get("decodedArgs").and_then(Value::as_array) {
+                let tx_root = args.first().and_then(Value::as_str).unwrap_or("");
+                let tx_table = args.get(1).and_then(Value::as_str).unwrap_or("");
+                if tx_root != db_root || tx_table != table_name {
+                    return NotifyVerification::ForeignTable(format!(
+                        "decoded transaction belongs to ({tx_root}/{tx_table}), not ({db_root}/{table_name})"
+                    ));
+                }
+            }
+
+            let fn_kind = classify_evm_call(&tx);
+            let data_idx =
+                usize::try_from(iq_gateway_rust_gen::txv1_read::evm_data_arg_index(fn_kind).max(3))
+                    .unwrap_or(3);
+            let Some(data) = extract_evm_tx_payload(&tx, data_idx) else {
+                return NotifyVerification::FailedOnChain(
+                    "evm transaction contains no decodable IQ row".to_string(),
+                );
+            };
+            data
         };
+
         let signer = tx
             .get("from")
             .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
+            .map(ToOwned::to_owned)
+            .or_else(|| fallback_signer.map(ToOwned::to_owned));
+        let block_number = receipt
+            .get("blockNumber")
+            .or_else(|| tx.get("blockNumber"))
+            .and_then(Value::as_str)
+            .and_then(parse_u128_decimal_or_hex)
+            .and_then(|v| u64::try_from(v).ok())
+            .or(hint_block_number);
+        let block_time = match block_number {
+            Some(bn) => {
+                if let Some(&cached) = block_ts_cache.get(&bn) {
+                    cached
+                } else {
+                    let ts = self.fetch_evm_block_timestamp(net, bn).await;
+                    block_ts_cache.insert(bn, ts);
+                    ts
+                }
+            }
+            None => None,
+        };
 
         let mut row = match serde_json::from_str::<Value>(&payload_str) {
             Ok(Value::Object(map)) => Value::Object(map),
@@ -1706,13 +2376,299 @@ impl ChainClient {
             if let Some(ref s) = signer {
                 map.insert("__signer".to_string(), Value::String(s.clone()));
             }
+            if let Some(bt) = block_time {
+                map.insert("__blockTime".to_string(), Value::Number(bt.into()));
+            }
+            if let Some(bn) = block_number {
+                map.insert("__blockNumber".to_string(), Value::Number(bn.into()));
+            }
+        }
+
+        if let Some(ref s) = signer {
+            let _ =
+                self.cache
+                    .record_evm_signer_tx(net.as_str(), s, tx_hash, block_number, block_time);
         }
 
         NotifyVerification::Verified {
             row,
             signer,
-            block_time: None,
+            block_time,
         }
+    }
+
+    /// Scans `DbCodeInEvent(dbRootId indexed, tableSeed indexed, user indexed, ...)` logs
+    /// in adaptive block-range chunks starting from `evm_deploy_blocks[net]` (resuming from
+    /// SQLite `evm_table_sync_state`), hydrating verified rows into `durable_row_index` and
+    /// `evm_signer_index`. Immediately bails out on non-range RPC errors (`-32005` bare limit
+    /// exceeded, `4444` pruned history, `-32601`, rate/auth errors) so public BSC RPCs are
+    /// never thrashed by span halving.
+    pub async fn backfill_evm_table_logs(
+        &self,
+        net: NetworkMode,
+        db_root: &str,
+        table_name: &str,
+    ) -> Result<EvmBackfillResult, EvmBackfillError> {
+        let Some(contract_address) = self.config.evm_contract_address(net) else {
+            return Err(EvmBackfillError::Config(format!(
+                "no EVM contract configured for {}",
+                net.as_str()
+            )));
+        };
+
+        let latest_val = self
+            .evm_rpc_raw(net, "eth_blockNumber", json!([]))
+            .await
+            .map_err(|e| EvmBackfillError::Rpc {
+                message: e.to_string(),
+                rpc_log_calls: 0,
+            })?;
+        let Some(latest_block) = latest_val
+            .as_str()
+            .and_then(parse_u128_decimal_or_hex)
+            .and_then(|v| u64::try_from(v).ok())
+        else {
+            return Err(EvmBackfillError::Rpc {
+                message: "eth_blockNumber returned non-numeric value".to_string(),
+                rpc_log_calls: 0,
+            });
+        };
+
+        let prev_state = self
+            .cache
+            .get_evm_table_sync_state(net.as_str(), db_root, table_name)
+            .map_err(|e| EvmBackfillError::Cache(e.to_string()))?;
+        let floor = self.config.evm_deploy_block(net).unwrap_or(0);
+        let from = match prev_state {
+            Some(ref st) => st.synced_to_block.saturating_add(1).max(floor),
+            None => floor,
+        };
+        if from > latest_block {
+            return Ok(EvmBackfillResult {
+                recorded: 0,
+                scanned_from: from,
+                scanned_to: latest_block,
+                complete: prev_state.is_some_and(|s| s.complete),
+                rpc_log_calls: 0,
+            });
+        }
+
+        let topic1 = evm_seed_hex(db_root);
+        let topic2 = evm_seed_hex(table_name);
+        let mut span = self.config.evm_logs_span.max(1);
+        let floor_span = self.config.evm_logs_min_span.max(1).min(span);
+        let mut cursor = from;
+        let mut chunks = 0usize;
+        let mut recorded = 0usize;
+        let mut rpc_log_calls = 0usize;
+        let synced_from_block = prev_state.as_ref().map_or(floor, |s| s.synced_from_block);
+        let mut block_ts_cache: HashMap<u64, Option<i64>> = HashMap::new();
+
+        while cursor <= latest_block && chunks < DEFAULT_EVM_LOGS_MAX_CHUNKS {
+            let to = cursor
+                .saturating_add(span.saturating_sub(1))
+                .min(latest_block);
+            let filter = json!([{
+                "address": contract_address,
+                "fromBlock": format!("0x{cursor:x}"),
+                "toBlock": format!("0x{to:x}"),
+                "topics": [TOPIC0_DB_CODE_IN_EVENT, topic1, topic2],
+            }]);
+
+            rpc_log_calls += 1;
+            let logs_val = match self.evm_rpc_raw(net, "eth_getLogs", filter).await {
+                Ok(v) => v,
+                Err(rpc_err) => {
+                    if let Some(reason) = classify_evm_get_logs_non_range_error(&rpc_err) {
+                        return Err(EvmBackfillError::NonRangeAbort {
+                            reason,
+                            rpc_message: rpc_err.message,
+                            from_block: cursor,
+                            to_block: to,
+                            rpc_log_calls,
+                        });
+                    }
+                    let requested_span = to.saturating_sub(cursor).saturating_add(1);
+                    if requested_span > floor_span {
+                        span = (requested_span / 2).max(floor_span);
+                        continue;
+                    }
+                    return Err(EvmBackfillError::Rpc {
+                        message: rpc_err.to_string(),
+                        rpc_log_calls,
+                    });
+                }
+            };
+
+            chunks += 1;
+            let mut seen_in_chunk = HashSet::new();
+            if let Some(logs) = logs_val.as_array() {
+                for log in logs {
+                    if log.get("removed").and_then(Value::as_bool) == Some(true) {
+                        continue;
+                    }
+                    let Some(tx_hash) = log
+                        .get("transactionHash")
+                        .and_then(Value::as_str)
+                        .filter(|s| is_valid_evm_tx_hash(s))
+                    else {
+                        continue;
+                    };
+                    if !seen_in_chunk.insert(tx_hash.to_ascii_lowercase()) {
+                        continue;
+                    }
+
+                    let topic_signer = log
+                        .pointer("/topics/3")
+                        .and_then(Value::as_str)
+                        .and_then(parse_address_from_topic);
+                    let log_block_num = log
+                        .get("blockNumber")
+                        .and_then(Value::as_str)
+                        .and_then(parse_u128_decimal_or_hex)
+                        .and_then(|v| u64::try_from(v).ok());
+
+                    if self
+                        .cache
+                        .has_durable_row(net.as_str(), db_root, table_name, tx_hash)
+                        .unwrap_or(false)
+                    {
+                        if let Some(ref s) = topic_signer {
+                            let _ = self.cache.record_evm_signer_tx(
+                                net.as_str(),
+                                s,
+                                tx_hash,
+                                log_block_num,
+                                None,
+                            );
+                        }
+                        continue;
+                    }
+
+                    match self
+                        .verify_evm_table_tx_inner(
+                            net,
+                            db_root,
+                            table_name,
+                            tx_hash,
+                            topic_signer.as_deref(),
+                            log_block_num,
+                            &mut block_ts_cache,
+                        )
+                        .await
+                    {
+                        NotifyVerification::Verified {
+                            row,
+                            signer,
+                            block_time,
+                        } => {
+                            let row_json =
+                                serde_json::to_string(&row).unwrap_or_else(|_| "{}".to_string());
+                            let record = DurableRowRecord {
+                                network: net.as_str().to_string(),
+                                dbroot: db_root.to_string(),
+                                table_name: table_name.to_string(),
+                                tx_id: tx_hash.to_string(),
+                                signer,
+                                block_time,
+                                row_json: row_json.clone(),
+                            };
+                            match self.cache.record_durable_row(
+                                &record,
+                                &format!("{db_root}/{table_name}"),
+                                &row_json,
+                            ) {
+                                Ok(()) => {
+                                    recorded += 1;
+                                }
+                                Err(CacheError::Blocked451(_)) => {}
+                                Err(err) => {
+                                    return Err(EvmBackfillError::Cache(err.to_string()));
+                                }
+                            }
+                        }
+                        NotifyVerification::TransientRpcError(err) => {
+                            return Err(EvmBackfillError::Rpc {
+                                message: err,
+                                rpc_log_calls,
+                            });
+                        }
+                        NotifyVerification::Unindexed
+                        | NotifyVerification::FailedOnChain(_)
+                        | NotifyVerification::ForeignTable(_) => {}
+                    }
+                }
+            }
+
+            cursor = to.saturating_add(1);
+            let next_state = EvmTableSyncState {
+                network: net.as_str().to_string(),
+                dbroot: db_root.to_string(),
+                table_name: table_name.to_string(),
+                synced_from_block,
+                synced_to_block: to,
+                complete: to >= latest_block,
+            };
+            self.cache
+                .set_evm_table_sync_state(&next_state)
+                .map_err(|e| EvmBackfillError::Cache(e.to_string()))?;
+        }
+
+        let complete = cursor > latest_block;
+        Ok(EvmBackfillResult {
+            recorded,
+            scanned_from: from,
+            scanned_to: cursor.saturating_sub(1),
+            complete,
+            rpc_log_calls,
+        })
+    }
+
+    /// Reads an EVM user's on-chain `userMetadata(address)` and `userTxChainTail(address)`
+    /// directly via `eth_call` against the network's CodeIn contract.
+    pub async fn read_evm_user_state(
+        &self,
+        net: NetworkMode,
+        address: &str,
+    ) -> Result<EvmUserState, String> {
+        let contract = self
+            .config
+            .evm_contract_address(net)
+            .ok_or_else(|| format!("no EVM contract configured for {}", net.as_str()))?;
+        let meta_call = encode_address_call(SEL_USER_METADATA, address)
+            .ok_or_else(|| "invalid EVM address".to_string())?;
+        let tail_call = encode_address_call(SEL_USER_TX_CHAIN_TAIL, address)
+            .ok_or_else(|| "invalid EVM address".to_string())?;
+
+        let raw_meta_hex = self
+            .evm_rpc(
+                net,
+                "eth_call",
+                json!([{ "to": contract, "data": meta_call }, "latest"]),
+            )
+            .await?;
+        let raw_tail_hex = self
+            .evm_rpc(
+                net,
+                "eth_call",
+                json!([{ "to": contract, "data": tail_call }, "latest"]),
+            )
+            .await?;
+
+        let metadata = raw_meta_hex
+            .as_str()
+            .and_then(decode_abi_bytes_return)
+            .filter(|b| !b.is_empty())
+            .and_then(|b| String::from_utf8(b).ok());
+        let tx_chain_tail = raw_tail_hex
+            .as_str()
+            .and_then(decode_abi_string_return)
+            .unwrap_or_default();
+
+        Ok(EvmUserState {
+            metadata,
+            tx_chain_tail,
+        })
     }
 
     /// EVM gate check: properly reads `gate.tokenAddress` (and `gate.mint` fallback)
@@ -2831,6 +3787,13 @@ fn extract_legacy_solana_tx_payload(tx: &Value) -> (Option<String>, String) {
     (None, String::new())
 }
 
+fn evm_tx_input_hex(tx: &Value) -> Option<&str> {
+    tx.get("input")
+        .or_else(|| tx.get("data"))
+        .and_then(Value::as_str)
+        .filter(|s| s.len() >= 10)
+}
+
 fn classify_evm_call(tx: &Value) -> VerifiedEvmCallKind {
     let fn_name = tx
         .pointer("/iq/fnName")
@@ -2858,6 +3821,7 @@ fn extract_evm_tx_payload(tx: &Value, data_arg_idx: usize) -> Option<String> {
         && let Some(stripped) = input_hex.strip_prefix("0x")
         && stripped.len() > 8
         && let Ok(bytes) = hex::decode(stripped)
+        && !bytes.contains(&0)
         && let Ok(text) = String::from_utf8(bytes)
     {
         return Some(text);
@@ -3250,9 +4214,8 @@ mod tests {
                                         })),
                                     ),
                                     Some("cursor-2") => {
-                                        let n = st
-                                            .gtfa_page2_attempts
-                                            .fetch_add(1, Ordering::SeqCst);
+                                        let n =
+                                            st.gtfa_page2_attempts.fetch_add(1, Ordering::SeqCst);
                                         if n == 0 {
                                             return (
                                                 StatusCode::TOO_MANY_REQUESTS,
@@ -3320,7 +4283,9 @@ mod tests {
                             }
                             _ => (
                                 StatusCode::OK,
-                                axum::Json(json!({ "jsonrpc": "2.0", "id": 1, "result": Value::Null })),
+                                axum::Json(
+                                    json!({ "jsonrpc": "2.0", "id": 1, "result": Value::Null }),
+                                ),
                             ),
                         }
                     },

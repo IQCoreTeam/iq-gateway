@@ -19,7 +19,7 @@ use crate::media::{
 };
 use crate::routes::{
     AppState, NetworkQuery, blocked_451_response, insert_header, json_error,
-    resolve_validated_tx_network,
+    load_asset_read_through, resolve_validated_tx_network,
 };
 use crate::site::{ParsedRange, parse_http_range, rfc9530_sha256_digest_from_hex};
 
@@ -467,18 +467,30 @@ pub(crate) async fn load_media_read_through(
                 }
             }
 
-            let asset = match state_ref.chain.read_asset(net, &id_owned, None).await {
-                ReadOutcome::Found(a) => a,
-                ReadOutcome::PermanentMiss => {
+            let asset = match load_asset_read_through(&state_ref, net, &id_owned, false).await {
+                Ok(ReadOutcome::Found(a)) => a,
+                Ok(ReadOutcome::PermanentMiss) => {
                     return Err(MediaError::new(
                         StatusCode::NOT_FOUND,
                         "inscription not found",
                     ));
                 }
-                ReadOutcome::TransientError(err) => {
+                Ok(ReadOutcome::TransientError(err)) => {
                     return Err(MediaError::new(
                         StatusCode::BAD_GATEWAY,
                         format!("could not read inscription: {err}"),
+                    ));
+                }
+                Err(CacheError::Blocked451(reason)) => {
+                    return Err(MediaError::new(
+                        StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+                        reason,
+                    ));
+                }
+                Err(err) => {
+                    return Err(MediaError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("cache error: {err}"),
                     ));
                 }
             };
