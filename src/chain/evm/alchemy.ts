@@ -6,7 +6,8 @@ import { NetworkMode } from "./networks";
 
 const ALCHEMY_HOSTS: Partial<Record<NetworkMode, string>> = {
   sepolia: "https://eth-sepolia.g.alchemy.com/v2",
-  // Monad does not have a public Alchemy host yet; left intentionally empty.
+  bsc: "https://bnb-mainnet.g.alchemy.com/v2",
+  // Monad and Robinhood do not have public Alchemy hosts yet; left intentionally empty.
 };
 
 export function isAlchemyEnabled(): boolean {

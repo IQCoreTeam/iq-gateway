@@ -46,13 +46,14 @@ SOLANA_RPC_ENDPOINT=https://api.mainnet-beta.solana.com
 # optional per-network EVM RPC overrides; built-in defaults are used otherwise
 # IQETH_RPC_MONAD=...
 # IQETH_RPC_ROBINHOOD=...
+# IQETH_RPC_BSC=...
 PORT=3000
 ```
 
 **Locked EVM** (`.env`):
 ```
 IQ_CHAIN=evm
-IQETH_NETWORK=sepolia                       # sepolia | monad | monadTestnet | robinhood
+IQETH_NETWORK=sepolia                       # sepolia | monad | monadTestnet | robinhood | bsc
 IQETH_RPC_ENDPOINT=https://rpc.sepolia.org
 PORT=3000
 ```
@@ -68,7 +69,7 @@ That's it. Your gateway is live at `http://localhost:3000`.
 
 In the default multi mode the chain is resolved per request:
 
-1. `?network=` wins (`solana`, `sepolia`, `monad`, `monadTestnet`, `robinhood`).
+1. `?network=` wins (`solana`, `sepolia`, `monad`, `monadTestnet`, `robinhood`, `bsc`).
    An unknown value returns 400 with the valid list, never a silent wrong chain.
 2. Otherwise the id shape decides: base58 32/64-byte ids route to Solana,
    everything else (a `0x` hash/address or an arbitrary dbRootId string) routes
@@ -98,6 +99,7 @@ network within it comes from `SOLANA_CLUSTER` or `IQETH_NETWORK`).
 | monad | 143 | MON | 0x7ae06f87Cf93606DA2BD6A281afB28028cAE233D |
 | monadTestnet | 10143 | MON | 0x3379883538C068978e199472b5D127055c734867 |
 | robinhood | 4663 | ETH | 0x88af59e58C7E5DcbE7cc12972B90cff3fEEF7223 |
+| bsc | 56 | BNB | 0x88af59e58C7E5DcbE7cc12972B90cff3fEEF7223 |
 
 ## Configuration
 
@@ -126,12 +128,13 @@ network within it comes from `SOLANA_CLUSTER` or `IQETH_NETWORK`).
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `IQETH_NETWORK` | Locked mode only | `sepolia`, `monad`, `monadTestnet`, or `robinhood` (with `IQ_CHAIN=evm`) |
+| `IQETH_NETWORK` | Locked mode only | `sepolia`, `monad`, `monadTestnet`, `robinhood`, or `bsc` (with `IQ_CHAIN=evm`) |
 | `IQETH_RPC_ENDPOINT` | No | Single EVM JSON-RPC URL (chain ID validated at boot in locked mode) |
-| `IQETH_RPC_<NET>` | No | Per-network RPC override in multi mode, e.g. `IQETH_RPC_MONAD`, `IQETH_RPC_ROBINHOOD`. Falls back to `IQETH_RPC_ENDPOINT`, then the built-in default |
+| `IQETH_RPC_<NET>` | No | Per-network RPC override in multi mode, e.g. `IQETH_RPC_MONAD`, `IQETH_RPC_ROBINHOOD`, `IQETH_RPC_BSC`. Falls back to `IQETH_RPC_ENDPOINT`, then the built-in default |
 | `IQETH_DEFAULT_NETWORK` | No | EVM network a bare `0x`/dbRootId request resolves to in multi mode (default `sepolia`) |
-| `IQETH_DEPLOY_BLOCK_<NET>` | No | Contract deploy block per network; lets the row-index log backfill skip pre-deploy history |
+| `IQETH_DEPLOY_BLOCK_<NET>` | No | Contract deploy block per network (e.g. `IQETH_DEPLOY_BLOCK_BSC=140027903`); lets the row-index log backfill skip pre-deploy history |
 | `IQETH_LOGS_SPAN` | No | Starting block span per `eth_getLogs` chunk for the log backfill (default 50000; halves automatically on RPC range errors) |
+| `IQETH_LOGS_MIN_SPAN` | No | Minimum block span when halving `eth_getLogs` chunks (default 50; lower for strict RPCs) |
 | `ALCHEMY_API_KEY` | No | Enables batched reads + higher rate limits |
 | `ENS_RPC_ENDPOINT` | No | Mainnet RPC for ENS resolution (default `https://eth.llamarpc.com`) |
 | `KNOWN_DBROOTS_FILE` | No | Seed file of dbRootIds for `/dbroots` discovery (default `./config/known-dbroots.json`) |

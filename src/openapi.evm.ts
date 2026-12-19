@@ -13,7 +13,7 @@ export const openapiSpec = {
   info: {
     title: "IQ Eth Gateway",
     version: "0.2.2",
-    description: "Read-only HTTP cache for IQ Labs on-chain data on EVM chains (Sepolia, Monad, Monad Testnet).",
+    description: "Read-only HTTP cache for IQ Labs on-chain data on EVM chains (Sepolia, Monad, Monad Testnet, Robinhood, BSC).",
     license: { name: "Apache-2.0" },
   },
   servers: [

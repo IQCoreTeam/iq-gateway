@@ -74,6 +74,7 @@ export function detectImageType(buf: Buffer): string | null {
 }
 
 function formatRow(
+  network: NetworkMode,
   txHash: string,
   data: unknown,
   metadata: Record<string, string> | string | null,
@@ -99,7 +100,7 @@ function formatRow(
   if (signer) row.__signer = signer;
   if (typeof blockTime === "number") row.__blockTime = blockTime;
   if (typeof blockNumber === "number") row.__blockNumber = blockNumber;
-  if (signer) recordSignerSig(signer, txHash);
+  if (signer) recordSignerSig(signer, txHash, network);
   return row;
 }
 
@@ -238,7 +239,7 @@ export function createEvmReader(network: NetworkMode, rpcOverride?: string) {
           const signer = tx?.from;
           const blockNum = tx?.blockNumber;
           const blockTime = blockNum ? (await provider.getBlock(blockNum))?.timestamp : undefined;
-          rows.push(formatRow(e.txHash, e.data, null, signer, blockTime, blockNum));
+          rows.push(formatRow(network, e.txHash, e.data, null, signer, blockTime, blockNum));
         }
         return rows;
       });
@@ -252,7 +253,7 @@ export function createEvmReader(network: NetworkMode, rpcOverride?: string) {
         const blockTime = tx.blockNumber ? (await provider.getBlock(tx.blockNumber))?.timestamp : undefined;
         try {
           const codeIn = await iqlabs.reader.readCodeIn(txHash);
-          return formatRow(txHash, codeIn.data, codeIn.metadata, signer, blockTime, tx.blockNumber);
+          return formatRow(network, txHash, codeIn.data, codeIn.metadata, signer, blockTime, tx.blockNumber);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           if (!msg.includes("Unexpected function")) throw err;
@@ -270,7 +271,7 @@ export function createEvmReader(network: NetworkMode, rpcOverride?: string) {
         const data = iqlabs.reader.isEnd(onChainPath)
           ? metadata
           : await iqlabs.reader.readSendCodeChain(onChainPath);
-        return formatRow(txHash, data, null, signer, blockTime, tx.blockNumber);
+        return formatRow(network, txHash, data, null, signer, blockTime, tx.blockNumber);
       });
     },
 
