@@ -11,6 +11,14 @@ const MEDIA_TYPES = new Set([
   "audio/mpeg", "audio/mp3", "audio/wav", "audio/x-wav", "audio/ogg",
   "audio/mp4", "audio/aac", "audio/flac", "video/mp4", "video/webm", "video/ogg",
 ]);
+// Metadata filetypes that may legitimately wrap a JSON record containing a media data URL.
+const ENVELOPE_FILETYPES = new Set(["json", "application/json", "text/plain"]);
+export function isDeclaredNonMedia(filetype?: string): boolean {
+  if (!filetype) return false;
+  const base = filetype.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (!base) return false;
+  return !MEDIA_TYPES.has(base) && !ENVELOPE_FILETYPES.has(base);
+}
 // Code In filename parameters are ignored, never reflected in headers.
 const HEAD = /^data:([^;,]+)(?:;name=(?:[A-Za-z0-9_.!~*'()-]|%[0-9A-Fa-f]{2})*)?;base64,/;
 
@@ -82,7 +90,7 @@ function bytesOf(stored: Stored, start: number, end: number): ReadableStream<Uin
   });
 }
 
-export const mediaRouter = new Hono<{ Variables: { chain: Pick<ChainWrapper, "kind" | "network" | "readSingleRow"> & { declaredEncodedSize?: (id: string) => Promise<number | null> } } }>();
+export const mediaRouter = new Hono<{ Variables: { chain: Pick<ChainWrapper, "kind" | "network" | "readSingleRow"> & { declaredEncodedSize?: (id: string) => Promise<number | null>; declaredMediaMeta?: (id: string) => Promise<{ encodedBytes: number | null; filetype?: string } | null> } } }>();
 
 mediaRouter.get("/:id", async (c) => {
   const id = c.req.param("id");
@@ -133,7 +141,15 @@ mediaRouter.get("/:id", async (c) => {
     if (media) mediaCache.set(key, media, TTL.META_IMMUTABLE);
   }
   if (!media) {
-    if (((await chain.declaredEncodedSize?.(id)) ?? 0) > LARGE_ENCODED_BYTES) {
+    const meta = await chain.declaredMediaMeta?.(id);
+    if (meta && isDeclaredNonMedia(meta.filetype)) {
+      refused.set(key, "unsupported media type", TTL.META_IMMUTABLE);
+      return c.json({ error: "unsupported media type" }, 415);
+    }
+    const declaredSize = chain.declaredMediaMeta
+      ? (meta?.encodedBytes ?? 0)
+      : ((await chain.declaredEncodedSize?.(id)) ?? 0);
+    if (declaredSize > LARGE_ENCODED_BYTES) {
       if (!preparing.has(key)) {
         preparing.add(key);
         rebuild(true).then(settle, () => {}).finally(() => preparing.delete(key));
