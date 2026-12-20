@@ -35,9 +35,9 @@ pub use crate::routes_sns::{extract_request_sns_host_label, extract_sns_host_lab
 use crate::routes_torrent::TorrentResolveError;
 use crate::site::{
     ParsedRange, SiteManifest, classify_content_kind, escape_html, has_file_extension,
-    is_safe_site_path, is_sha256_hex, is_svg_payload, is_well_known_path, mime_type_for_path,
+    is_safe_site_path, is_sha256_hex, is_svg_payload, mime_type_for_path,
     normalize_host_header, parse_http_range, parse_manifest, rfc9530_sha256_digest,
-    sandbox_subdomain_label, sha256_etag, sniff_image_mime, verify_sha256,
+    sandbox_subdomain_label, sha256_etag, sniff_image_mime, verify_sha256, well_known_subpath,
 };
 use crate::site_chunked::{
     ChunkedSiteFile, MAX_CODE_IN_OBJECT_BYTES, SiteChunkError, SitePolicy, SpaFallbackRule,
@@ -1273,15 +1273,8 @@ pub(crate) async fn serve_site_request(
         };
 
     let normalized_req_path = format!("/{}", raw_path.trim_start_matches('/'));
-    if is_well_known_path(&normalized_req_path) {
-        return handle_well_known(
-            state,
-            headers,
-            normalized_req_path
-                .trim_start_matches("/.well-known")
-                .trim_start_matches('/'),
-        )
-        .await;
+    if let Some(sub_path) = well_known_subpath(&normalized_req_path) {
+        return handle_well_known(state, headers, &sub_path).await;
     }
 
     if !is_safe_site_path(raw_path) {

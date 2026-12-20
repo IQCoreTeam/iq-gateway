@@ -10,6 +10,7 @@ use crate::site_chunked::{ChunkedSiteFile, parse_chunked_site_file};
 use crate::verified::VerifiedContentKind;
 
 pub const RESERVED_GATEWAY_PATHS: &[&str] = &[
+    "/.well-known",
     "/site",
     "/data",
     "/media",
@@ -245,11 +246,67 @@ pub fn sha256_etag(bytes: &[u8]) -> String {
     format!("\"sha256-{hex_digest}\"")
 }
 
+fn decode_percent_once(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            let val = u8::try_from((hi << 4) | lo).ok()?;
+            out.push(val);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Unconditionally detects RFC 8615 `/.well-known` paths across case, leading
+/// slash, backslash, and single/double percent-encoded variants so tenant sites
+/// can never hijack ACME/TLS validation or gateway `security.txt` routes.
+pub fn well_known_subpath(path: &str) -> Option<String> {
+    let mut candidates = Vec::with_capacity(3);
+    candidates.push(path.to_string());
+    let mut cur = path.to_string();
+    for _ in 0..2 {
+        let Some(next) = decode_percent_once(&cur) else {
+            break;
+        };
+        if next == cur {
+            break;
+        }
+        candidates.push(next.clone());
+        cur = next;
+    }
+    for candidate in candidates {
+        let normalized = candidate.replace('\\', "/");
+        let trimmed = normalized.trim_start_matches('/');
+        let lower = trimmed.to_ascii_lowercase();
+        if lower == ".well-known" {
+            return Some(String::new());
+        }
+        if lower.starts_with(".well-known/") {
+            return Some(trimmed.get(".well-known/".len()..).unwrap_or("").to_string());
+        }
+    }
+    None
+}
+
 pub fn is_well_known_path(path: &str) -> bool {
-    path == "/.well-known" || path.starts_with("/.well-known/")
+    well_known_subpath(path).is_some()
 }
 
 pub fn is_reserved_gateway_path(path: &str) -> bool {
+    if is_well_known_path(path) {
+        return true;
+    }
     RESERVED_GATEWAY_PATHS
         .iter()
         .any(|prefix| path == *prefix || path.starts_with(&format!("{prefix}/")))

@@ -18,7 +18,10 @@ use iq_gateway::config::{
     NetworkMode, evm_network_spec, parse_network, parse_size_bytes,
 };
 use iq_gateway::metrics::GatewayMetrics;
-use iq_gateway::site::{is_safe_site_path, parse_manifest};
+use iq_gateway::site::{
+    RESERVED_GATEWAY_PATHS, is_reserved_gateway_path, is_safe_site_path, is_well_known_path,
+    parse_manifest, well_known_subpath,
+};
 use iq_gateway::verified::VerifiedControllers;
 use iq_gateway::{AppState, build_router};
 use reqwest::Client;
@@ -399,4 +402,58 @@ fn test_bsc_env_overrides_and_deploy_block_defaults() -> TestResult {
         None
     );
     Ok(())
+}
+
+#[test]
+fn well_known_reservation_blocks_encoded_case_and_slash_variants() {
+    assert!(RESERVED_GATEWAY_PATHS.contains(&"/.well-known"));
+
+    for reserved in [
+        "/.well-known",
+        "/.well-known/",
+        "/.well-known/acme-challenge/token123",
+        "/.WELL-KNOWN/acme-challenge/token123",
+        "/.Well-Known/security.txt",
+        "//.well-known/acme-challenge/token123",
+        "\\.well-known\\security.txt",
+        "/%2ewell-known/acme-challenge/token123",
+        "/%2e%77ell-known/security.txt",
+        "/%252ewell-known/acme-challenge/token123",
+        "/.well-known/%ZZbad",
+    ] {
+        assert!(
+            is_well_known_path(reserved),
+            "expected is_well_known_path to match {reserved}"
+        );
+        assert!(
+            is_reserved_gateway_path(reserved),
+            "expected is_reserved_gateway_path to match {reserved}"
+        );
+    }
+
+    assert_eq!(
+        well_known_subpath("/.WELL-KNOWN/acme-challenge/token123").as_deref(),
+        Some("acme-challenge/token123")
+    );
+    assert_eq!(
+        well_known_subpath("/%252ewell-known/security.txt").as_deref(),
+        Some("security.txt")
+    );
+
+    for tenant in [
+        "/",
+        "/index.html",
+        "/.well-known-other/file.txt",
+        "/assets/.well-known/info.json",
+        "/%ZZinvalid",
+    ] {
+        assert!(
+            !is_well_known_path(tenant),
+            "expected is_well_known_path NOT to match {tenant}"
+        );
+        assert!(
+            !is_reserved_gateway_path(tenant),
+            "expected is_reserved_gateway_path NOT to match {tenant}"
+        );
+    }
 }
