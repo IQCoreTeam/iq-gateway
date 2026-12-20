@@ -93,15 +93,19 @@ describe("EVM signer-index per-network isolation", () => {
     const hash = tx(41);
     const rhReader = createEvmReader("robinhood", "http://127.0.0.1:1");
     const getTx = spyOn(JsonRpcProvider.prototype, "getTransaction").mockResolvedValue({
+      to: rhReader.config.contractAddress,
       data: "0x",
       from: wallet,
       blockNumber: null,
+    } as never);
+    const getReceipt = spyOn(JsonRpcProvider.prototype, "getTransactionReceipt").mockResolvedValue({
+      status: 1,
     } as never);
     const readCodeIn = spyOn(iqlabs.reader, "readCodeIn").mockResolvedValue({
       data: '{"body":"hello from robinhood"}',
       metadata: {},
     } as never);
-    restore.push(() => getTx.mockRestore(), () => readCodeIn.mockRestore());
+    restore.push(() => getTx.mockRestore(), () => getReceipt.mockRestore(), () => readCodeIn.mockRestore());
 
     const row = await rhReader.readSingleRow(hash);
     expect(row?.__signer).toBe(wallet);

@@ -9,7 +9,7 @@ import { readOuterNotifyTx } from "../chain/solana/reader";
 import { MemoryCache, TTL, getDiskCache, getDiskCacheWithMeta, setDiskCache, deleteDiskCache, deduped } from "../cache";
 import { ingestRow } from "../cache/catalog-ingest";
 import { invalidateUserAssets } from "./user";
-import { isValidPublicKey } from "../utils";
+import { isValidPublicKey, readJsonBodyWithLimit } from "../utils";
 
 export const tableRouter = new Hono();
 
@@ -1199,10 +1199,13 @@ tableRouter.get("/:tablePda/slice", async (c) => {
 
 const LEGACY_NOTIFY_LIMITS = [50, 100, 20, 10, 5];
 const THREADS_NOTIFY_LIMITS = [100, 500, 50, 20, 10, 5];
+const NOTIFY_MAX_BYTES = 64 * 1024;
 
 tableRouter.post("/:tablePda/notify", async (c) => {
   const tablePda = c.req.param("tablePda");
-  const body = await c.req.json().catch(() => null);
+  const parsed = await readJsonBodyWithLimit(c.req.raw, NOTIFY_MAX_BYTES);
+  if (parsed.tooLarge) return c.json({ error: "payload too large" }, 413, { Connection: "close" });
+  const body = parsed.body;
   const txSig = body?.txSignature;
   const signer = body?.signer;
 
