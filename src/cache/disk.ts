@@ -59,11 +59,12 @@ type CacheType = "meta" | "img" | "media" | "rows" | "user" | "render" | "view" 
 async function resolveDiskEntry(
   type: CacheType,
   key: string,
-  network: Network,
+  network: Network = DEFAULT_NETWORK,
+  maxBytes?: number,
 ): Promise<{ path: string; createdAt: number } | null> {
   const sk = storeKey(network, type, key);
   const entry = await getEntry(sk, DISK_TTL[type]);
-  if (!entry) return null;
+  if (!entry || (maxBytes !== undefined && entry.size > maxBytes)) return null;
   // Try the stored path first (fast path for entries written this
   // process); fall back to the canonical pathFor() so caches imported
   // from a peer (where the stored path may be relative to a different
@@ -81,26 +82,35 @@ export async function diskCachePath(
   type: CacheType,
   key: string,
   network: Network = DEFAULT_NETWORK,
+  maxBytes?: number,
 ): Promise<string | null> {
-  return (await resolveDiskEntry(type, key, network))?.path ?? null;
+  return (await resolveDiskEntry(type, key, network, maxBytes))?.path ?? null;
 }
 
 export async function getDiskCacheWithMeta(
   type: CacheType,
   key: string,
   network: Network = DEFAULT_NETWORK,
+  maxBytes?: number,
 ): Promise<{ data: Buffer; createdAt: number } | null> {
-  const entry = await resolveDiskEntry(type, key, network);
+  const entry = await resolveDiskEntry(type, key, network, maxBytes);
   if (!entry) return null;
-  try { return { data: await readFile(entry.path), createdAt: entry.createdAt }; } catch { return null; }
+  try {
+    if (maxBytes === undefined) return { data: await readFile(entry.path), createdAt: entry.createdAt };
+    const data = Buffer.from(await Bun.file(entry.path).slice(0, maxBytes + 1).arrayBuffer());
+    return data.length <= maxBytes ? { data, createdAt: entry.createdAt } : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function getDiskCache(
   type: CacheType,
   key: string,
   network: Network = DEFAULT_NETWORK,
+  maxBytes?: number,
 ): Promise<Buffer | null> {
-  return (await getDiskCacheWithMeta(type, key, network))?.data ?? null;
+  return (await getDiskCacheWithMeta(type, key, network, maxBytes))?.data ?? null;
 }
 
 let writeSeq = 0;
