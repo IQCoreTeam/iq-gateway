@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import iqlabs from "@iqlabs-official/solana-sdk";
 import { fetchSignatureIndex, readRowsBySignatures, fetchRecentSignatures, readMultipleRows, readSingleRow, getTableMetaCached } from "../chain/solana";
 import { readOuterNotifyTx } from "../chain/solana/reader";
-import { MemoryCache, TTL, getDiskCache, setDiskCache, deleteDiskCache, deduped } from "../cache";
+import { MemoryCache, TTL, getDiskCache, getDiskCacheWithMeta, setDiskCache, deleteDiskCache, deduped } from "../cache";
 import { ingestRow } from "../cache/catalog-ingest";
 import { invalidateUserAssets } from "./user";
 import { isValidPublicKey } from "../utils";
@@ -29,6 +29,9 @@ interface RowsCacheEntry {
   rows?: Row[];
   nextCursor?: string | null;
   lastTimestamp?: number;
+  tablePda?: string;
+  limit?: number;
+  kind?: "rows" | "threads";
 }
 
 const rowsCache = new MemoryCache<RowsCacheEntry>(500);
@@ -162,23 +165,291 @@ function buildRowsResponse(tablePda: string, rows: Record<string, unknown>[], li
  *  sig-order sort pins them to the page bottom, so fall back through
  *  `signature`, then the stored cursor, before concluding end-of-history.
  *  Never null a valid scan cursor because of a decoded-row shape. */
-function updateHeadCursor(entry: RowsCacheEntry, limit: number): string | null {
-  const rows = entry.rows ?? [];
-  if (rows.length === limit) {
-    const last = rows[rows.length - 1] as { __txSignature?: string; signature?: string };
-    entry.nextCursor = last.__txSignature ?? last.signature ?? entry.nextCursor ?? null;
-  }
-  return entry.nextCursor ?? null;
+function rowSignature(row: Row): string | undefined {
+  const sig = (row as { __txSignature?: unknown; signature?: unknown }).__txSignature
+    ?? (row as { signature?: unknown }).signature;
+  return typeof sig === "string" && sig.length > 0 ? sig : undefined;
 }
 
-/** Rebuild a cache entry from a serialized /rows body (disk promote, stale
- *  fallback). Head pages keep `rows` and the scan-derived `nextCursor` so
- *  in-place rebuilds work; lastTimestamp stays undefined and gets stamped on
- *  the first refresh pass. */
-function entryFromJson(json: string, isHead: boolean): RowsCacheEntry {
-  if (!isHead) return { json };
-  const body = JSON.parse(json) as { rows?: Row[]; nextCursor?: string | null };
-  return { json, rows: body.rows ?? [], nextCursor: body.nextCursor ?? null };
+function buildHeadEntry(
+  tablePda: string,
+  rows: Row[],
+  limit: number,
+  fallbackCursor: string | null,
+  lastTimestamp?: number,
+): RowsCacheEntry {
+  const nextCursor = rows.length > limit || (rows.length === limit && fallbackCursor !== null)
+    ? (rowSignature(rows[limit - 1]) ?? fallbackCursor)
+    : fallbackCursor;
+  const pageRows = rows.slice(0, limit);
+  return {
+    json: JSON.stringify(buildRowsResponse(tablePda, pageRows, limit, undefined, nextCursor)),
+    rows: pageRows,
+    nextCursor,
+    lastTimestamp,
+    tablePda,
+    limit,
+    kind: "rows",
+  };
+}
+
+interface TableHeadState {
+  limits: number[];
+  updatedAt: number;
+}
+
+const headStateCache = new Map<string, TableHeadState>();
+const headPersistTails = new Map<string, Promise<void>>();
+const pendingDiskDeletes = new Map<string, number>();
+let headDeleteSeq = 0;
+
+function chainHeadPersist(tablePda: string, op: () => Promise<void>): Promise<void> {
+  const tail = (headPersistTails.get(tablePda) ?? Promise.resolve()).then(op, op);
+  headPersistTails.set(tablePda, tail);
+  return tail.finally(() => {
+    if (headPersistTails.get(tablePda) === tail) headPersistTails.delete(tablePda);
+  });
+}
+
+// Synchronously update in-memory head state and mark superseded limits as pending
+// deletion so an immediate request for an older limit cannot promote its still-on-disk
+// file before the queued disk delete completes.
+function markHeadUpdated(tablePda: string, keptLimits: number[], updatedAt: number): {
+  gen: number;
+  staleLimits: number[];
+  nextState: TableHeadState;
+} {
+  const gen = ++headDeleteSeq;
+  const prev = headStateCache.get(tablePda);
+  const keptSet = new Set(keptLimits);
+  const staleLimits: number[] = [];
+  for (const limit of keptSet) {
+    pendingDiskDeletes.delete(cacheKey(tablePda, String(limit), ""));
+  }
+  if (prev) {
+    for (const oldLimit of prev.limits) {
+      if (!keptSet.has(oldLimit)) {
+        staleLimits.push(oldLimit);
+        pendingDiskDeletes.set(cacheKey(tablePda, String(oldLimit), ""), gen);
+      }
+    }
+  }
+  const nextState: TableHeadState = {
+    limits: Array.from(keptSet),
+    updatedAt: Math.max(updatedAt, prev?.updatedAt ?? 0),
+  };
+  headStateCache.set(tablePda, nextState);
+  return { gen, staleLimits, nextState };
+}
+
+function findCoveringHead(tablePda: string, limit: number): { key: string; entry: RowsCacheEntry } | null {
+  let best: { key: string; entry: RowsCacheEntry } | null = null;
+  for (const item of rowsCache.snapshot(true)) {
+    const entry = item.value;
+    if (!entry || entry.kind !== "rows" || entry.tablePda !== tablePda || !entry.rows) continue;
+    const entryLimit = entry.limit ?? entry.rows.length;
+    if (entryLimit < limit && entry.nextCursor !== null) continue;
+    if (!best || (entry.limit ?? 0) > (best.entry.limit ?? 0)) {
+      best = { key: item.key, entry };
+    }
+  }
+  return best;
+}
+
+function syncSiblingMemoryHeads(
+  tablePda: string,
+  sourceKey: string,
+  sourceLimit: number,
+  sourceRows: Row[],
+  sourceNextCursor: string | null,
+  sourceLastTimestamp?: number,
+): void {
+  const now = Date.now();
+  for (const item of rowsCache.snapshot(true)) {
+    const entry = item.value;
+    if (item.key === sourceKey || !entry || entry.kind !== "rows" || entry.tablePda !== tablePda) continue;
+    const siblingLimit = entry.limit ?? entry.rows?.length ?? 0;
+    if (siblingLimit > 0 && (sourceLimit >= siblingLimit || sourceNextCursor === null)) {
+      const updated = buildHeadEntry(tablePda, sourceRows, siblingLimit, sourceNextCursor, sourceLastTimestamp);
+      rowsCache.set(item.key, updated, HEAD_TTL);
+      lastRefresh.set(item.key, now);
+    } else {
+      rowsCache.delete(item.key);
+      lastRefresh.delete(item.key);
+    }
+  }
+}
+
+function parseHeadState(disk: Buffer | null): TableHeadState | null {
+  if (!disk) return null;
+  try {
+    const parsed = JSON.parse(disk.toString("utf8")) as Partial<TableHeadState>;
+    if (!Array.isArray(parsed.limits) || typeof parsed.updatedAt !== "number") return null;
+    return {
+      limits: parsed.limits.filter((n): n is number => typeof n === "number" && Number.isFinite(n)),
+      updatedAt: parsed.updatedAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function readHeadState(tablePda: string): Promise<TableHeadState | null> {
+  const mem = headStateCache.get(tablePda);
+  if (mem) return mem;
+  const state = parseHeadState(await getDiskCache("rows", cacheKey("head-state", tablePda)));
+  if (state) headStateCache.set(tablePda, state);
+  return state;
+}
+
+async function flushHeadLimits(
+  tablePda: string,
+  keptLimits: number[],
+  mark: { gen: number; staleLimits: number[]; nextState: TableHeadState },
+): Promise<void> {
+  const diskPrev = parseHeadState(await getDiskCache("rows", cacheKey("head-state", tablePda)));
+  const toDelete = new Set<number>(mark.staleLimits);
+  const keptSet = new Set(keptLimits);
+  if (diskPrev) {
+    for (const l of diskPrev.limits) {
+      if (!keptSet.has(l)) toDelete.add(l);
+    }
+  }
+  if (toDelete.size > 0) {
+    await Promise.all(Array.from(toDelete).map(async (oldLimit) => {
+      const oldKey = cacheKey(tablePda, String(oldLimit), "");
+      try {
+        await deleteDiskCache("rows", oldKey);
+      } catch {} finally {
+        if (pendingDiskDeletes.get(oldKey) === mark.gen) pendingDiskDeletes.delete(oldKey);
+      }
+    }));
+  }
+  await setDiskCache("rows", cacheKey("head-state", tablePda), JSON.stringify(mark.nextState)).catch(() => {});
+}
+
+function persistHeadDiskPage(
+  key: string,
+  tablePda: string,
+  rows: Row[],
+  limit: number,
+  nextCursor: string | null,
+  pendingMetaWrites: Promise<void>[] = [],
+): Promise<void> {
+  const mark = markHeadUpdated(tablePda, [limit], Date.now());
+  return chainHeadPersist(tablePda, async () => {
+    await flushHeadLimits(tablePda, [limit], mark);
+    await persistRowsDiskPage(key, tablePda, rows, limit, undefined, nextCursor, pendingMetaWrites);
+  });
+}
+
+function queueRowMetaWrite(sig: string, row: Row, writes: Promise<void>[]): void {
+  const rk = cacheKey("row", sig);
+  if (sliceCache.get(rk)) return;
+  const rowJson = JSON.stringify(row);
+  sliceCache.set(rk, rowJson, SLICE_ROW_TTL);
+  writes.push(setDiskCache("meta", rk, rowJson));
+}
+
+/** Persist a /rows page to disk as a compact v2 signature reference instead of
+ *  duplicating full row payloads across every limit/before page. Each row stays
+ *  stored once under immutable per-signature `meta` cache entries. */
+async function persistRowsDiskPage(
+  key: string,
+  tablePda: string,
+  rows: Row[],
+  limit: number,
+  before: string | undefined,
+  nextCursor: string | null,
+  pendingMetaWrites: Promise<void>[] = [],
+): Promise<void> {
+  if (rows.length === 0) return;
+  const signatures: string[] = [];
+  const metaWrites: Promise<void>[] = [...pendingMetaWrites];
+  for (const row of rows) {
+    const sig = rowSignature(row);
+    if (!sig) {
+      // Fall back to legacy full-body snapshot only if a row lacks any tx signature.
+      const json = JSON.stringify(buildRowsResponse(tablePda, rows, limit, before, nextCursor));
+      await setDiskCache("rows", key, json);
+      return;
+    }
+    signatures.push(sig);
+    queueRowMetaWrite(sig, row, metaWrites);
+  }
+  if (metaWrites.length > 0) await Promise.all(metaWrites);
+  const ref = JSON.stringify({
+    v: 2,
+    tablePda,
+    limit,
+    before: before || null,
+    nextCursor,
+    signatures,
+  });
+  await setDiskCache("rows", key, ref);
+}
+
+/** Hydrate a /rows disk entry (compact v2 signature reference or legacy full-row
+ *  JSON) into a RowsCacheEntry. Returns null if a v2 entry references a missing
+ *  row so the caller transparently refetches from chain. */
+async function hydrateRowsDiskPage(
+  rawJson: string,
+  isHead: boolean,
+  tablePda: string,
+  limit: number,
+): Promise<RowsCacheEntry | null> {
+  const body = JSON.parse(rawJson) as {
+    v?: number;
+    tablePda?: string;
+    limit?: number;
+    before?: string | null;
+    nextCursor?: string | null;
+    signatures?: string[];
+    rows?: Row[];
+  };
+
+  if (body.v === 2 && Array.isArray(body.signatures) && typeof body.tablePda === "string" && typeof body.limit === "number") {
+    const resolved = await Promise.all(body.signatures.map(async (sig) => {
+      const rk = cacheKey("row", sig);
+      const mem = sliceCache.get(rk);
+      if (mem) return mem;
+      const disk = await getDiskCache("meta", rk);
+      if (!disk) return null;
+      const rowJson = disk.toString("utf8");
+      sliceCache.set(rk, rowJson, SLICE_ROW_TTL);
+      return rowJson;
+    }));
+    const rows: Row[] = [];
+    for (const rowJson of resolved) {
+      if (rowJson === null) return null;
+      if (rowJson === "null") continue;
+      rows.push(JSON.parse(rowJson) as Row);
+    }
+    const nextCursor = body.nextCursor ?? null;
+    const json = JSON.stringify(buildRowsResponse(body.tablePda, rows, body.limit, body.before ?? undefined, nextCursor));
+    return isHead ? { json, rows, nextCursor, tablePda: body.tablePda, limit: body.limit, kind: "rows" } : { json };
+  }
+
+  // Legacy full-row disk entry: keep serving cleanly and backfill per-sig meta entries
+  // so subsequent write-throughs (e.g. /notify) can safely store compact v2 refs.
+  const rows = Array.isArray(body.rows) ? body.rows : [];
+  if (rows.length > 0) {
+    const backfills: Promise<void>[] = [];
+    for (const row of rows) {
+      const sig = rowSignature(row);
+      if (sig) queueRowMetaWrite(sig, row, backfills);
+    }
+    if (backfills.length > 0) await Promise.all(backfills);
+  }
+  if (!isHead) return { json: rawJson };
+  return {
+    json: rawJson,
+    rows,
+    nextCursor: body.nextCursor ?? null,
+    tablePda: typeof body.tablePda === "string" ? body.tablePda : tablePda,
+    limit: typeof body.limit === "number" ? body.limit : limit,
+    kind: "rows",
+  };
 }
 
 const HEAD_TTL = 60_000; // 60s memory TTL for head page
@@ -194,39 +465,42 @@ async function resolveRowsFromSignatures(signatures: string[]): Promise<Record<s
   const rows: Record<string, unknown>[] = [];
   const uncached: string[] = [];
 
-  for (const sig of signatures) {
+  const cached = await Promise.all(signatures.map(async (sig) => {
     const rowKey = cacheKey("row", sig);
     const mem = sliceCache.get(rowKey);
-    if (mem) {
-      if (mem !== "null") rows.push(JSON.parse(mem));
-      continue;
-    }
+    if (mem) return { sig, json: mem };
     const disk = await getDiskCache("meta", rowKey);
-    if (disk) {
-      const json = disk.toString("utf8");
-      sliceCache.set(rowKey, json, SLICE_ROW_TTL);
-      if (json !== "null") rows.push(JSON.parse(json));
-      continue;
+    if (!disk) return { sig, json: null };
+    const json = disk.toString("utf8");
+    sliceCache.set(rowKey, json, SLICE_ROW_TTL);
+    return { sig, json };
+  }));
+  for (const item of cached) {
+    if (item.json === null) {
+      uncached.push(item.sig);
+    } else if (item.json !== "null") {
+      rows.push(JSON.parse(item.json));
     }
-    uncached.push(sig);
   }
 
   if (uncached.length > 0) {
     const fetched = await readMultipleRows(uncached);
+    const metaWrites: Promise<void>[] = [];
     for (const sig of uncached) {
       const row = fetched.get(sig) ?? null;
       const rowKey = cacheKey("row", sig);
       if (row) {
-        const txSig = (row as { __txSignature?: string }).__txSignature || sig;
+        const txSig = rowSignature(row) || sig;
         const rowJson = JSON.stringify(row);
         const rk = cacheKey("row", txSig);
         sliceCache.set(rk, rowJson, SLICE_ROW_TTL);
-        setDiskCache("meta", rk, rowJson).catch(() => {});
+        metaWrites.push(setDiskCache("meta", rk, rowJson).catch(() => {}));
         rows.push(row);
       } else {
         sliceCache.set(rowKey, "null", SLICE_ROW_TTL);
       }
     }
+    if (metaWrites.length > 0) await Promise.all(metaWrites);
   }
 
   const sigOrder = new Map(signatures.map((s, i) => [s, i]));
@@ -278,12 +552,21 @@ async function fetchRowsCold(
   // requests are immutable and don't need background refresh.
   const entry: RowsCacheEntry = before
     ? { json }
-    : { json, rows, nextCursor, lastTimestamp: await fetchLastTimestamp(tablePda) };
+    : { json, rows, nextCursor, lastTimestamp: await fetchLastTimestamp(tablePda), tablePda, limit, kind: "rows" };
   rowsCache.set(key, entry, ttl);
   // A successful chain read starts the refresh window too. Otherwise the
   // first cache hit immediately repeats the scan we just completed.
-  if (!before) lastRefresh.set(key, Date.now());
-  if (rows.length > 0) setDiskCache("rows", key, json).catch(() => {});
+  if (!before) {
+    lastRefresh.set(key, Date.now());
+    syncSiblingMemoryHeads(tablePda, key, limit, rows, nextCursor, entry.lastTimestamp);
+  }
+  if (rows.length > 0) {
+    if (before) {
+      persistRowsDiskPage(key, tablePda, rows, limit, before, nextCursor).catch(() => {});
+    } else {
+      persistHeadDiskPage(key, tablePda, rows, limit, nextCursor).catch(() => {});
+    }
+  }
   console.log(`[rows] ${tablePda.slice(0,8)} sigs=${signatures.length} rows=${rows.length}`);
 
   // Lazy catalog ingest: cold fetches mean these rows weren't in our search
@@ -358,6 +641,7 @@ async function backgroundRefresh(
 
   const newRowsMap = await readMultipleRows(trulyNew);
   const newRows: Row[] = [];
+  const metaWrites: Promise<void>[] = [];
   for (const sig of trulyNew) {
     const row = newRowsMap.get(sig);
     if (row) {
@@ -365,17 +649,18 @@ async function backgroundRefresh(
       const rowJson = JSON.stringify(row);
       const rk = cacheKey("row", sig);
       sliceCache.set(rk, rowJson, SLICE_ROW_TTL);
-      setDiskCache("meta", rk, rowJson).catch(() => {});
+      metaWrites.push(setDiskCache("meta", rk, rowJson).catch(() => {}));
     }
   }
 
   if (newRows.length === 0) return;
 
-  entry.rows = [...newRows, ...entry.rows].slice(0, limit);
-  if (overlapFound && meta) entry.lastTimestamp = meta.lastTimestamp;
-  entry.json = JSON.stringify(buildRowsResponse(tablePda, entry.rows, limit, undefined, updateHeadCursor(entry, limit)));
-  rowsCache.set(key, entry, ttl);
-  setDiskCache("rows", key, entry.json).catch(() => {});
+  const mergedRows = [...newRows, ...entry.rows];
+  const nextLastTimestamp = overlapFound && meta ? meta.lastTimestamp : entry.lastTimestamp;
+  const updated = buildHeadEntry(tablePda, mergedRows, limit, entry.nextCursor ?? null, nextLastTimestamp);
+  rowsCache.set(key, updated, ttl);
+  syncSiblingMemoryHeads(tablePda, key, limit, updated.rows!, updated.nextCursor ?? null, updated.lastTimestamp);
+  persistHeadDiskPage(key, tablePda, updated.rows!, limit, updated.nextCursor ?? null, metaWrites).catch(() => {});
   console.log(`[rows:bg] ${tablePda.slice(0,8)} +${newRows.length} rows`);
 }
 
@@ -407,19 +692,47 @@ tableRouter.get("/:tablePda/rows", async (c) => {
       return respondWithEtag(c, { ...JSON.parse(mem.json), cached: true }, etagFor(mem.json));
     }
 
-    // Disk cache hit — promote to memory, then serve.
-    const disk = await getDiskCache("rows", key);
+    // Covering in-memory head page for another limit on the same table:
+    // slice down to `limit` (or reuse an exhausted scan) so different limits
+    // stay consistent without redundant RPC fetches.
+    if (isHead) {
+      const donor = findCoveringHead(tablePda, limit);
+      if (donor && donor.entry.rows) {
+        const sliced = buildHeadEntry(
+          tablePda,
+          donor.entry.rows,
+          limit,
+          donor.entry.nextCursor ?? null,
+          donor.entry.lastTimestamp,
+        );
+        rowsCache.set(key, sliced, ttl);
+        const donorRefresh = lastRefresh.get(donor.key);
+        if (donorRefresh !== undefined) lastRefresh.set(key, donorRefresh);
+        refreshHead(tablePda, key, limit, ttl);
+        return respondWithEtag(c, { ...JSON.parse(sliced.json), cached: true }, etagFor(sliced.json));
+      }
+    }
+
+    // Disk cache hit: reject pending-deleted or older disk snapshots invalidated
+    // by a newer head write for another limit, then hydrate compact v2 ref.
+    const disk = pendingDiskDeletes.has(key) ? null : await getDiskCacheWithMeta("rows", key);
     if (disk) {
-      const json = disk.toString("utf8");
-      const entry = entryFromJson(json, isHead);
-      rowsCache.set(key, entry, ttl);
-      // Lazy ingest on disk promote: the FTS5 index lives in a separate
-      // table that disk-cache promotion alone doesn't touch.
-      if (isHead && entry.rows) lazyIngestRows(tablePda, entry.rows);
-      // A client polling at or past the memory TTL only ever lands here, so
-      // the promoted page must catch up too or it never sees a new row.
-      if (isHead) refreshHead(tablePda, key, limit, ttl);
-      return respondWithEtag(c, { ...JSON.parse(json), cached: true }, etagFor(json));
+      const headState = isHead ? await readHeadState(tablePda) : null;
+      if (headState && !headState.limits.includes(limit) && disk.createdAt < headState.updatedAt) {
+        deleteDiskCache("rows", key).catch(() => {});
+      } else {
+        const entry = await hydrateRowsDiskPage(disk.data.toString("utf8"), isHead, tablePda, limit).catch(() => null);
+        if (entry) {
+          rowsCache.set(key, entry, ttl);
+          // Lazy ingest on disk promote: the FTS5 index lives in a separate
+          // table that disk-cache promotion alone doesn't touch.
+          if (isHead && entry.rows) lazyIngestRows(tablePda, entry.rows);
+          // A client polling at or past the memory TTL only ever lands here, so
+          // the promoted page must catch up too or it never sees a new row.
+          if (isHead) refreshHead(tablePda, key, limit, ttl);
+          return respondWithEtag(c, { ...JSON.parse(entry.json), cached: true }, etagFor(entry.json));
+        }
+      }
     }
   }
 
@@ -440,11 +753,12 @@ tableRouter.get("/:tablePda/rows", async (c) => {
     // Serve stale disk cache on RPC failure instead of 500
     const stale = await getDiskCache("rows", key);
     if (stale) {
-      const json = stale.toString("utf8");
-      const entry = entryFromJson(json, isHead);
-      rowsCache.set(key, entry, ttl);
-      console.warn(`[table] RPC failed for ${tablePda}, serving stale cache`);
-      return respondWithEtag(c, { ...JSON.parse(json), cached: true }, etagFor(json));
+      const entry = await hydrateRowsDiskPage(stale.toString("utf8"), isHead, tablePda, limit).catch(() => null);
+      if (entry) {
+        rowsCache.set(key, entry, ttl);
+        console.warn(`[table] RPC failed for ${tablePda}, serving stale cache`);
+        return respondWithEtag(c, { ...JSON.parse(entry.json), cached: true }, etagFor(entry.json));
+      }
     }
     console.error(`[table] failed to read ${tablePda}:`, message);
     return c.json({ error: "failed to read table" }, 500);
@@ -718,7 +1032,7 @@ tableRouter.get("/:tablePda/threads", async (c) => {
     const json = JSON.stringify({ tablePda, threads, count: rows.length });
     // Keep the flat rows so /notify can inject a just-posted note and re-group
     // without waiting for the RPC to index its signature.
-    const entry: RowsCacheEntry = { json, rows };
+    const entry: RowsCacheEntry = { json, rows, tablePda, limit, kind: "threads" };
     rowsCache.set(key, entry, HEAD_TTL);
     lastRefresh.set(key, Date.now());
     console.log(`[threads] ${tablePda.slice(0, 8)} rows=${rows.length} threads=${threads.length}`);
@@ -883,9 +1197,7 @@ tableRouter.get("/:tablePda/slice", async (c) => {
 // /threads entries get the same injection (re-grouped, so replies land under
 // their parentId thread), so the compound read stays in sync with /rows.
 
-// /threads cache keys embed the client's limit, which /notify can't know;
-// same trick as the hardcoded /rows limit list below: cover the route default
-// (100), the max (500), and the common small pages.
+const LEGACY_NOTIFY_LIMITS = [50, 100, 20, 10, 5];
 const THREADS_NOTIFY_LIMITS = [100, 500, 50, 20, 10, 5];
 
 tableRouter.post("/:tablePda/notify", async (c) => {
@@ -927,10 +1239,16 @@ tableRouter.post("/:tablePda/notify", async (c) => {
       ).catch(() => null);
 
   if (!row) {
-    // Even if we can't get the row, invalidate cache so next fetch is fresh.
-    // Memory only: the disk copy may carry earlier notified rows the RPC has
-    // not indexed yet, and the null-meta refresh path keeps it converging.
-    for (const limit of [50, 100, 20, 10, 5]) {
+    // Even if we can't get the row, invalidate all cached pages for this table
+    // across every limit so no limit stays stale separately. Memory only: the
+    // disk copy may carry earlier notified rows the RPC has not indexed yet.
+    for (const item of rowsCache.snapshot(true)) {
+      if (item.value?.tablePda === tablePda) {
+        rowsCache.delete(item.key);
+        lastRefresh.delete(item.key);
+      }
+    }
+    for (const limit of LEGACY_NOTIFY_LIMITS) {
       const key = cacheKey(tablePda, String(limit), "");
       rowsCache.delete(key);
       lastRefresh.delete(key);
@@ -944,18 +1262,31 @@ tableRouter.post("/:tablePda/notify", async (c) => {
     return c.json({ ok: true, cached: false });
   }
 
-  // Cache the individual row
+  // Cache the individual row on memory and disk before persisting page refs.
   const rowJson = JSON.stringify(row);
   const rowKey = cacheKey("row", txSig);
   sliceCache.set(rowKey, rowJson, SLICE_ROW_TTL);
-  setDiskCache("meta", rowKey, rowJson).catch(() => {});
+  await setDiskCache("meta", rowKey, rowJson).catch(() => {});
 
-  // Prepend row to all cached head-page entries for this table. Mutates the
-  // entry's `rows` array (used by backgroundRefresh) and re-stringifies json
-  // for the next HTTP response. lastTimestamp is left alone — the next
-  // backgroundRefresh will stamp it when it sees the chain ts matches.
-  const touchedKeys: string[] = [];
-  for (const limit of [50, 100, 20, 10, 5]) {
+  // Collect every cached head limit for this table (memory, tracked disk state,
+  // and legacy default limits for pre-seeded disk entries) so custom limits
+  // like limit=24 stay in lockstep with limit=50.
+  const headState = await readHeadState(tablePda);
+  const candidateLimits = new Set<number>(LEGACY_NOTIFY_LIMITS);
+  if (headState) {
+    for (const l of headState.limits) candidateLimits.add(l);
+  }
+  const memoryThreads: Array<{ key: string; limit: number; entry: RowsCacheEntry }> = [];
+  for (const item of rowsCache.snapshot(true)) {
+    const entry = item.value;
+    if (!entry || entry.tablePda !== tablePda || !entry.limit) continue;
+    if (entry.kind === "rows") candidateLimits.add(entry.limit);
+    else if (entry.kind === "threads") memoryThreads.push({ key: item.key, limit: entry.limit, entry });
+  }
+
+  // Prepend row to every cached head-page entry for this table.
+  const touched: Array<{ key: string; limit: number }> = [];
+  for (const limit of candidateLimits) {
     const key = cacheKey(tablePda, String(limit), "");
     let existing = rowsCache.get(key);
     if (!existing || !existing.rows) {
@@ -963,54 +1294,68 @@ tableRouter.post("/:tablePda/notify", async (c) => {
       // dropping it: it may carry earlier notified rows the RPC has not
       // indexed yet, and this row must join them, not replace them with a
       // cold fetch that has neither.
-      const disk = await getDiskCache("rows", key);
+      const disk = pendingDiskDeletes.has(key) ? null : await getDiskCacheWithMeta("rows", key);
       if (!disk) continue;
+      if (headState && !headState.limits.includes(limit) && disk.createdAt < headState.updatedAt) {
+        deleteDiskCache("rows", key).catch(() => {});
+        continue;
+      }
       try {
-        existing = entryFromJson(disk.toString("utf8"), true);
+        existing = await hydrateRowsDiskPage(disk.data.toString("utf8"), true, tablePda, limit);
       } catch {
         deleteDiskCache("rows", key).catch(() => {});
         continue;
       }
+      if (!existing || !existing.rows) continue;
     }
     const pageRows = existing.rows ?? [];
-    if (pageRows.some((r) => (r as { __txSignature?: string }).__txSignature === txSig)) continue;
-    existing.rows = [row, ...pageRows].slice(0, limit);
-    existing.json = JSON.stringify(buildRowsResponse(tablePda, existing.rows, limit, undefined, updateHeadCursor(existing, limit)));
-    rowsCache.set(key, existing, HEAD_TTL);
-    touchedKeys.push(key);
+    if (pageRows.some((r) => rowSignature(r) === txSig)) continue;
+    const updated = buildHeadEntry(tablePda, [row, ...pageRows], limit, existing.nextCursor ?? null, existing.lastTimestamp);
+    rowsCache.set(key, updated, HEAD_TTL);
+    touched.push({ key, limit });
   }
 
-  // Write-through: the disk copy is what a restart or eviction promotes, so
-  // it has to carry the prepended row too.
-  for (const key of touchedKeys) {
-    setDiskCache("rows", key, rowsCache.get(key)!.json).catch(() => {});
+  const now = Date.now();
+  // Write-through as compact v2 signature refs: the disk copy is what a restart
+  // or eviction promotes, so it has to carry the prepended row too.
+  if (touched.length > 0) {
+    const keptLimits = touched.map((t) => t.limit);
+    const mark = markHeadUpdated(tablePda, keptLimits, now);
+    void chainHeadPersist(tablePda, async () => {
+      await flushHeadLimits(tablePda, keptLimits, mark);
+      await Promise.all(touched.map(({ key, limit }) => {
+        const entry = rowsCache.get(key);
+        return entry?.rows
+          ? persistRowsDiskPage(key, tablePda, entry.rows, limit, undefined, entry.nextCursor ?? null)
+          : Promise.resolve();
+      }));
+    }).catch(() => {});
   }
 
   // Set refresh timestamp to NOW so background refresh doesn't overwrite
-  // the injected cache for 30s (gives RPC time to index the new sig)
-  const now = Date.now();
-  for (const limit of [50, 100, 20, 10, 5]) {
+  // the injected cache for 30s (gives RPC time to index the new sig).
+  for (const limit of candidateLimits) {
     lastRefresh.set(cacheKey(tablePda, String(limit), ""), now);
   }
 
-  // Same injection for cached /threads entries: prepend the flat row and
-  // re-group, so a new comment (or a reply, which parentId-groups under its
-  // thread) is visible on the compound read before the RPC indexes the sig.
-  // lastRefresh is stamped for the same throttling reason as /rows above.
+  // Same injection for every cached /threads entry for this table (any limit).
+  const seenThreadKeys = new Set<string>();
+  for (const { key, limit, entry } of memoryThreads) {
+    seenThreadKeys.add(key);
+    lastRefresh.set(key, now);
+    if (!entry.rows || entry.rows.some((r) => (r as { __txSignature?: string }).__txSignature === txSig)) continue;
+    entry.rows.unshift(row);
+    entry.rows = entry.rows.slice(0, limit);
+    entry.json = JSON.stringify({
+      tablePda,
+      threads: groupThreads(entry.rows as NoteRow[]),
+      count: entry.rows.length,
+    });
+    rowsCache.set(key, entry, HEAD_TTL);
+  }
   for (const limit of THREADS_NOTIFY_LIMITS) {
     const key = cacheKey("threads", tablePda, String(limit));
-    lastRefresh.set(key, now);
-    const existing = rowsCache.get(key);
-    if (!existing || !existing.rows) continue;
-    if (existing.rows.some((r) => (r as { __txSignature?: string }).__txSignature === txSig)) continue;
-    existing.rows.unshift(row);
-    existing.rows = existing.rows.slice(0, limit);
-    existing.json = JSON.stringify({
-      tablePda,
-      threads: groupThreads(existing.rows as NoteRow[]),
-      count: existing.rows.length,
-    });
-    rowsCache.set(key, existing, HEAD_TTL);
+    if (!seenThreadKeys.has(key)) lastRefresh.set(key, now);
   }
 
   publishToSubscribers(tablePda, row);

@@ -22,8 +22,30 @@ function parseSize(size: string): number {
 }
 
 const MAX_CACHE_SIZE = parseSize(process.env.MAX_CACHE_SIZE || "10GB");
+const MAX_ROWS_CACHE_SIZE = process.env.MAX_ROWS_CACHE_SIZE !== undefined
+  ? parseSize(process.env.MAX_ROWS_CACHE_SIZE)
+  : Math.floor(MAX_CACHE_SIZE * 0.1);
+const PRUNE_BATCH_SIZE = 500;
+const TOUCH_INTERVAL_MS = 60_000;
+const TRANSIENT_TYPES_SQL = "'rows', 'user', 'sns', 'ens'";
 
 let db: Database | null = null;
+let totalSize = 0;
+let entryCount = 0;
+const typeSizes = new Map<string, number>();
+let pruneTail: Promise<void> = Promise.resolve();
+
+function adjustCounters(type: string, sizeDelta: number, countDelta = 0): void {
+  if (sizeDelta !== 0) {
+    totalSize = Math.max(0, totalSize + sizeDelta);
+    const next = Math.max(0, (typeSizes.get(type) ?? 0) + sizeDelta);
+    if (next === 0) typeSizes.delete(type);
+    else typeSizes.set(type, next);
+  }
+  if (countDelta !== 0) {
+    entryCount = Math.max(0, entryCount + countDelta);
+  }
+}
 
 export function ensureCacheSearchIndex(database: Database): boolean {
   try {
@@ -41,24 +63,20 @@ export function ensureCacheSearchIndex(database: Database): boolean {
   }
 }
 
-function recordCacheSearchKey(database: Database, key: string): void {
+// Address cache_entries_fts strictly by rowid so writes/deletes use the O(log N)
+// rowid index instead of scanning all FTS5 rows via WHERE key = ?.
+function syncCacheSearchRow(database: Database, rowid: number, key: string): void {
   try {
-    const row = database.query<{ rowid: number }, [string]>("SELECT rowid FROM cache_entries WHERE key = ?").get(key);
-    if (!row) return;
-    database.run("DELETE FROM cache_entries_fts WHERE key = ?", [key]);
-    database.run("INSERT INTO cache_entries_fts(rowid, key) VALUES (?, ?)", [row.rowid, key]);
+    database.run("DELETE FROM cache_entries_fts WHERE rowid = ?", [rowid]);
+    database.run("INSERT INTO cache_entries_fts(rowid, key) VALUES (?, ?)", [rowid, key]);
   } catch {
-    if (!ensureCacheSearchIndex(database)) return;
-    const row = database.query<{ rowid: number }, [string]>("SELECT rowid FROM cache_entries WHERE key = ?").get(key);
-    if (!row) return;
-    database.run("DELETE FROM cache_entries_fts WHERE key = ?", [key]);
-    database.run("INSERT INTO cache_entries_fts(rowid, key) VALUES (?, ?)", [row.rowid, key]);
+    ensureCacheSearchIndex(database);
   }
 }
 
-function removeCacheSearchKey(database: Database, key: string): void {
+function removeCacheSearchRow(database: Database, rowid: number): void {
   try {
-    database.run("DELETE FROM cache_entries_fts WHERE key = ?", [key]);
+    database.run("DELETE FROM cache_entries_fts WHERE rowid = ?", [rowid]);
   } catch {
     ensureCacheSearchIndex(database);
   }
@@ -69,6 +87,8 @@ export async function getDb(): Promise<Database> {
   await mkdir(CACHE_DIR, { recursive: true });
   db = new Database(DB_PATH);
   db.run("PRAGMA journal_mode = WAL");
+  db.run("PRAGMA synchronous = NORMAL");
+  db.run("PRAGMA temp_store = MEMORY");
   db.run("PRAGMA busy_timeout = 5000");
   db.run(`
     CREATE TABLE IF NOT EXISTS cache_entries (
@@ -94,8 +114,19 @@ export async function getDb(): Promise<Database> {
   }
   db.run(`CREATE INDEX IF NOT EXISTS idx_last_accessed ON cache_entries(last_accessed)`);
   db.run(`CREATE INDEX IF NOT EXISTS idx_type ON cache_entries(type)`);
+  db.run(`CREATE INDEX IF NOT EXISTS idx_type_last_accessed ON cache_entries(type, last_accessed)`);
   db.run(`CREATE INDEX IF NOT EXISTS idx_network ON cache_entries(network)`);
   ensureCacheSearchIndex(db);
+  totalSize = 0;
+  entryCount = 0;
+  typeSizes.clear();
+  for (const row of db.query<{ type: string; count: number; total: number }, []>(
+    "SELECT type, COUNT(*) AS count, COALESCE(SUM(size), 0) AS total FROM cache_entries GROUP BY type",
+  ).all()) {
+    typeSizes.set(row.type, row.total);
+    totalSize += row.total;
+    entryCount += row.count;
+  }
   return db;
 }
 
@@ -104,9 +135,8 @@ export async function initCacheStore(): Promise<void> {
 }
 
 export async function getTotalSize(): Promise<number> {
-  const db = await getDb();
-  const result = db.query<{ total: number }, []>("SELECT COALESCE(SUM(size), 0) as total FROM cache_entries").get();
-  return result?.total || 0;
+  await getDb();
+  return totalSize;
 }
 
 export async function recordEntry(
@@ -118,12 +148,28 @@ export async function recordEntry(
 ): Promise<void> {
   const db = await getDb();
   const now = Date.now();
-  db.run(
-    `INSERT OR REPLACE INTO cache_entries (key, type, path, size, created_at, last_accessed, network)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    [key, type, path, size, now, now, network]
-  );
-  recordCacheSearchKey(db, key);
+  const prev = db.transaction(() => {
+    const existing = db.query<{ rowid: number; type: string; size: number }, [string]>(
+      "SELECT rowid, type, size FROM cache_entries WHERE key = ?",
+    ).get(key);
+    const res = db.run(
+      `INSERT INTO cache_entries (key, type, path, size, created_at, last_accessed, network)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET
+         type = excluded.type,
+         path = excluded.path,
+         size = excluded.size,
+         created_at = excluded.created_at,
+         last_accessed = excluded.last_accessed,
+         network = excluded.network`,
+      [key, type, path, size, now, now, network],
+    );
+    const rowid = existing ? existing.rowid : Number(res.lastInsertRowid);
+    syncCacheSearchRow(db, rowid, key);
+    return existing;
+  })();
+  if (prev) adjustCounters(prev.type, -prev.size, -1);
+  adjustCounters(type, size, 1);
   await pruneIfNeeded();
 }
 
@@ -134,46 +180,97 @@ export async function touchEntry(key: string): Promise<void> {
 
 export async function removeEntry(key: string): Promise<void> {
   const db = await getDb();
-  const entry = db.query<{ path: string }, [string]>("SELECT path FROM cache_entries WHERE key = ?").get(key);
+  const entry = db.transaction(() => {
+    const existing = db.query<{ rowid: number; type: string; path: string; size: number }, [string]>(
+      "SELECT rowid, type, path, size FROM cache_entries WHERE key = ?",
+    ).get(key);
+    if (!existing) return null;
+    db.run("DELETE FROM cache_entries WHERE rowid = ?", [existing.rowid]);
+    removeCacheSearchRow(db, existing.rowid);
+    return existing;
+  })();
   if (entry) {
+    adjustCounters(entry.type, -entry.size, -1);
     await unlink(entry.path).catch(() => {});
-    db.run("DELETE FROM cache_entries WHERE key = ?", [key]);
-    removeCacheSearchKey(db, key);
   }
 }
 
-export async function getEntry(key: string, maxAgeMs?: number): Promise<{ path: string; size: number } | null> {
+export async function getEntry(
+  key: string,
+  maxAgeMs?: number,
+): Promise<{ path: string; size: number; createdAt: number } | null> {
   const db = await getDb();
-  const entry = db.query<{ path: string; size: number; created_at: number }, [string]>(
-    "SELECT path, size, created_at FROM cache_entries WHERE key = ?"
+  const entry = db.query<{ path: string; size: number; created_at: number; last_accessed: number }, [string]>(
+    "SELECT path, size, created_at, last_accessed FROM cache_entries WHERE key = ?",
   ).get(key);
   if (!entry) return null;
-  if (maxAgeMs && Date.now() - entry.created_at > maxAgeMs) {
+  const now = Date.now();
+  if (maxAgeMs && now - entry.created_at > maxAgeMs) {
     await removeEntry(key);
     return null;
   }
-  await touchEntry(key);
-  return entry;
+  // Throttle last_accessed writes so hot disk reads stay read-only under WAL.
+  if (now - entry.last_accessed >= TOUCH_INTERVAL_MS) {
+    db.run("UPDATE cache_entries SET last_accessed = ? WHERE key = ?", [now, key]);
+  }
+  return { path: entry.path, size: entry.size, createdAt: entry.created_at };
+}
+
+async function evictOldest(
+  database: Database,
+  whereSql: string,
+  shouldStop: () => boolean,
+): Promise<void> {
+  while (!shouldStop()) {
+    const batch = database.query<{ rowid: number; key: string; type: string; path: string; size: number }, [number]>(
+      `SELECT rowid, key, type, path, size FROM cache_entries ${whereSql} ORDER BY last_accessed ASC LIMIT ?`,
+    ).all(PRUNE_BATCH_SIZE);
+    if (batch.length === 0) break;
+
+    const removed: Array<{ type: string; path: string; size: number }> = [];
+    try {
+      database.transaction(() => {
+        for (const entry of batch) {
+          if (shouldStop()) break;
+          database.run("DELETE FROM cache_entries WHERE rowid = ?", [entry.rowid]);
+          removeCacheSearchRow(database, entry.rowid);
+          adjustCounters(entry.type, -entry.size, -1);
+          removed.push(entry);
+        }
+      })();
+    } catch (err) {
+      for (const entry of removed) adjustCounters(entry.type, entry.size, 1);
+      throw err;
+    }
+    if (removed.length === 0) break;
+    await Promise.all(removed.map((e) => unlink(e.path).catch(() => {})));
+  }
 }
 
 async function pruneIfNeeded(): Promise<void> {
-  if (MAX_CACHE_SIZE === 0) return; // No limit
+  const needsRowsPrune = MAX_ROWS_CACHE_SIZE > 0 && (typeSizes.get("rows") ?? 0) > MAX_ROWS_CACHE_SIZE;
+  const needsTotalPrune = MAX_CACHE_SIZE > 0 && totalSize > MAX_CACHE_SIZE;
+  if (!needsRowsPrune && !needsTotalPrune) return;
 
-  let total = await getTotalSize();
-  if (total <= MAX_CACHE_SIZE) return;
+  pruneTail = pruneTail.catch(() => {}).then(async () => {
+    const database = await getDb();
 
-  const db = await getDb();
-  const entries = db.query<{ key: string; path: string; size: number }, []>(
-    "SELECT key, path, size FROM cache_entries ORDER BY last_accessed ASC"
-  ).all();
+    // Enforce dedicated budget for transient rows cache first so it cannot crowd out immutable entries.
+    if (MAX_ROWS_CACHE_SIZE > 0 && (typeSizes.get("rows") ?? 0) > MAX_ROWS_CACHE_SIZE) {
+      const target = MAX_ROWS_CACHE_SIZE * 0.9;
+      await evictOldest(database, "WHERE type = 'rows'", () => (typeSizes.get("rows") ?? 0) <= target);
+    }
 
-  for (const entry of entries) {
-    if (total <= MAX_CACHE_SIZE * 0.9) break; // Prune to 90% to avoid constant pruning
-    await unlink(entry.path).catch(() => {});
-    db.run("DELETE FROM cache_entries WHERE key = ?", [entry.key]);
-    removeCacheSearchKey(db, entry.key);
-    total -= entry.size;
-  }
+    if (MAX_CACHE_SIZE === 0 || totalSize <= MAX_CACHE_SIZE) return;
+
+    const target = MAX_CACHE_SIZE * 0.9;
+    // Evict transient entries first, preserving immutable blobs (meta, img, site, site-file) whenever possible.
+    await evictOldest(database, `WHERE type IN (${TRANSIENT_TYPES_SQL})`, () => totalSize <= target);
+    if (totalSize > target) {
+      await evictOldest(database, `WHERE type NOT IN (${TRANSIENT_TYPES_SQL})`, () => totalSize <= target);
+    }
+  });
+  await pruneTail;
 }
 
 export async function getStats(): Promise<{
@@ -182,10 +279,7 @@ export async function getStats(): Promise<{
   entryCount: number;
   usagePercent: number;
 }> {
-  const db = await getDb();
-  const totalSize = await getTotalSize();
-  const countResult = db.query<{ count: number }, []>("SELECT COUNT(*) as count FROM cache_entries").get();
-  const entryCount = countResult?.count || 0;
+  await getDb();
   return {
     totalSize,
     maxSize: MAX_CACHE_SIZE,
