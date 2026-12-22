@@ -35,9 +35,9 @@ pub use crate::routes_sns::{extract_request_sns_host_label, extract_sns_host_lab
 use crate::routes_torrent::TorrentResolveError;
 use crate::site::{
     ParsedRange, SiteManifest, classify_content_kind, escape_html, has_file_extension,
-    is_safe_site_path, is_sha256_hex, is_svg_payload, mime_type_for_path,
-    normalize_host_header, parse_http_range, parse_manifest, rfc9530_sha256_digest,
-    sandbox_subdomain_label, sha256_etag, sniff_image_mime, verify_sha256, well_known_subpath,
+    is_safe_site_path, is_sha256_hex, is_svg_payload, mime_type_for_path, normalize_host_header,
+    parse_http_range, parse_manifest, rfc9530_sha256_digest, sandbox_subdomain_label, sha256_etag,
+    sniff_image_mime, verify_sha256, well_known_subpath,
 };
 use crate::site_chunked::{
     ChunkedSiteFile, MAX_CODE_IN_OBJECT_BYTES, SiteChunkError, SitePolicy, SpaFallbackRule,
@@ -204,6 +204,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/dedup/{sha256}", get(dedup_handler))
         .route("/tpu/blast", post(tpu_blast_handler))
+        .route("/tpu/rpc", post(tpu_rpc_handler))
         .route("/tpu/health", get(tpu_health_handler))
         .route("/img/{id}", get(img_handler))
         .route("/view/{id}", get(view_handler))
@@ -2394,5 +2395,70 @@ async fn tpu_blast_handler(
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok());
     let (status, payload) = relay.blast(content_type, &raw_body).await;
+    (status, Json(payload)).into_response()
+}
+
+fn tpu_rpc_payload_too_large(message: String) -> Response {
+    let mut res = (
+        StatusCode::PAYLOAD_TOO_LARGE,
+        Json(json!({
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "error": {
+                "code": -32600,
+                "message": message,
+            },
+        })),
+    )
+        .into_response();
+    insert_header(res.headers_mut(), "connection", "close");
+    res
+}
+
+async fn tpu_rpc_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let Some(ref relay) = state.tpu else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": {
+                    "code": -32005,
+                    "message": "in-process TPU QUIC relay is disabled",
+                },
+            })),
+        )
+            .into_response();
+    };
+
+    let max_bytes = relay.max_body_bytes();
+    if let Some(cl) = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        && cl > max_bytes
+    {
+        return tpu_rpc_payload_too_large(format!(
+            "request body size {cl} exceeds max_body_bytes {max_bytes}"
+        ));
+    }
+
+    let raw_body = match axum::body::to_bytes(body, max_bytes).await {
+        Ok(b) => b,
+        Err(_) => {
+            return tpu_rpc_payload_too_large(format!(
+                "request body exceeds max_body_bytes {max_bytes}"
+            ));
+        }
+    };
+
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok());
+    let (status, payload) = relay.rpc(content_type, &raw_body).await;
     (status, Json(payload)).into_response()
 }

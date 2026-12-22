@@ -17,6 +17,7 @@ use quinn::{
     TransportConfig, VarInt,
 };
 use rand::rngs::OsRng;
+use rayon::prelude::*;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
@@ -32,9 +33,17 @@ use tokio::sync::{Mutex, Notify, Semaphore, watch};
 use crate::config::{TpuConfig, TpuMode};
 use crate::metrics::GatewayMetrics;
 use crate::tx_filter::{
-    ChunkStageStore, FilterRejectReason, MAX_TX_V1_SIZE, PostChunkPayload, RecentSigDedup,
-    TxAllowlistFilter, ValidatedTx,
+    ChunkStageStore, FilterRejectReason, FilterRejection, MAX_TX_V1_SIZE, PostChunkPayload,
+    RecentSigDedup, TxAllowlistFilter, ValidatedTx,
 };
+
+const JSONRPC_ERR_PARSE: i64 = -32700;
+const JSONRPC_ERR_INVALID_REQUEST: i64 = -32600;
+const JSONRPC_ERR_METHOD_NOT_FOUND: i64 = -32601;
+const JSONRPC_ERR_INVALID_PARAMS: i64 = -32602;
+const JSONRPC_ERR_TX_REJECTED: i64 = -32003;
+const JSONRPC_ERR_NODE_UNHEALTHY: i64 = -32005;
+const MAX_ENCODED_BASE58_TX_LEN: usize = 8192;
 
 const SOLANA_TPU_ALPN: &[u8] = b"solana-tpu";
 const MOCK_DELIVERY_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -818,7 +827,96 @@ fn blast_error(
     )
 }
 
-/// In-process native TPU QUIC relay mounted directly on Axum (`/tpu/blast`, `/tpu/health`)
+fn jsonrpc_result(id: Value, result: impl Into<Value>) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result.into(),
+    })
+}
+
+fn jsonrpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message.into(),
+        },
+    })
+}
+
+fn jsonrpc_tx_rejected(id: Value, rejection: &FilterRejection) -> Value {
+    let data = match &rejection.program_id {
+        Some(program_id) => json!({
+            "reason": format!("{:?}", rejection.reason),
+            "program_id": program_id,
+        }),
+        None => json!({
+            "reason": format!("{:?}", rejection.reason),
+        }),
+    };
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": JSONRPC_ERR_TX_REJECTED,
+            "message": rejection.message,
+            "data": data,
+        },
+    })
+}
+
+fn jsonrpc_oversized_tx(id: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": JSONRPC_ERR_TX_REJECTED,
+            "message": format!("transaction exceeds maximum {MAX_TX_V1_SIZE} bytes"),
+            "data": {
+                "reason": format!("{:?}", FilterRejectReason::OversizedTransaction),
+            },
+        },
+    })
+}
+
+struct DispatchOutcome {
+    txs_blasted: usize,
+    txs_staged: usize,
+    streams_ok: u64,
+    streams_err: u64,
+    elapsed_ms: f64,
+    dispatch_tps: f64,
+    mock_leaders_received: u64,
+    per_tx_ok: Vec<bool>,
+}
+
+enum RpcTxEncoding {
+    Base64,
+    Base58,
+    Auto,
+}
+
+enum DecodedRpcTx {
+    Exact(Bytes),
+    Ambiguous { base64: Bytes, base58: Bytes },
+}
+
+struct ParsedRpcTx {
+    slot_index: usize,
+    id: Value,
+    decoded: DecodedRpcTx,
+}
+
+struct AcceptedRpcTx {
+    slot_index: usize,
+    id: Value,
+    raw: Bytes,
+    meta: ValidatedTx,
+}
+
+/// In-process native TPU QUIC relay mounted directly on Axum (`/tpu/blast`, `/tpu/rpc`, `/tpu/health`)
 /// with zero sidecar hop, strict IQLabs Ed25519 filtering, bounded dedup/concurrency,
 /// and optional atomic chunk staging shared with Verified Staged Ingest.
 pub struct TpuRelay {
@@ -1030,6 +1128,8 @@ impl TpuRelay {
             "inProcess": true,
             "mode": self.backend.mode_name(),
             "transport": transport,
+            "json_rpc_batch": true,
+            "rpc_endpoint": "/tpu/rpc",
             "allowlist": self.filter.allowlist_strings(),
             "leaders_warmed": self.leaders_warmed(),
             "total_batches": self.metrics.tpu_batches_total.load(Ordering::Relaxed),
@@ -1105,18 +1205,25 @@ impl TpuRelay {
         };
 
         // Strict safety gate: mainnet-dry-run validates everything and sends ZERO datagrams / stages ZERO files.
-        if matches!(
-            self.backend,
-            RelayBackend::Mainnet {
-                confirm_mainnet_send: false,
-                ..
-            }
-        ) {
+        if self.is_mainnet_dry_run() {
             self.metrics
                 .tpu_batches_total
                 .fetch_add(1, Ordering::Relaxed);
             return blast_empty(self.backend.mode_name(), 0);
         }
+
+        let mainnet_targets = match self.resolve_mainnet_targets() {
+            Ok(targets) => targets,
+            Err(msg) => {
+                return blast_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    msg,
+                    None,
+                    "NoWarmLeaders",
+                    None,
+                );
+            }
+        };
 
         let mut to_dispatch: Vec<(Bytes, ValidatedTx)> = Vec::with_capacity(txs.len());
         let mut txs_deduped = 0usize;
@@ -1140,9 +1247,290 @@ impl TpuRelay {
             return blast_empty(self.backend.mode_name(), txs_deduped);
         }
 
+        let outcome = self.stage_and_dispatch(to_dispatch, mainnet_targets).await;
+        blast_ok(BlastResponse {
+            ok: true,
+            mode: self.backend.mode_name(),
+            txs_blasted: outcome.txs_blasted,
+            txs_deduped,
+            txs_staged: outcome.txs_staged,
+            streams_ok: outcome.streams_ok,
+            streams_err: outcome.streams_err,
+            elapsed_ms: outcome.elapsed_ms,
+            dispatch_tps: outcome.dispatch_tps,
+            mock_leaders_received: outcome.mock_leaders_received,
+        })
+    }
+
+    pub async fn rpc(&self, content_type: Option<&str>, body: &[u8]) -> (StatusCode, Value) {
+        let Ok(_inflight_permit) = Arc::clone(&self.inflight_sem).try_acquire_owned() else {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                jsonrpc_error(
+                    Value::Null,
+                    JSONRPC_ERR_NODE_UNHEALTHY,
+                    "relay saturated: too many concurrent requests",
+                ),
+            );
+        };
+
+        if body.len() > self.max_body_bytes {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                jsonrpc_error(
+                    Value::Null,
+                    JSONRPC_ERR_INVALID_REQUEST,
+                    format!(
+                        "request body size {} exceeds max_body_bytes {}",
+                        body.len(),
+                        self.max_body_bytes
+                    ),
+                ),
+            );
+        }
+
+        let media_type = content_type
+            .and_then(|ct| ct.split(';').next())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        if media_type != "application/json" {
+            return (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                jsonrpc_error(
+                    Value::Null,
+                    JSONRPC_ERR_INVALID_REQUEST,
+                    "unsupported Content-Type: expected application/json",
+                ),
+            );
+        }
+
+        let parsed: Value = match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    jsonrpc_error(Value::Null, JSONRPC_ERR_PARSE, format!("Parse error: {e}")),
+                );
+            }
+        };
+
+        let (is_batch, items) = match parsed {
+            Value::Object(_) => (false, vec![parsed]),
+            Value::Array(arr) => {
+                if arr.is_empty() {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        jsonrpc_error(
+                            Value::Null,
+                            JSONRPC_ERR_INVALID_REQUEST,
+                            "Invalid Request: batch must not be empty",
+                        ),
+                    );
+                }
+                if arr.len() > self.max_batch {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        jsonrpc_error(
+                            Value::Null,
+                            JSONRPC_ERR_INVALID_REQUEST,
+                            format!(
+                                "Invalid Request: batch of {} exceeds max_batch limit {}",
+                                arr.len(),
+                                self.max_batch
+                            ),
+                        ),
+                    );
+                }
+                (true, arr)
+            }
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    jsonrpc_error(
+                        Value::Null,
+                        JSONRPC_ERR_INVALID_REQUEST,
+                        "Invalid Request: expected JSON-RPC 2.0 object or batch array",
+                    ),
+                );
+            }
+        };
+
+        let mut responses: Vec<Option<Value>> = vec![None; items.len()];
+        let mut candidates: Vec<ParsedRpcTx> = Vec::with_capacity(items.len());
+        let mut rejected_count = 0u64;
+
+        for (slot_index, item) in items.into_iter().enumerate() {
+            match parse_jsonrpc_item(item) {
+                Ok((id, decoded)) => candidates.push(ParsedRpcTx {
+                    slot_index,
+                    id,
+                    decoded,
+                }),
+                Err((err_val, count_as_tx_reject)) => {
+                    if count_as_tx_reject {
+                        rejected_count += 1;
+                    }
+                    if let Some(slot) = responses.get_mut(slot_index) {
+                        *slot = Some(err_val);
+                    }
+                }
+            }
+        }
+
+        let validate_one = |c: ParsedRpcTx| {
+            let res = validate_decoded_rpc_tx(&self.filter, c.decoded);
+            (c.slot_index, c.id, res)
+        };
+        let validated_results = if candidates.len() < 16 {
+            candidates.into_iter().map(validate_one).collect::<Vec<_>>()
+        } else {
+            candidates
+                .into_par_iter()
+                .map(validate_one)
+                .collect::<Vec<_>>()
+        };
+
+        let mut accepted: Vec<AcceptedRpcTx> = Vec::with_capacity(validated_results.len());
+        for (slot_index, id, res) in validated_results {
+            match res {
+                Ok((raw, meta)) => accepted.push(AcceptedRpcTx {
+                    slot_index,
+                    id,
+                    raw,
+                    meta,
+                }),
+                Err(rejection) => {
+                    rejected_count += 1;
+                    if let Some(slot) = responses.get_mut(slot_index) {
+                        *slot = Some(jsonrpc_tx_rejected(id, &rejection));
+                    }
+                }
+            }
+        }
+
+        if rejected_count > 0 {
+            self.metrics
+                .tpu_txs_rejected_total
+                .fetch_add(rejected_count, Ordering::Relaxed);
+        }
+
+        if accepted.is_empty() {
+            return (StatusCode::OK, finalize_rpc_responses(is_batch, responses));
+        }
+
+        // Strict safety gate: mainnet-dry-run validates everything and sends ZERO datagrams / stages ZERO files.
+        if self.is_mainnet_dry_run() {
+            self.metrics
+                .tpu_batches_total
+                .fetch_add(1, Ordering::Relaxed);
+            for item in accepted {
+                if let Some(slot) = responses.get_mut(item.slot_index) {
+                    *slot = Some(jsonrpc_result(item.id, item.meta.tx_sig_bs58));
+                }
+            }
+            return (StatusCode::OK, finalize_rpc_responses(is_batch, responses));
+        }
+
+        let mainnet_targets = match self.resolve_mainnet_targets() {
+            Ok(targets) => targets,
+            Err(msg) => {
+                for item in accepted {
+                    if let Some(slot) = responses.get_mut(item.slot_index) {
+                        *slot = Some(jsonrpc_error(item.id, JSONRPC_ERR_NODE_UNHEALTHY, msg));
+                    }
+                }
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    finalize_rpc_responses(is_batch, responses),
+                );
+            }
+        };
+
+        let mut to_dispatch: Vec<(Bytes, ValidatedTx)> = Vec::with_capacity(accepted.len());
+        let mut dispatch_slots: Vec<(usize, Value, String)> = Vec::with_capacity(accepted.len());
+        let mut txs_deduped = 0usize;
+
+        for item in accepted {
+            if self.dedup.check_and_insert(item.meta.tx_sig) {
+                txs_deduped += 1;
+                if let Some(slot) = responses.get_mut(item.slot_index) {
+                    *slot = Some(jsonrpc_result(item.id, item.meta.tx_sig_bs58));
+                }
+            } else {
+                let sig = item.meta.tx_sig_bs58.clone();
+                dispatch_slots.push((item.slot_index, item.id, sig));
+                to_dispatch.push((item.raw, item.meta));
+            }
+        }
+        if txs_deduped > 0 {
+            self.metrics
+                .tpu_txs_deduped_total
+                .fetch_add(u64::try_from(txs_deduped).unwrap_or(0), Ordering::Relaxed);
+        }
+
+        if to_dispatch.is_empty() {
+            self.metrics
+                .tpu_batches_total
+                .fetch_add(1, Ordering::Relaxed);
+            return (StatusCode::OK, finalize_rpc_responses(is_batch, responses));
+        }
+
+        let outcome = self.stage_and_dispatch(to_dispatch, mainnet_targets).await;
+        for ((slot_index, id, sig), ok) in dispatch_slots.into_iter().zip(outcome.per_tx_ok) {
+            if let Some(slot) = responses.get_mut(slot_index) {
+                *slot = Some(if ok {
+                    jsonrpc_result(id, sig)
+                } else {
+                    jsonrpc_error(
+                        id,
+                        JSONRPC_ERR_NODE_UNHEALTHY,
+                        "failed to dispatch transaction to any QUIC TPU leader",
+                    )
+                });
+            }
+        }
+
+        (StatusCode::OK, finalize_rpc_responses(is_batch, responses))
+    }
+
+    fn is_mainnet_dry_run(&self) -> bool {
+        matches!(
+            self.backend,
+            RelayBackend::Mainnet {
+                confirm_mainnet_send: false,
+                ..
+            }
+        )
+    }
+
+    fn resolve_mainnet_targets(&self) -> Result<Option<Vec<SocketAddr>>, &'static str> {
+        match &self.backend {
+            RelayBackend::Mainnet {
+                topology,
+                prefer_forwards,
+                confirm_mainnet_send: true,
+            } => {
+                let targets = topology
+                    .load()
+                    .target_addrs(self.fanout.max(1), *prefer_forwards);
+                if targets.is_empty() {
+                    return Err("no upcoming mainnet leaders resolved with QUIC TPU addresses");
+                }
+                Ok(Some(targets))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    async fn stage_and_dispatch(
+        &self,
+        to_dispatch: Vec<(Bytes, ValidatedTx)>,
+        mainnet_targets: Option<Vec<SocketAddr>>,
+    ) -> DispatchOutcome {
         let txs_staged = self.stage_post_chunks(&to_dispatch).await;
         let txs: Vec<Bytes> = to_dispatch.into_iter().map(|(raw, _)| raw).collect();
         let txs_count = txs.len();
+        let mut per_tx_ok = vec![false; txs_count];
 
         match &self.backend {
             RelayBackend::LocalMock { validators, addrs } => {
@@ -1173,7 +1561,7 @@ impl TpuRelay {
                         handles.push(tokio::spawn(async move {
                             let ok = pool.send_tx_to_peer(peer, payload).await;
                             drop(permit);
-                            (v_idx, ok)
+                            (tx_idx, v_idx, ok)
                         }));
                     }
                 }
@@ -1182,18 +1570,25 @@ impl TpuRelay {
                 let mut streams_err = 0u64;
                 let mut per_validator_ok = vec![0u64; validators.len()];
                 for handle in handles {
-                    if let Ok((v_idx, true)) = handle.await {
+                    if let Ok((tx_idx, v_idx, true)) = handle.await {
                         streams_ok += 1;
-                        per_validator_ok[v_idx] += 1;
+                        if let Some(count) = per_validator_ok.get_mut(v_idx) {
+                            *count += 1;
+                        }
+                        if let Some(flag) = per_tx_ok.get_mut(tx_idx) {
+                            *flag = true;
+                        }
                     } else {
                         streams_err += 1;
                     }
                 }
 
                 for (idx, v) in validators.iter().enumerate() {
-                    if per_validator_ok[idx] > 0 {
+                    let expected_delta = per_validator_ok.get(idx).copied().unwrap_or(0);
+                    let baseline = before_streams.get(idx).copied().unwrap_or(0);
+                    if expected_delta > 0 {
                         v.wait_until_streams_received(
-                            before_streams[idx] + per_validator_ok[idx],
+                            baseline + expected_delta,
                             MOCK_DELIVERY_WAIT_TIMEOUT,
                         )
                         .await;
@@ -1207,47 +1602,31 @@ impl TpuRelay {
                     .iter()
                     .enumerate()
                     .map(|(i, v)| {
-                        v.valid_txs
-                            .load(Ordering::Relaxed)
-                            .saturating_sub(before_valid[i])
+                        let before = before_valid.get(i).copied().unwrap_or(0);
+                        v.valid_txs.load(Ordering::Relaxed).saturating_sub(before)
                     })
                     .sum();
 
                 self.record_blast_stats(txs_count, dispatch_tps);
-                blast_ok(BlastResponse {
-                    ok: true,
-                    mode: self.backend.mode_name(),
+                DispatchOutcome {
                     txs_blasted: txs_count,
-                    txs_deduped,
                     txs_staged,
                     streams_ok,
                     streams_err,
                     elapsed_ms,
                     dispatch_tps,
                     mock_leaders_received,
-                })
+                    per_tx_ok,
+                }
             }
             RelayBackend::Mainnet {
-                topology,
-                prefer_forwards,
                 confirm_mainnet_send: true,
+                ..
             } => {
-                let targets = topology
-                    .load()
-                    .target_addrs(self.fanout.max(1), *prefer_forwards);
-                if targets.is_empty() {
-                    return blast_error(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "no upcoming mainnet leaders resolved with QUIC TPU addresses",
-                        None,
-                        "NoWarmLeaders",
-                        None,
-                    );
-                }
-
+                let targets = mainnet_targets.unwrap_or_default();
                 let t0 = Instant::now();
                 let mut handles = Vec::with_capacity(txs_count * targets.len());
-                for tx in txs {
+                for (tx_idx, tx) in txs.into_iter().enumerate() {
                     for &peer in &targets {
                         let Ok(permit) = Arc::clone(&self.stream_sem).acquire_owned().await else {
                             continue;
@@ -1257,7 +1636,7 @@ impl TpuRelay {
                         handles.push(tokio::spawn(async move {
                             let ok = pool.send_tx_to_peer(peer, payload).await;
                             drop(permit);
-                            ok
+                            (tx_idx, ok)
                         }));
                     }
                 }
@@ -1265,8 +1644,11 @@ impl TpuRelay {
                 let mut streams_ok = 0u64;
                 let mut streams_err = 0u64;
                 for handle in handles {
-                    if matches!(handle.await, Ok(true)) {
+                    if let Ok((tx_idx, true)) = handle.await {
                         streams_ok += 1;
+                        if let Some(flag) = per_tx_ok.get_mut(tx_idx) {
+                            *flag = true;
+                        }
                     } else {
                         streams_err += 1;
                     }
@@ -1276,23 +1658,30 @@ impl TpuRelay {
                 let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
                 let dispatch_tps = (txs_count as f64) / elapsed.as_secs_f64().max(1e-9);
                 self.record_blast_stats(txs_count, dispatch_tps);
-                blast_ok(BlastResponse {
-                    ok: true,
-                    mode: self.backend.mode_name(),
+                DispatchOutcome {
                     txs_blasted: txs_count,
-                    txs_deduped,
                     txs_staged,
                     streams_ok,
                     streams_err,
                     elapsed_ms,
                     dispatch_tps,
                     mock_leaders_received: 0,
-                })
+                    per_tx_ok,
+                }
             }
             RelayBackend::Mainnet {
                 confirm_mainnet_send: false,
                 ..
-            } => blast_empty("mainnet-dry-run", 0),
+            } => DispatchOutcome {
+                txs_blasted: 0,
+                txs_staged: 0,
+                streams_ok: 0,
+                streams_err: 0,
+                elapsed_ms: 0.0,
+                dispatch_tps: 0.0,
+                mock_leaders_received: 0,
+                per_tx_ok,
+            },
         }
     }
 
@@ -1498,4 +1887,301 @@ fn decode_json_batch(body: &[u8], max_batch: usize) -> Result<Vec<Bytes>, (Statu
         out.push(Bytes::from(raw));
     }
     Ok(out)
+}
+
+fn is_base58_byte(b: u8) -> bool {
+    matches!(
+        b,
+        b'1'..=b'9' | b'A'..=b'H' | b'J'..=b'N' | b'P'..=b'Z' | b'a'..=b'k' | b'm'..=b'z'
+    )
+}
+
+fn parse_jsonrpc_item(item: Value) -> Result<(Value, DecodedRpcTx), (Value, bool)> {
+    let Some(obj) = item.as_object() else {
+        return Err((
+            jsonrpc_error(
+                Value::Null,
+                JSONRPC_ERR_INVALID_REQUEST,
+                "Invalid Request: expected JSON object",
+            ),
+            false,
+        ));
+    };
+
+    let id = match obj.get("id") {
+        None => Value::Null,
+        Some(v @ (Value::Null | Value::String(_) | Value::Number(_))) => v.clone(),
+        Some(_) => {
+            return Err((
+                jsonrpc_error(
+                    Value::Null,
+                    JSONRPC_ERR_INVALID_REQUEST,
+                    "Invalid Request: id must be a string, number, or null",
+                ),
+                false,
+            ));
+        }
+    };
+
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Err((
+            jsonrpc_error(
+                id,
+                JSONRPC_ERR_INVALID_REQUEST,
+                "Invalid Request: jsonrpc must be \"2.0\"",
+            ),
+            false,
+        ));
+    }
+
+    let Some(method) = obj.get("method").and_then(Value::as_str) else {
+        return Err((
+            jsonrpc_error(
+                id,
+                JSONRPC_ERR_INVALID_REQUEST,
+                "Invalid Request: missing or non-string method",
+            ),
+            false,
+        ));
+    };
+
+    if method != "sendTransaction" {
+        return Err((
+            jsonrpc_error(
+                id,
+                JSONRPC_ERR_METHOD_NOT_FOUND,
+                "Method not found (send-only TPU endpoint)",
+            ),
+            false,
+        ));
+    }
+
+    let Some(params) = obj.get("params").and_then(Value::as_array) else {
+        return Err((
+            jsonrpc_error(
+                id,
+                JSONRPC_ERR_INVALID_PARAMS,
+                "Invalid params: expected [encodedTransaction, config?]",
+            ),
+            false,
+        ));
+    };
+    if params.is_empty() || params.len() > 2 {
+        return Err((
+            jsonrpc_error(
+                id,
+                JSONRPC_ERR_INVALID_PARAMS,
+                "Invalid params: expected 1 or 2 parameters",
+            ),
+            false,
+        ));
+    }
+
+    let Some(raw_tx_str) = params.first().and_then(Value::as_str) else {
+        return Err((
+            jsonrpc_error(
+                id,
+                JSONRPC_ERR_INVALID_PARAMS,
+                "Invalid params: params[0] must be an encoded transaction string",
+            ),
+            false,
+        ));
+    };
+    let trimmed = raw_tx_str.trim();
+    if trimmed.is_empty() {
+        return Err((
+            jsonrpc_error(
+                id,
+                JSONRPC_ERR_INVALID_PARAMS,
+                "Invalid params: encoded transaction must not be empty",
+            ),
+            false,
+        ));
+    }
+
+    let encoding = match params.get(1) {
+        None | Some(Value::Null) => RpcTxEncoding::Auto,
+        Some(Value::Object(cfg)) => match cfg.get("encoding") {
+            None | Some(Value::Null) => RpcTxEncoding::Auto,
+            Some(Value::String(enc)) => match enc.as_str() {
+                "base64" => RpcTxEncoding::Base64,
+                "base58" => RpcTxEncoding::Base58,
+                other => {
+                    return Err((
+                        jsonrpc_error(
+                            id,
+                            JSONRPC_ERR_INVALID_PARAMS,
+                            format!(
+                                "Invalid params: unsupported encoding \"{other}\" (expected \"base64\" or \"base58\")"
+                            ),
+                        ),
+                        false,
+                    ));
+                }
+            },
+            Some(_) => {
+                return Err((
+                    jsonrpc_error(
+                        id,
+                        JSONRPC_ERR_INVALID_PARAMS,
+                        "Invalid params: encoding must be a string",
+                    ),
+                    false,
+                ));
+            }
+        },
+        Some(_) => {
+            return Err((
+                jsonrpc_error(
+                    id,
+                    JSONRPC_ERR_INVALID_PARAMS,
+                    "Invalid params: params[1] must be a config object or null",
+                ),
+                false,
+            ));
+        }
+    };
+
+    let decoded = decode_rpc_tx_str(&id, trimmed, encoding)?;
+    Ok((id, decoded))
+}
+
+fn decode_rpc_tx_str(
+    id: &Value,
+    trimmed: &str,
+    encoding: RpcTxEncoding,
+) -> Result<DecodedRpcTx, (Value, bool)> {
+    match encoding {
+        RpcTxEncoding::Base64 => BASE64_STD
+            .decode(trimmed)
+            .map(|raw| DecodedRpcTx::Exact(Bytes::from(raw)))
+            .map_err(|e| {
+                (
+                    jsonrpc_error(
+                        id.clone(),
+                        JSONRPC_ERR_INVALID_PARAMS,
+                        format!("Invalid params: invalid base64 transaction: {e}"),
+                    ),
+                    true,
+                )
+            }),
+        RpcTxEncoding::Base58 => {
+            if trimmed.len() > MAX_ENCODED_BASE58_TX_LEN {
+                if trimmed.bytes().all(is_base58_byte) {
+                    return Err((jsonrpc_oversized_tx(id.clone()), true));
+                }
+                return Err((
+                    jsonrpc_error(
+                        id.clone(),
+                        JSONRPC_ERR_INVALID_PARAMS,
+                        "Invalid params: invalid base58 transaction",
+                    ),
+                    true,
+                ));
+            }
+            bs58::decode(trimmed)
+                .into_vec()
+                .map(|raw| DecodedRpcTx::Exact(Bytes::from(raw)))
+                .map_err(|e| {
+                    (
+                        jsonrpc_error(
+                            id.clone(),
+                            JSONRPC_ERR_INVALID_PARAMS,
+                            format!("Invalid params: invalid base58 transaction: {e}"),
+                        ),
+                        true,
+                    )
+                })
+        }
+        RpcTxEncoding::Auto => {
+            let b64 = BASE64_STD.decode(trimmed).ok();
+            if trimmed.len() > MAX_ENCODED_BASE58_TX_LEN {
+                if let Some(raw64) = b64 {
+                    return Ok(DecodedRpcTx::Exact(Bytes::from(raw64)));
+                }
+                if trimmed.bytes().all(is_base58_byte) {
+                    return Err((jsonrpc_oversized_tx(id.clone()), true));
+                }
+                return Err((
+                    jsonrpc_error(
+                        id.clone(),
+                        JSONRPC_ERR_INVALID_PARAMS,
+                        "Invalid params: transaction is neither valid base64 nor base58",
+                    ),
+                    true,
+                ));
+            }
+
+            let b58 = bs58::decode(trimmed).into_vec().ok();
+            match (b64, b58) {
+                (Some(raw64), None) => Ok(DecodedRpcTx::Exact(Bytes::from(raw64))),
+                (None, Some(raw58)) => Ok(DecodedRpcTx::Exact(Bytes::from(raw58))),
+                (Some(raw64), Some(raw58)) => Ok(DecodedRpcTx::Ambiguous {
+                    base64: Bytes::from(raw64),
+                    base58: Bytes::from(raw58),
+                }),
+                (None, None) => Err((
+                    jsonrpc_error(
+                        id.clone(),
+                        JSONRPC_ERR_INVALID_PARAMS,
+                        "Invalid params: transaction is neither valid base64 nor base58",
+                    ),
+                    true,
+                )),
+            }
+        }
+    }
+}
+
+fn validate_decoded_rpc_tx(
+    filter: &TxAllowlistFilter,
+    decoded: DecodedRpcTx,
+) -> Result<(Bytes, ValidatedTx), FilterRejection> {
+    match decoded {
+        DecodedRpcTx::Exact(raw) => {
+            let meta = filter.validate_tx(&raw)?;
+            Ok((raw, meta))
+        }
+        DecodedRpcTx::Ambiguous { base64, base58 } => match filter.validate_tx(&base64) {
+            Ok(meta) => Ok((base64, meta)),
+            Err(err64) => match filter.validate_tx(&base58) {
+                Ok(meta) => Ok((base58, meta)),
+                Err(err58) => {
+                    if err64.reason != FilterRejectReason::MalformedTransaction {
+                        Err(err64)
+                    } else if err58.reason != FilterRejectReason::MalformedTransaction {
+                        Err(err58)
+                    } else {
+                        Err(err64)
+                    }
+                }
+            },
+        },
+    }
+}
+
+fn finalize_rpc_responses(is_batch: bool, responses: Vec<Option<Value>>) -> Value {
+    let filled: Vec<Value> = responses
+        .into_iter()
+        .map(|entry| {
+            entry.unwrap_or_else(|| {
+                jsonrpc_error(
+                    Value::Null,
+                    JSONRPC_ERR_NODE_UNHEALTHY,
+                    "internal error: missing JSON-RPC response slot",
+                )
+            })
+        })
+        .collect();
+    if is_batch {
+        Value::Array(filled)
+    } else {
+        filled.into_iter().next().unwrap_or_else(|| {
+            jsonrpc_error(
+                Value::Null,
+                JSONRPC_ERR_NODE_UNHEALTHY,
+                "internal error: empty JSON-RPC response",
+            )
+        })
+    }
 }

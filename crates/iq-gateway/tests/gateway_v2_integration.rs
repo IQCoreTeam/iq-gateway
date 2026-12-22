@@ -2203,7 +2203,11 @@ async fn test_bsc_health_and_network_routing_parity() -> TestResult {
     let h = spawn_harness(None, 8, 32).await?;
 
     // 1. /health chains includes "bsc"
-    let health_resp = h.client.get(format!("{}/health", h.base_url)).send().await?;
+    let health_resp = h
+        .client
+        .get(format!("{}/health", h.base_url))
+        .send()
+        .await?;
     assert_eq!(health_resp.status(), StatusCode::OK);
     let health_json: Value = health_resp.json().await?;
     let chains: Vec<&str> = health_json["chains"]
@@ -2295,7 +2299,10 @@ async fn test_bsc_health_and_network_routing_parity() -> TestResult {
 
     let rows_resp = h
         .client
-        .get(format!("{}/table/bscapp/board/rows?network=bsc", h.base_url))
+        .get(format!(
+            "{}/table/bscapp/board/rows?network=bsc",
+            h.base_url
+        ))
         .send()
         .await?;
     assert_eq!(rows_resp.status(), StatusCode::OK);
@@ -2313,12 +2320,18 @@ async fn test_bsc_health_and_network_routing_parity() -> TestResult {
 
     let dedup_bad = h
         .client
-        .get(format!("{}/dedup/{dummy_sha}?network=notachain", h.base_url))
+        .get(format!(
+            "{}/dedup/{dummy_sha}?network=notachain",
+            h.base_url
+        ))
         .send()
         .await?;
     assert_eq!(dedup_bad.status(), StatusCode::BAD_REQUEST);
     let bad_body = dedup_bad.text().await?;
-    assert!(bad_body.contains("bsc"), "error body missing bsc: {bad_body}");
+    assert!(
+        bad_body.contains("bsc"),
+        "error body missing bsc: {bad_body}"
+    );
 
     Ok(())
 }

@@ -2470,3 +2470,753 @@ async fn iq_session_patch_v1_overlays_missing_staged_chunks_and_fails_closed_on_
     assert_eq!(after.sha256, expected_sha256);
     Ok(())
 }
+
+#[tokio::test]
+async fn test_tpu_rpc_single_and_batch_isolation_encodings_dedup_staging_and_health() -> TestResult
+{
+    let h = spawn_unified(TpuMode::LocalMock { validators: 2 }, true, 100, None).await?;
+
+    // 1. /tpu/health exposes json_rpc_batch + rpc_endpoint alongside backwards-compatible fields.
+    let health_resp = h
+        .client
+        .get(format!("{}/tpu/health", h.base_url))
+        .send()
+        .await?;
+    assert_eq!(health_resp.status(), StatusCode::OK);
+    let health_json: Value = health_resp.json().await?;
+    assert_eq!(health_json.get("ok").and_then(Value::as_bool), Some(true));
+    assert_eq!(
+        health_json.get("enabled").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        health_json.get("mode").and_then(Value::as_str),
+        Some("local-mock")
+    );
+    assert_eq!(
+        health_json.get("json_rpc_batch").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        health_json.get("rpc_endpoint").and_then(Value::as_str),
+        Some("/tpu/rpc")
+    );
+
+    // 2. /openapi.json documents POST /tpu/rpc.
+    let openapi: Value = h
+        .client
+        .get(format!("{}/openapi.json", h.base_url))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert!(openapi.pointer("/paths/~1tpu~1rpc/post").is_some());
+
+    let signer = SigningKey::from_bytes(&[55u8; 32]);
+    let payer = signer.verifying_key().to_bytes();
+    let session = [66u8; 32];
+    let session_pda = bs58::encode(session).into_string();
+
+    // 3. Single sendTransaction (explicit base64 + Solana config fields) -> accepted, dispatched, staged.
+    let chunk0 = build_post_chunk_data(0, "rpc-single-b64");
+    let (tx0, sig0) = build_signed_v1_tx(
+        &signer,
+        &[
+            payer,
+            session,
+            IQLABS_PROGRAM_ID_BYTES,
+            COMPUTE_BUDGET_PROGRAM_ID_BYTES,
+        ],
+        2,
+        &[
+            (3, &[], &[2, 0x40, 0x0d, 0x03, 0x00]),
+            (2, &[0, 1], &chunk0),
+        ],
+    );
+    let single_resp = h
+        .client
+        .post(format!("{}/tpu/rpc", h.base_url))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "sendTransaction",
+            "params": [
+                BASE64_STD.encode(&tx0),
+                {
+                    "encoding": "base64",
+                    "skipPreflight": true,
+                    "maxRetries": 0,
+                    "preflightCommitment": "processed"
+                }
+            ]
+        }))
+        .send()
+        .await?;
+    assert_eq!(single_resp.status(), StatusCode::OK);
+    let single_json: Value = single_resp.json().await?;
+    assert_eq!(
+        single_json.get("jsonrpc").and_then(Value::as_str),
+        Some("2.0")
+    );
+    assert_eq!(single_json.get("id").and_then(Value::as_u64), Some(1));
+    assert_eq!(
+        single_json.get("result").and_then(Value::as_str),
+        Some(sig0.as_str())
+    );
+    assert!(single_json.get("error").is_none());
+
+    // Verify write-through chunk staging wrote <stage_dir>/<session_pda>/0.tx.
+    let staged_0 = std::fs::read(h._stage_dir.path().join(&session_pda).join("0.tx"))?;
+    assert_eq!(staged_0, tx0);
+
+    let health_after_single: Value = h
+        .client
+        .get(format!("{}/tpu/health", h.base_url))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(
+        health_after_single
+            .get("total_txs_blasted")
+            .and_then(Value::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        health_after_single
+            .get("total_txs_staged")
+            .and_then(Value::as_u64),
+        Some(1)
+    );
+    let received_after_single = health_after_single
+        .get("total_mock_received")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    assert!(received_after_single >= 2);
+
+    // 4. Immediate duplicate resend -> deduped cleanly, still returns result: <sig0>.
+    let dup_resp = h
+        .client
+        .post(format!("{}/tpu/rpc", h.base_url))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": "dup-1",
+            "method": "sendTransaction",
+            "params": [BASE64_STD.encode(&tx0)]
+        }))
+        .send()
+        .await?;
+    assert_eq!(dup_resp.status(), StatusCode::OK);
+    let dup_json: Value = dup_resp.json().await?;
+    assert_eq!(dup_json.get("id").and_then(Value::as_str), Some("dup-1"));
+    assert_eq!(
+        dup_json.get("result").and_then(Value::as_str),
+        Some(sig0.as_str())
+    );
+    let health_after_dup: Value = h
+        .client
+        .get(format!("{}/tpu/health", h.base_url))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(
+        health_after_dup
+            .get("total_txs_deduped")
+            .and_then(Value::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        health_after_dup
+            .get("total_mock_received")
+            .and_then(Value::as_u64),
+        Some(received_after_single)
+    );
+
+    // 5. Explicit base58 encoding + omitted encoding auto-fallback (both base64 and base58).
+    let chunk1 = build_post_chunk_data(1, "rpc-single-b58-explicit");
+    let (tx1, sig1) = build_signed_legacy_tx(
+        &signer,
+        &[payer, session, IQLABS_PROGRAM_ID_BYTES],
+        1,
+        &[(2, &[0, 1], &chunk1)],
+    );
+    let b58_resp = h
+        .client
+        .post(format!("{}/tpu/rpc", h.base_url))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "sendTransaction",
+            "params": [bs58::encode(&tx1).into_string(), { "encoding": "base58" }]
+        }))
+        .send()
+        .await?;
+    assert_eq!(b58_resp.status(), StatusCode::OK);
+    let b58_json: Value = b58_resp.json().await?;
+    assert_eq!(
+        b58_json.get("result").and_then(Value::as_str),
+        Some(sig1.as_str())
+    );
+
+    let chunk2 = build_post_chunk_data(2, "rpc-single-b58-default");
+    let (tx2, sig2) = build_signed_legacy_tx(
+        &signer,
+        &[payer, session, IQLABS_PROGRAM_ID_BYTES],
+        1,
+        &[(2, &[0, 1], &chunk2)],
+    );
+    let b58_auto_resp = h
+        .client
+        .post(format!("{}/tpu/rpc", h.base_url))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "sendTransaction",
+            "params": [bs58::encode(&tx2).into_string()]
+        }))
+        .send()
+        .await?;
+    assert_eq!(b58_auto_resp.status(), StatusCode::OK);
+    let b58_auto_json: Value = b58_auto_resp.json().await?;
+    assert_eq!(
+        b58_auto_json.get("result").and_then(Value::as_str),
+        Some(sig2.as_str())
+    );
+
+    // 6. Mixed batch array preserving request order and batch isolation.
+    let chunk3 = build_post_chunk_data(3, "rpc-batch-valid-v1");
+    let (tx3, sig3) = build_signed_v1_tx(
+        &signer,
+        &[
+            payer,
+            session,
+            IQLABS_PROGRAM_ID_BYTES,
+            COMPUTE_BUDGET_PROGRAM_ID_BYTES,
+        ],
+        2,
+        &[
+            (3, &[], &[2, 0x40, 0x0d, 0x03, 0x00]),
+            (2, &[0, 1], &chunk3),
+        ],
+    );
+    let chunk4 = build_post_chunk_data(4, "rpc-batch-valid-legacy");
+    let (tx4, sig4) = build_signed_legacy_tx(
+        &signer,
+        &[payer, session, IQLABS_PROGRAM_ID_BYTES],
+        1,
+        &[(2, &[0, 1], &chunk4)],
+    );
+    let (sys_tx, _) =
+        build_signed_legacy_tx(&signer, &[payer, [0u8; 32]], 1, &[(1, &[0], &[2, 0, 0, 0])]);
+    let mut v0_wire = vec![1u8];
+    v0_wire.extend_from_slice(&[0u8; 64]);
+    v0_wire.push(V0_MESSAGE_PREFIX);
+    v0_wire.extend_from_slice(&[1, 0, 0, 1]);
+    let mut bad_sig_tx = tx3.clone();
+    if let Some(last) = bad_sig_tx.last_mut() {
+        *last ^= 0x01;
+    }
+    let (cb_only_tx, _) = build_signed_legacy_tx(
+        &signer,
+        &[payer, COMPUTE_BUDGET_PROGRAM_ID_BYTES],
+        1,
+        &[(1, &[], &[2, 0x40, 0x0d, 0x03, 0x00])],
+    );
+    let oversized_tx = vec![0x01u8; 4097];
+
+    let batch_req = json!([
+        {
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "sendTransaction",
+            "params": [BASE64_STD.encode(&tx3), { "encoding": "base64" }]
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": "acc",
+            "method": "getAccountInfo",
+            "params": [IQLABS_PROGRAM_ID_STR]
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "getBalance",
+            "params": [IQLABS_PROGRAM_ID_STR]
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "getLatestBlockhash",
+            "params": []
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "sendTransaction",
+            "params": [BASE64_STD.encode(&sys_tx), { "encoding": "base64" }]
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "sendTransaction",
+            "params": [BASE64_STD.encode(&v0_wire), { "encoding": "base64" }]
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 16,
+            "method": "sendTransaction",
+            "params": [BASE64_STD.encode(&bad_sig_tx), { "encoding": "base64" }]
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 17,
+            "method": "sendTransaction",
+            "params": [BASE64_STD.encode(&cb_only_tx), { "encoding": "base64" }]
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 18,
+            "method": "sendTransaction",
+            "params": [BASE64_STD.encode(&oversized_tx), { "encoding": "base64" }]
+        },
+        {
+            "jsonrpc": "1.0",
+            "id": 19,
+            "method": "sendTransaction",
+            "params": [BASE64_STD.encode(&tx4)]
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": "legacy-b58",
+            "method": "sendTransaction",
+            "params": [bs58::encode(&tx4).into_string(), { "encoding": "base58" }]
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": Value::Null,
+            "method": "sendTransaction",
+            "params": [BASE64_STD.encode(&tx3), { "encoding": "base64" }]
+        }
+    ]);
+
+    let batch_resp = h
+        .client
+        .post(format!("{}/tpu/rpc", h.base_url))
+        .json(&batch_req)
+        .send()
+        .await?;
+    assert_eq!(batch_resp.status(), StatusCode::OK);
+    let batch_val: Value = batch_resp.json().await?;
+    let batch_arr = batch_val
+        .as_array()
+        .ok_or("expected JSON-RPC batch array")?;
+    assert_eq!(batch_arr.len(), 12);
+
+    // Item 0: valid v1 IQ tx
+    assert_eq!(batch_arr[0].get("id").and_then(Value::as_u64), Some(10));
+    assert_eq!(
+        batch_arr[0].get("result").and_then(Value::as_str),
+        Some(sig3.as_str())
+    );
+    assert!(batch_arr[0].get("error").is_none());
+
+    // Items 1..=3: disallowed read methods -> -32601 with exact message
+    assert_eq!(batch_arr[1].get("id").and_then(Value::as_str), Some("acc"));
+    assert_eq!(
+        batch_arr[1].pointer("/error/code").and_then(Value::as_i64),
+        Some(-32601)
+    );
+    assert_eq!(
+        batch_arr[1]
+            .pointer("/error/message")
+            .and_then(Value::as_str),
+        Some("Method not found (send-only TPU endpoint)")
+    );
+    assert_eq!(
+        batch_arr[2].pointer("/error/code").and_then(Value::as_i64),
+        Some(-32601)
+    );
+    assert_eq!(
+        batch_arr[3].pointer("/error/code").and_then(Value::as_i64),
+        Some(-32601)
+    );
+
+    // Item 4: non-IQ program -> -32003 NonAllowlistedProgram
+    assert_eq!(batch_arr[4].get("id").and_then(Value::as_u64), Some(14));
+    assert_eq!(
+        batch_arr[4].pointer("/error/code").and_then(Value::as_i64),
+        Some(-32003)
+    );
+    assert_eq!(
+        batch_arr[4]
+            .pointer("/error/data/reason")
+            .and_then(Value::as_str),
+        Some("NonAllowlistedProgram")
+    );
+
+    // Item 5: v0 ALT -> -32003 V0AltUnsupported
+    assert_eq!(
+        batch_arr[5].pointer("/error/code").and_then(Value::as_i64),
+        Some(-32003)
+    );
+    assert_eq!(
+        batch_arr[5]
+            .pointer("/error/data/reason")
+            .and_then(Value::as_str),
+        Some("V0AltUnsupported")
+    );
+
+    // Item 6: bad Ed25519 signature -> -32003 InvalidSignature
+    assert_eq!(
+        batch_arr[6].pointer("/error/code").and_then(Value::as_i64),
+        Some(-32003)
+    );
+    assert_eq!(
+        batch_arr[6]
+            .pointer("/error/data/reason")
+            .and_then(Value::as_str),
+        Some("InvalidSignature")
+    );
+
+    // Item 7: ComputeBudget-only -> -32003 NoIqlabsInstruction
+    assert_eq!(
+        batch_arr[7].pointer("/error/code").and_then(Value::as_i64),
+        Some(-32003)
+    );
+    assert_eq!(
+        batch_arr[7]
+            .pointer("/error/data/reason")
+            .and_then(Value::as_str),
+        Some("NoIqlabsInstruction")
+    );
+
+    // Item 8: oversized -> -32003 OversizedTransaction
+    assert_eq!(
+        batch_arr[8].pointer("/error/code").and_then(Value::as_i64),
+        Some(-32003)
+    );
+    assert_eq!(
+        batch_arr[8]
+            .pointer("/error/data/reason")
+            .and_then(Value::as_str),
+        Some("OversizedTransaction")
+    );
+
+    // Item 9: jsonrpc != "2.0" -> -32600
+    assert_eq!(batch_arr[9].get("id").and_then(Value::as_u64), Some(19));
+    assert_eq!(
+        batch_arr[9].pointer("/error/code").and_then(Value::as_i64),
+        Some(-32600)
+    );
+
+    // Item 10: valid legacy IQ tx in base58
+    assert_eq!(
+        batch_arr[10].get("id").and_then(Value::as_str),
+        Some("legacy-b58")
+    );
+    assert_eq!(
+        batch_arr[10].get("result").and_then(Value::as_str),
+        Some(sig4.as_str())
+    );
+
+    // Item 11: duplicate of item 0 within same batch -> deduped cleanly, still returns result: <sig3>
+    assert_eq!(batch_arr[11].get("id"), Some(&Value::Null));
+    assert_eq!(
+        batch_arr[11].get("result").and_then(Value::as_str),
+        Some(sig3.as_str())
+    );
+
+    // Verify both valid batch txs were staged on disk and zero invalid txs reached mock leaders.
+    assert_eq!(
+        std::fs::read(h._stage_dir.path().join(&session_pda).join("3.tx"))?,
+        tx3
+    );
+    assert_eq!(
+        std::fs::read(h._stage_dir.path().join(&session_pda).join("4.tx"))?,
+        tx4
+    );
+
+    // 7. Parallel rayon batch path (>= 16 valid txs in one JSON-RPC batch).
+    let mut par_items = Vec::with_capacity(20);
+    let mut par_sigs = Vec::with_capacity(20);
+    for idx in 0..20u32 {
+        let data = build_post_chunk_data(100 + idx, &format!("par-chunk-{idx}"));
+        let (tx, sig) = build_signed_legacy_tx(
+            &signer,
+            &[payer, session, IQLABS_PROGRAM_ID_BYTES],
+            1,
+            &[(2, &[0, 1], &data)],
+        );
+        par_sigs.push(sig);
+        par_items.push(json!({
+            "jsonrpc": "2.0",
+            "id": idx + 100,
+            "method": "sendTransaction",
+            "params": [BASE64_STD.encode(&tx), { "encoding": "base64" }]
+        }));
+    }
+    let par_resp = h
+        .client
+        .post(format!("{}/tpu/rpc", h.base_url))
+        .json(&Value::Array(par_items))
+        .send()
+        .await?;
+    assert_eq!(par_resp.status(), StatusCode::OK);
+    let par_val: Value = par_resp.json().await?;
+    let par_arr = par_val.as_array().ok_or("expected parallel batch array")?;
+    assert_eq!(par_arr.len(), 20);
+    for (i, expected_sig) in par_sigs.iter().enumerate() {
+        assert_eq!(
+            par_arr[i].get("id").and_then(Value::as_u64),
+            Some((i as u64) + 100)
+        );
+        assert_eq!(
+            par_arr[i].get("result").and_then(Value::as_str),
+            Some(expected_sig.as_str())
+        );
+    }
+
+    let health_final: Value = h
+        .client
+        .get(format!("{}/tpu/health", h.base_url))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(
+        health_final
+            .get("total_mock_invalid")
+            .and_then(Value::as_u64),
+        Some(0)
+    );
+    assert_eq!(
+        health_final
+            .get("total_txs_blasted")
+            .and_then(Value::as_u64),
+        Some(25)
+    );
+    assert_eq!(
+        health_final
+            .get("total_txs_deduped")
+            .and_then(Value::as_u64),
+        Some(2)
+    );
+
+    if let Some(ref tpu) = h.state.tpu {
+        tpu.shutdown();
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_tpu_rpc_error_limits_disabled_and_dryrun() -> TestResult {
+    // 1. Disabled TPU returns HTTP 503 Service Unavailable cleanly for SDK fallback.
+    let h_off = spawn_unified(TpuMode::Disabled, false, 100, None).await?;
+    let off_resp = h_off
+        .client
+        .post(format!("{}/tpu/rpc", h_off.base_url))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "sendTransaction",
+            "params": ["AAAA"]
+        }))
+        .send()
+        .await?;
+    assert_eq!(off_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let off_json: Value = off_resp.json().await?;
+    assert_eq!(
+        off_json.pointer("/error/code").and_then(Value::as_i64),
+        Some(-32005)
+    );
+
+    // 2. Enabled LocalMock: empty batch, batch > 512, invalid JSON, bad Content-Type, > 4 MiB body, bad encoding.
+    let h = spawn_unified(TpuMode::LocalMock { validators: 2 }, true, 100, None).await?;
+
+    // Empty array -> 400 + -32600
+    let empty_resp = h
+        .client
+        .post(format!("{}/tpu/rpc", h.base_url))
+        .json(&json!([]))
+        .send()
+        .await?;
+    assert_eq!(empty_resp.status(), StatusCode::BAD_REQUEST);
+    let empty_json: Value = empty_resp.json().await?;
+    assert_eq!(
+        empty_json.pointer("/error/code").and_then(Value::as_i64),
+        Some(-32600)
+    );
+
+    // Batch > 512 (513 entries) -> 400 + -32600
+    let too_many: Vec<Value> = (0..513)
+        .map(|i| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": i,
+                "method": "sendTransaction",
+                "params": ["AAAA"]
+            })
+        })
+        .collect();
+    let over_resp = h
+        .client
+        .post(format!("{}/tpu/rpc", h.base_url))
+        .json(&Value::Array(too_many))
+        .send()
+        .await?;
+    assert_eq!(over_resp.status(), StatusCode::BAD_REQUEST);
+    let over_json: Value = over_resp.json().await?;
+    assert_eq!(
+        over_json.pointer("/error/code").and_then(Value::as_i64),
+        Some(-32600)
+    );
+
+    // Malformed JSON -> 400 + -32700 Parse error
+    let parse_resp = h
+        .client
+        .post(format!("{}/tpu/rpc", h.base_url))
+        .header("content-type", "application/json")
+        .body("{not valid json")
+        .send()
+        .await?;
+    assert_eq!(parse_resp.status(), StatusCode::BAD_REQUEST);
+    let parse_json: Value = parse_resp.json().await?;
+    assert_eq!(
+        parse_json.pointer("/error/code").and_then(Value::as_i64),
+        Some(-32700)
+    );
+
+    // Unsupported Content-Type -> 415
+    let ct_resp = h
+        .client
+        .post(format!("{}/tpu/rpc", h.base_url))
+        .header("content-type", "text/plain")
+        .body("{}")
+        .send()
+        .await?;
+    assert_eq!(ct_resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    // Unsupported encoding -> 200 with -32602 Invalid params
+    let enc_resp = h
+        .client
+        .post(format!("{}/tpu/rpc", h.base_url))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "sendTransaction",
+            "params": ["AAAA", { "encoding": "jsonParsed" }]
+        }))
+        .send()
+        .await?;
+    assert_eq!(enc_resp.status(), StatusCode::OK);
+    let enc_json: Value = enc_resp.json().await?;
+    assert_eq!(
+        enc_json.pointer("/error/code").and_then(Value::as_i64),
+        Some(-32602)
+    );
+
+    // > 4 MiB body -> 413 Payload Too Large (verified via Router oneshot)
+    let big = vec![b' '; 4 * 1024 * 1024 + 64];
+    let big_req = Request::builder()
+        .method("POST")
+        .uri("/tpu/rpc")
+        .header("content-type", "application/json")
+        .header("content-length", big.len().to_string())
+        .body(Body::from(big))?;
+    let big_resp = build_router(Arc::clone(&h.state)).oneshot(big_req).await?;
+    assert_eq!(big_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    if let Some(ref tpu) = h.state.tpu {
+        tpu.shutdown();
+    }
+
+    // 3. Mainnet dry-run safety gate: validates + enforces method allowlist, sends 0 datagrams & stages 0 files.
+    let h_dry = spawn_unified(
+        TpuMode::Mainnet {
+            rpc_url: "http://127.0.0.1:1".to_string(),
+            confirm_mainnet_send: false,
+            lookahead_slots: 16,
+            prefer_forwards: false,
+        },
+        true,
+        100,
+        None,
+    )
+    .await?;
+    let signer = SigningKey::from_bytes(&[88u8; 32]);
+    let payer = signer.verifying_key().to_bytes();
+    let session = [77u8; 32];
+    let chunk = build_post_chunk_data(0, "dry-run-rpc");
+    let (valid_tx, valid_sig) = build_signed_v1_tx(
+        &signer,
+        &[payer, session, IQLABS_PROGRAM_ID_BYTES],
+        1,
+        &[(2, &[0, 1], &chunk)],
+    );
+    let (sys_tx, _) =
+        build_signed_legacy_tx(&signer, &[payer, [0u8; 32]], 1, &[(1, &[0], &[2, 0, 0, 0])]);
+
+    let dry_resp = h_dry
+        .client
+        .post(format!("{}/tpu/rpc", h_dry.base_url))
+        .json(&json!([
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "sendTransaction",
+                "params": [BASE64_STD.encode(&valid_tx), { "encoding": "base64" }]
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "getAccountInfo",
+                "params": [IQLABS_PROGRAM_ID_STR]
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "sendTransaction",
+                "params": [BASE64_STD.encode(&sys_tx), { "encoding": "base64" }]
+            }
+        ]))
+        .send()
+        .await?;
+    assert_eq!(dry_resp.status(), StatusCode::OK);
+    let dry_val: Value = dry_resp.json().await?;
+    let dry_arr = dry_val.as_array().ok_or("expected dry-run batch array")?;
+    assert_eq!(dry_arr.len(), 3);
+    assert_eq!(
+        dry_arr[0].get("result").and_then(Value::as_str),
+        Some(valid_sig.as_str())
+    );
+    assert_eq!(
+        dry_arr[1].pointer("/error/code").and_then(Value::as_i64),
+        Some(-32601)
+    );
+    assert_eq!(
+        dry_arr[2].pointer("/error/code").and_then(Value::as_i64),
+        Some(-32003)
+    );
+
+    let dry_health: Value = h_dry
+        .client
+        .get(format!("{}/tpu/health", h_dry.base_url))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(
+        dry_health.get("total_txs_blasted").and_then(Value::as_u64),
+        Some(0)
+    );
+    assert_eq!(
+        dry_health.get("total_txs_staged").and_then(Value::as_u64),
+        Some(0)
+    );
+
+    if let Some(ref tpu) = h_dry.state.tpu {
+        tpu.shutdown();
+    }
+    Ok(())
+}

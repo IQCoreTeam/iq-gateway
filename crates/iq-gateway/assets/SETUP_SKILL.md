@@ -3,15 +3,15 @@ name: iq-gateway-setup
 description: Step-by-step agent-agnostic guide to deploy, configure, fund, secure, and verify a self-hosted IQ Gateway v2 anywhere (VPS/Bare Metal, Akash Network, Docker Compose, Fly.io/Railway, or Local Dev) with optional Blockzilla 0-RPC R2 backfill, PR #40 chunked /site streaming, hedged multi-RPC, and embedded QUIC TPU relay.
 ---
 
-# IQ Gateway v2 — Universal Self-Host Setup Skill
+# IQ Gateway v2 - Universal Self-Host Setup Skill
 
 Use this skill whenever a human asks you to deploy, upgrade, migrate, or verify an **IQ Gateway** on their own infrastructure. Ask the 3 preflight questions below first, NEVER commit or print secrets/API keys/mnemonics, and ALWAYS run the verification checklist at the end.
 
 ## 0. Preflight Interview (Ask the User First)
 
 1. **Where do you want to host it?**
-   - **VPS / Bare Metal Linux** (Ubuntu 24.04 on Hetzner, DigitalOcean, Linode, home server) — easiest full-control option (~$4-8/mo, automatic HTTPS via Caddy, persistent NVMe cache).
-   - **Akash Network** (decentralized cloud, ~\$5-8/mo in ACT/AKT) — censorship-resistant container with persistent `/app/cache` volume.
+   - **VPS / Bare Metal Linux** (Ubuntu 24.04 on Hetzner, DigitalOcean, Linode, home server) - easiest full-control option (~$4-8/mo, automatic HTTPS via Caddy, persistent NVMe cache).
+   - **Akash Network** (decentralized cloud, ~\$5-8/mo in ACT/AKT) - censorship-resistant container with persistent `/app/cache` volume.
    - **Docker Compose** (any Linux/macOS host with Docker).
    - **Fly.io / Railway / Coolify** (managed container PaaS).
    - **Local Dev / Mainnet Read-Only Test** (zero spend, runs on `localhost:3000`).
@@ -78,7 +78,7 @@ ADMIN_TOKEN=<64_HEX_CHARS>
 
 ---
 
-## 3. Option A — VPS / Bare Metal Linux (Ubuntu 24.04 + Caddy Auto-HTTPS)
+## 3. Option A - VPS / Bare Metal Linux (Ubuntu 24.04 + Caddy Auto-HTTPS)
 
 ### A1. Install Docker + Caddy (or build native Rust binary)
 ```bash
@@ -114,7 +114,7 @@ gateway.yourdomain.com {
   }
 }
 ```
-Enable firewall (`22`, `80`, `443` only — keep `3000` bound to `127.0.0.1`!):
+Enable firewall (`22`, `80`, `443` only - keep `3000` bound to `127.0.0.1`!):
 ```bash
 sudo ufw allow 22/tcp && sudo ufw allow 80/tcp && sudo ufw allow 443/tcp && sudo ufw --force enable
 cd /opt/iq-gateway && sudo docker compose up -d
@@ -122,7 +122,7 @@ cd /opt/iq-gateway && sudo docker compose up -d
 
 ---
 
-## 4. Option B — Akash Network (Critical Manifest v2 + Rollback Rules!)
+## 4. Option B - Akash Network (Critical Manifest v2 + Rollback Rules!)
 
 ### B1. Build & Push Classic Docker Manifest v2 Image
 > **CRITICAL AKASH GOTCHA:** Standard `docker buildx` OCI indexes cause `404` pulls on many Akash providers. ALWAYS disable provenance/SBOM and OCI media types:
@@ -197,7 +197,7 @@ deployment:
 
 ---
 
-## 5. Option C — Local Dev / Mainnet Read-Only Test
+## 5. Option C - Local Dev / Mainnet Read-Only Test
 
 **Rust v2 (with native Blockzilla R2):**
 ```bash
@@ -212,7 +212,7 @@ bun install && bun run dev
 
 ## 6. Cold-Start Cache Hydration (0-RPC Options!)
 
-### Option 1 — Blockzilla 0-RPC R2 Historical Backfill (Rust v2 `--features blockzilla-r2`)
+### Option 1 - Blockzilla 0-RPC R2 Historical Backfill (Rust v2 `--features blockzilla-r2`)
 Streams Solana Foundation's free public Compact V2 R2 archive filtered by the IQ Program ID (`9KLLchQVJpGkw4jPuUmnvqESdR7mtNCYr3qS4iQLabs`) with **0 RPC calls**:
 ```bash
 curl -X POST http://127.0.0.1:3000/admin/backfill/blockzilla \
@@ -221,7 +221,7 @@ curl -X POST http://127.0.0.1:3000/admin/backfill/blockzilla \
   -d '{"epoch":1109,"firstBlock":0,"maxBlocks":5000}'
 ```
 
-### Option 2 — Peer Snapshot Bootstrap
+### Option 2 - Peer Snapshot Bootstrap
 ```bash
 curl -H "Authorization: Bearer $PEER_SNAPSHOT_TOKEN" \
   https://<peer-gateway>/cache/snapshot | tar -xz -C /app/cache

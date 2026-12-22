@@ -167,6 +167,7 @@ const HOME_HTML: &str = r#"<!doctype html>
 <div class="ep"><code>GET /media/{id}</code><span class="desc">Stream-to-disk media (base64/z85/base128), RFC 9530 digests, HTTP 206, passive HLS</span></div>
 <div class="ep"><code>GET /dedup/{sha256}</code><span class="desc">Per-network SHA-256 content dedup lookup (451-safe)</span></div>
 <div class="ep"><code>POST /tpu/blast</code><span class="desc">IQLabs-allowlisted Ed25519-verified in-process QUIC TPU blast + chunk staging</span></div>
+<div class="ep"><code>POST /tpu/rpc</code><span class="desc">Send-only JSON-RPC 2.0 sendTransaction + batch endpoint (1..=512, IQLabs-allowlisted)</span></div>
 <div class="ep"><code>POST /v1/query</code><span class="desc">Structured SQLite query over indexed inscriptions (writers, tables, kinds, slot range)</span></div>
 <div class="ep"><code>GET /search?q=...</code><span class="desc">FTS5 full-text catalog search across rows and inscriptions</span></div>
 <div class="ep"><code>GET /table/{pda}/rows?kind=</code><span class="desc">Durable SQLite-indexed rows with optional kind filter + background head refresh</span></div>
@@ -264,7 +265,7 @@ const SETUP_HTML: &str = r#"<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>IQ Gateway v2 — Self-Host Setup Wizard</title>
+<title>IQ Gateway v2 - Self-Host Setup Wizard</title>
 <style>
   @font-face{font-family:'UnifontEX';src:url('https://cdn.jsdelivr.net/gh/stgiga/UnifontEX@main/UnifontExMono.woff2') format('woff2');font-display:swap}
   :root {
@@ -345,7 +346,7 @@ const SETUP_HTML: &str = r#"<!doctype html>
   <div style="margin-bottom:14px;font-size:12px;">
     <a href="/">&larr; back to gateway</a> &middot; <a href="/setup/SKILL.md">raw SKILL.md</a> &middot; <a href="/docs">/docs</a>
   </div>
-  <h1>$ iq gateway v2 — self-host setup wizard</h1>
+  <h1>$ iq gateway v2 - self-host setup wizard</h1>
   <p class="sub">Pick your host + RPC profile below. Copy the generated configs, or click "Copy AI Agent Prompt" to let Claude / Codex / Antigravity / Cursor walk you through the entire install.</p>
 
   <h2>1. where are you hosting?</h2>
@@ -645,7 +646,7 @@ const DOCS_HTML: &str = r#"<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>IQ Gateway v2 — API Docs</title>
+<title>IQ Gateway v2 - API Docs</title>
 <style>
   body { margin:0; background:#000; color:#d6ffd6; font-family:ui-monospace,Menlo,Consolas,monospace; font-size:13.5px; line-height:1.5; padding:24px 18px 80px; }
   .wrap { max-width:920px; margin:0 auto; }
@@ -662,7 +663,7 @@ const DOCS_HTML: &str = r#"<!doctype html>
 <body>
 <div class="wrap">
   <div style="margin-bottom:14px;font-size:12px;"><a href="/">&larr; home</a> &middot; <a href="/setup">/setup</a> &middot; <a href="/setup/SKILL.md">/setup/SKILL.md</a> &middot; <a href="/openapi.json">raw openapi.json</a></div>
-  <h1>$ iq gateway v2 — api reference</h1>
+  <h1>$ iq gateway v2 - api reference</h1>
   <div id="list">loading /openapi.json…</div>
 </div>
 <script>
@@ -826,6 +827,11 @@ pub fn build_openapi_spec(version: &str) -> Value {
             "/tpu/blast",
             "post",
             "In-process QUIC TPU blast for allowlisted IQLabs transactions with bounded chunk staging",
+        ),
+        (
+            "/tpu/rpc",
+            "post",
+            "Send-only JSON-RPC 2.0 sendTransaction and batch endpoint (up to 512 requests) routed through the IQLabs-allowlisted QUIC TPU pipeline",
         ),
         (
             "/tpu/health",

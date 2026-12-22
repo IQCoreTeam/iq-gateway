@@ -6,16 +6,16 @@ One single binary gives you:
 - **Multi-chain HTTP cache** (`solana` + `sepolia`, `monad`, `monadTestnet`, `robinhood`, `bsc`)
 - **PR `#40` Verified Chunked `/site` streaming** (`HTTP 206`/`416` + `HEAD` + `$CACHE_DIR/site-verified-objects` LRU + sanitized `_site.json` policy)
 - **Stream-to-Disk Media & SolTube engine** (`base64`/`z85`/`base128`, flat RAM, passive HLS `.m3u8`/`.ts`, composite `(sha256, network)` `/dedup/:sha256`, SolTube poster `/img` unwrap)
-- **Embedded In-Process QUIC TPU Relay + Verified Staged Ingest** (`POST /tpu/blast` + `0` `getTransaction` chunk reads on large uploads — zero sidecar required)
+- **Embedded In-Process QUIC TPU Relay + Verified Staged Ingest** (`POST /tpu/blast`, `POST /tpu/rpc` JSON-RPC 2.0 send-only batch, + `0` `getTransaction` chunk reads on large uploads - zero sidecar required)
 - **Blockzilla Zero-RPC Engine**:
-  1. **Direct R2 Cold-Start Backfill** (`--features blockzilla-r2`, `POST /admin/backfill/blockzilla`) — streams Solana Foundation's free public Compact V2 R2 archive filtered by the IQ Program ID (`9KLLchQVJpGkw4jPuUmnvqESdR7mtNCYr3qS4iQLabs`) with **0 RPC calls**
+  1. **Direct R2 Cold-Start Backfill** (`--features blockzilla-r2`, `POST /admin/backfill/blockzilla`) - streams Solana Foundation's free public Compact V2 R2 archive filtered by the IQ Program ID (`9KLLchQVJpGkw4jPuUmnvqESdR7mtNCYr3qS4iQLabs`) with **0 RPC calls**
   2. **Circuit-Broken `getBlock` Cold-Miss Fallback** (`BLOCKZILLA_GETBLOCK_URL`) + `sig_slots` + `ref_index` + **`POST /v1/query`**
 - **Hedged Multi-RPC Failover** (`SOLANA_BACKUP_RPC_URL` + `RPC_HEDGE_DELAY_MS` + `HELIUS_API_KEY(S)`)
 - **Built-in Terminal Frontend, Self-Host Setup Wizard & Agent Skill**:
-  - `GET /` — live terminal dashboard
-  - `GET /setup` — interactive generator for **VPS/Ubuntu+Caddy, Akash SDL, Docker Compose, Fly.io/Railway, and Local Dev**
-  - `GET /setup/SKILL.md` — copy-pasteable agent skill (see [SETUP_SKILL.md](crates/iq-gateway/assets/SETUP_SKILL.md))
-  - `GET /docs` & `GET /openapi.json` — self-hosted OpenAPI 3.1 explorer
+  - `GET /` - live terminal dashboard
+  - `GET /setup` - interactive generator for **VPS/Ubuntu+Caddy, Akash SDL, Docker Compose, Fly.io/Railway, and Local Dev**
+  - `GET /setup/SKILL.md` - copy-pasteable agent skill (see [SETUP_SKILL.md](crates/iq-gateway/assets/SETUP_SKILL.md))
+  - `GET /docs` & `GET /openapi.json` - self-hosted OpenAPI 3.1 explorer
 
 ---
 
@@ -57,7 +57,7 @@ docker buildx build \
 
 ## Architecture & Formal Proofs
 
-- `spec/` — 4 Quint + Dafny specs (`txv1Read`, `cacheLifecycle`, `siteRouting`, `notifyAndIndex`; **221/221 proved**, `unproved: {}`)
-- `gen/` — generated `#![no_std]` Rust core (`iq_gateway_rust_gen`)
-- `crates/iq-gateway/` — Axum + Tokio + SQLite WAL/FTS5 + `quinn-udp` + Blockzilla Compact V2 R2 server driving all 4 verified machines via `src/verified.rs` and constant-time SHA-256 admin auth via `src/auth.rs`
-- `docs/v2-architecture-plan.md` — full Track 1 / Track 2 / Track 3 comparison and architecture diagrams
+- `spec/` - 4 Quint + Dafny specs (`txv1Read`, `cacheLifecycle`, `siteRouting`, `notifyAndIndex`; **221/221 proved**, `unproved: {}`)
+- `gen/` - generated `#![no_std]` Rust core (`iq_gateway_rust_gen`)
+- `crates/iq-gateway/` - Axum + Tokio + SQLite WAL/FTS5 + `quinn-udp` + Blockzilla Compact V2 R2 server driving all 4 verified machines via `src/verified.rs` and constant-time SHA-256 admin auth via `src/auth.rs`
+- `docs/v2-architecture-plan.md` - full Track 1 / Track 2 / Track 3 comparison and architecture diagrams

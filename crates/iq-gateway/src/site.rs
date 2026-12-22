@@ -293,7 +293,12 @@ pub fn well_known_subpath(path: &str) -> Option<String> {
             return Some(String::new());
         }
         if lower.starts_with(".well-known/") {
-            return Some(trimmed.get(".well-known/".len()..).unwrap_or("").to_string());
+            return Some(
+                trimmed
+                    .get(".well-known/".len()..)
+                    .unwrap_or("")
+                    .to_string(),
+            );
         }
     }
     None
