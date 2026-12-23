@@ -1,6 +1,13 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+pub use iq_sender::config::{
+    DEFAULT_SOLANA_RPC, DEFAULT_STAGE_MAX_BYTES, DEFAULT_STAGE_MAX_FILES, DEFAULT_TPU_CONCURRENCY,
+    DEFAULT_TPU_DEDUP_MAX_ENTRIES, DEFAULT_TPU_DEDUP_TTL_SECS, DEFAULT_TPU_ENDPOINTS,
+    DEFAULT_TPU_FANOUT, DEFAULT_TPU_MAX_BATCH, DEFAULT_TPU_MAX_BODY_BYTES,
+    DEFAULT_TPU_MAX_INFLIGHT, TpuConfig, TpuMode, parse_size_bytes,
+};
+pub use iq_sender::tx_filter::{is_valid_solana_pubkey, is_valid_solana_signature};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -8,22 +15,11 @@ pub const DEFAULT_HOST: &str = "0.0.0.0";
 pub const DEFAULT_PORT: u16 = 3000;
 pub const DEFAULT_CACHE_DIR: &str = "./cache";
 pub const DEFAULT_MAX_CACHE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
-pub const DEFAULT_SOLANA_RPC: &str = "https://api.mainnet-beta.solana.com";
 pub const DEFAULT_SSE_MAX_PER_TABLE: usize = 64;
 pub const DEFAULT_SSE_MAX_GLOBAL: usize = 1024;
 pub const MAX_NOTIFY_BODY_BYTES_HTTP: usize = 64 * 1024;
 pub const DEFAULT_MAX_MEDIA_MIB: u64 = 100;
 pub const MAX_ALLOWED_MEDIA_MIB: u64 = 1024;
-pub const DEFAULT_TPU_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
-pub const DEFAULT_TPU_MAX_BATCH: usize = 512;
-pub const DEFAULT_TPU_ENDPOINTS: usize = 5;
-pub const DEFAULT_TPU_FANOUT: usize = 4;
-pub const DEFAULT_TPU_CONCURRENCY: usize = 256;
-pub const DEFAULT_TPU_MAX_INFLIGHT: usize = 16;
-pub const DEFAULT_STAGE_MAX_FILES: usize = 500_000;
-pub const DEFAULT_STAGE_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-pub const DEFAULT_TPU_DEDUP_TTL_SECS: u64 = 2;
-pub const DEFAULT_TPU_DEDUP_MAX_ENTRIES: usize = 65_536;
 pub const DEFAULT_SITE_CHUNK_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 pub const DEFAULT_BLOCKZILLA_TIMEOUT_MS: u64 = 2_500;
 pub const DEFAULT_BLOCKZILLA_ARCHIVE_URL: &str =
@@ -189,26 +185,6 @@ pub fn is_valid_evm_address(s: &str) -> bool {
     hex_part.len() == 40 && hex_part.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-pub fn is_valid_solana_pubkey(s: &str) -> bool {
-    if !(32..=44).contains(&s.len()) {
-        return false;
-    }
-    match bs58::decode(s).into_vec() {
-        Ok(bytes) => bytes.len() == 32,
-        Err(_) => false,
-    }
-}
-
-pub fn is_valid_solana_signature(s: &str) -> bool {
-    if !(64..=96).contains(&s.len()) {
-        return false;
-    }
-    match bs58::decode(s).into_vec() {
-        Ok(bytes) => bytes.len() == 64,
-        Err(_) => false,
-    }
-}
-
 /// Resolves the target chain from an identifier and optional `?network=` query.
 /// An explicit `?network=` is ALWAYS strictly validated first (returning 400 on unknown values).
 pub fn resolve_network_for_id(
@@ -232,53 +208,6 @@ pub fn resolve_network_for_id(
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TpuMode {
-    Disabled,
-    LocalMock {
-        validators: usize,
-    },
-    Mainnet {
-        rpc_url: String,
-        confirm_mainnet_send: bool,
-        lookahead_slots: u64,
-        prefer_forwards: bool,
-    },
-}
-
-#[derive(Debug, Clone)]
-pub struct TpuConfig {
-    pub mode: TpuMode,
-    pub endpoints: usize,
-    pub fanout: usize,
-    pub concurrency: usize,
-    pub max_batch: usize,
-    pub max_body_bytes: usize,
-    pub max_inflight_requests: usize,
-    pub stage_max_files: usize,
-    pub stage_max_bytes: u64,
-    pub dedup_ttl_secs: u64,
-    pub dedup_max_entries: usize,
-}
-
-impl Default for TpuConfig {
-    fn default() -> Self {
-        Self {
-            mode: TpuMode::Disabled,
-            endpoints: DEFAULT_TPU_ENDPOINTS,
-            fanout: DEFAULT_TPU_FANOUT,
-            concurrency: DEFAULT_TPU_CONCURRENCY,
-            max_batch: DEFAULT_TPU_MAX_BATCH,
-            max_body_bytes: DEFAULT_TPU_MAX_BODY_BYTES,
-            max_inflight_requests: DEFAULT_TPU_MAX_INFLIGHT,
-            stage_max_files: DEFAULT_STAGE_MAX_FILES,
-            stage_max_bytes: DEFAULT_STAGE_MAX_BYTES,
-            dedup_ttl_secs: DEFAULT_TPU_DEDUP_TTL_SECS,
-            dedup_max_entries: DEFAULT_TPU_DEDUP_MAX_ENTRIES,
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct GatewayConfig {
     pub host: String,
@@ -289,6 +218,7 @@ pub struct GatewayConfig {
     pub max_media_mib: u64,
     pub staged_chunk_dir: Option<PathBuf>,
     pub tpu: TpuConfig,
+    pub handoff_token: Option<String>,
     pub admin_token: Option<String>,
     pub site_sandbox_domain: Option<String>,
     pub solana_rpc_endpoints: Vec<String>,
@@ -332,6 +262,7 @@ impl Default for GatewayConfig {
             max_media_mib: DEFAULT_MAX_MEDIA_MIB,
             staged_chunk_dir: None,
             tpu: TpuConfig::default(),
+            handoff_token: None,
             admin_token: None,
             site_sandbox_domain: None,
             solana_rpc_endpoints: vec![DEFAULT_SOLANA_RPC.to_string()],
@@ -406,56 +337,10 @@ impl GatewayConfig {
         {
             cfg.staged_chunk_dir = Some(PathBuf::from(dir.trim()));
         }
-        if let Some(raw) = get_env("IQ_TPU_STAGE_MAX_FILES")
-            && let Ok(n) = raw.trim().parse::<usize>()
-            && n > 0
-        {
-            cfg.tpu.stage_max_files = n;
-        }
-        if let Some(raw) = get_env("IQ_TPU_STAGE_MAX_BYTES")
-            && let Some(bytes) = parse_size_bytes(&raw)
-            && bytes > 0
-        {
-            cfg.tpu.stage_max_bytes = bytes;
-        }
-        if let Some(tpu_mode) = get_env("IQ_TPU_MODE") {
-            let trimmed = tpu_mode.trim().to_ascii_lowercase();
-            match trimmed.as_str() {
-                "local-mock" => {
-                    let validators = get_env("IQ_TPU_MOCK_VALIDATORS")
-                        .and_then(|v| v.trim().parse::<usize>().ok())
-                        .filter(|&n| n > 0)
-                        .unwrap_or(2);
-                    cfg.tpu.mode = TpuMode::LocalMock { validators };
-                }
-                "mainnet" | "mainnet-dry-run" => {
-                    let rpc_url = get_env("IQ_TPU_RPC_URL")
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| DEFAULT_SOLANA_RPC.to_string());
-                    let confirm_mainnet_send = trimmed == "mainnet"
-                        && matches!(
-                            get_env("IQ_TPU_CONFIRM_MAINNET_SEND")
-                                .as_deref()
-                                .map(str::trim),
-                            Some("1" | "true" | "TRUE" | "yes")
-                        );
-                    let lookahead_slots = get_env("IQ_TPU_LOOKAHEAD_SLOTS")
-                        .and_then(|v| v.trim().parse::<u64>().ok())
-                        .filter(|&n| n >= 4)
-                        .unwrap_or(16);
-                    let prefer_forwards = matches!(
-                        get_env("IQ_TPU_PREFER_FORWARDS").as_deref().map(str::trim),
-                        Some("1" | "true" | "TRUE")
-                    );
-                    cfg.tpu.mode = TpuMode::Mainnet {
-                        rpc_url,
-                        confirm_mainnet_send,
-                        lookahead_slots,
-                        prefer_forwards,
-                    };
-                }
-                _ => {}
+        if let Some(token) = get_env("IQ_HANDOFF_TOKEN") {
+            let trimmed = token.trim();
+            if !trimmed.is_empty() {
+                cfg.handoff_token = Some(trimmed.to_string());
             }
         }
         if let Some(token) = get_env("ADMIN_TOKEN") {
@@ -508,6 +393,11 @@ impl GatewayConfig {
         if !solana_urls.is_empty() {
             cfg.solana_rpc_endpoints = solana_urls;
         }
+        cfg.tpu = TpuConfig::from_env_with(
+            &mut get_env,
+            cfg.solana_rpc_endpoints.first().map(String::as_str),
+            false,
+        );
         if let Some(backup) = get_env("SOLANA_BACKUP_RPC_URL")
             && !backup.trim().is_empty()
         {
@@ -621,9 +511,7 @@ impl GatewayConfig {
                 cfg.bt_upstream_gateway = Some(trimmed.to_string());
             }
         }
-        if let Some(v) = get_env("IQ_BT_PEER_ONLY")
-            && matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES")
-        {
+        if iq_sender::config::is_env_truthy(get_env("IQ_BT_PEER_ONLY").as_deref()) {
             cfg.bt_peer_only = true;
         }
         if let Some(v) = get_env("VERSION")
@@ -726,6 +614,13 @@ impl GatewayConfig {
                         .ok_or_else(|| "--tpu-rpc requires a URL".to_string())?;
                     tpu_rpc_override = Some(url.trim().to_string());
                 }
+                "--tpu-identity-keypair" => {
+                    let path = iter
+                        .next()
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or_else(|| "--tpu-identity-keypair requires a file path".to_string())?;
+                    self.tpu.identity_keypair_path = Some(PathBuf::from(path.trim()));
+                }
                 "--confirm-mainnet-send" => {
                     confirm_flag = true;
                 }
@@ -788,24 +683,4 @@ impl GatewayConfig {
 
 pub fn parse_media_mib(raw: &str) -> Option<u64> {
     raw.trim().parse::<u64>().ok()
-}
-
-pub fn parse_size_bytes(raw: &str) -> Option<u64> {
-    let trimmed = raw.trim().to_ascii_uppercase();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let (num_str, mult): (&str, u64) = if let Some(s) = trimmed.strip_suffix("GB") {
-        (s, 1024 * 1024 * 1024)
-    } else if let Some(s) = trimmed.strip_suffix("MB") {
-        (s, 1024 * 1024)
-    } else if let Some(s) = trimmed.strip_suffix("KB") {
-        (s, 1024)
-    } else if let Some(s) = trimmed.strip_suffix('B') {
-        (s, 1)
-    } else {
-        (trimmed.as_str(), 1)
-    };
-    let val = num_str.trim().parse::<u64>().ok()?;
-    val.checked_mul(mult)
 }

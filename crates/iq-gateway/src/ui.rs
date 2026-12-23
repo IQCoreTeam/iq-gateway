@@ -166,8 +166,9 @@ const HOME_HTML: &str = r#"<!doctype html>
 <div class="ep"><code>GET /site/{sig}/{path}</code><span class="desc">Manifest v1/v2 + PR #40 verified chunked streaming (HTTP 206/416) + _site.json policy</span></div>
 <div class="ep"><code>GET /media/{id}</code><span class="desc">Stream-to-disk media (base64/z85/base128), RFC 9530 digests, HTTP 206, passive HLS</span></div>
 <div class="ep"><code>GET /dedup/{sha256}</code><span class="desc">Per-network SHA-256 content dedup lookup (451-safe)</span></div>
-<div class="ep"><code>POST /tpu/blast</code><span class="desc">IQLabs-allowlisted Ed25519-verified in-process QUIC TPU blast + chunk staging</span></div>
+<div class="ep"><code>POST /tpu/blast</code><span class="desc">IQLabs-allowlisted Ed25519-verified in-process QUIC TPU blast + chunk staging (via iq-sender)</span></div>
 <div class="ep"><code>POST /tpu/rpc</code><span class="desc">Send-only JSON-RPC 2.0 sendTransaction + batch endpoint (1..=512, IQLabs-allowlisted)</span></div>
+<div class="ep"><code>POST /tpu/handoff</code><span class="desc">Verified (signature, rawTx) handoff from standalone iq-sender (0-RPC reject, 1 batched status check)</span></div>
 <div class="ep"><code>POST /v1/query</code><span class="desc">Structured SQLite query over indexed inscriptions (writers, tables, kinds, slot range)</span></div>
 <div class="ep"><code>GET /search?q=...</code><span class="desc">FTS5 full-text catalog search across rows and inscriptions</span></div>
 <div class="ep"><code>GET /table/{pda}/rows?kind=</code><span class="desc">Durable SQLite-indexed rows with optional kind filter + background head refresh</span></div>
@@ -834,9 +835,14 @@ pub fn build_openapi_spec(version: &str) -> Value {
             "Send-only JSON-RPC 2.0 sendTransaction and batch endpoint (up to 512 requests) routed through the IQLabs-allowlisted QUIC TPU pipeline",
         ),
         (
+            "/tpu/handoff",
+            "post",
+            "Verified (signature, rawTx) handoff for standalone iq-sender (works with TPU_BLAST_ENABLED=false): local Ed25519/IQ validation + single batched getSignatureStatuses confirmation before staging",
+        ),
+        (
             "/tpu/health",
             "get",
-            "In-process QUIC TPU relay health and stats",
+            "In-process QUIC TPU relay health, swQoS identity pubkey status, and stats",
         ),
         (
             "/table/{pda}/rows",

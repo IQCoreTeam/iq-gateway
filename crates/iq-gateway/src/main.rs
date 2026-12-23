@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use iq_gateway::bt_peer::{BtPeerBackend, BtPeerServer, EdgeUpstream};
 use iq_gateway::{AppState, GatewayConfig, build_router};
+use iq_sender::shutdown_signal;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -77,25 +78,4 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         tpu.shutdown();
     }
     Ok(())
-}
-
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut sig) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            sig.recv().await;
-        }
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        () = ctrl_c => {},
-        () = terminate => {},
-    }
 }

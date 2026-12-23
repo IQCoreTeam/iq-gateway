@@ -11,7 +11,25 @@ use rayon::prelude::*;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::config::{is_valid_solana_pubkey, is_valid_solana_signature};
+pub fn is_valid_solana_pubkey(s: &str) -> bool {
+    if !(32..=44).contains(&s.len()) {
+        return false;
+    }
+    match bs58::decode(s).into_vec() {
+        Ok(bytes) => bytes.len() == 32,
+        Err(_) => false,
+    }
+}
+
+pub fn is_valid_solana_signature(s: &str) -> bool {
+    if !(64..=96).contains(&s.len()) {
+        return false;
+    }
+    match bs58::decode(s).into_vec() {
+        Ok(bytes) => bytes.len() == 64,
+        Err(_) => false,
+    }
+}
 
 /// Official IQLabs Code-In on-chain program ID.
 pub const IQLABS_PROGRAM_ID_STR: &str = "9KLLchQVJpGkw4jPuUmnvqESdR7mtNCYr3qS4iQLabs";
@@ -397,10 +415,10 @@ impl TxAllowlistFilter {
         self.parse_tx_internal(raw, true)
     }
 
-    /// Extracts `post_chunk` from raw transaction bytes whose SHA-256 digest has ALREADY
-    /// matched a transaction validated by `validate_tx`. Crate-internal so external callers
-    /// can never bypass Ed25519 signature verification.
-    pub(crate) fn extract_post_chunk_from_verified_tx(
+    /// Extracts `post_chunk` from raw transaction bytes whose Ed25519 signature and SHA-256
+    /// digest have ALREADY been verified via `validate_tx`. Callers MUST verify the SHA-256
+    /// digest before invoking this fast path.
+    pub fn extract_post_chunk_from_verified_tx(
         &self,
         raw: &[u8],
     ) -> Result<PostChunkPayload, FilterRejection> {
@@ -433,6 +451,14 @@ impl TxAllowlistFilter {
         self.validate_legacy_or_reject_v0(raw, verify_signatures)
     }
 
+    pub fn validate_each(&self, txs: &[Bytes]) -> Vec<Result<ValidatedTx, FilterRejection>> {
+        if txs.len() < 16 {
+            txs.iter().map(|tx| self.validate_tx(tx)).collect()
+        } else {
+            txs.par_iter().map(|tx| self.validate_tx(tx)).collect()
+        }
+    }
+
     pub fn validate_batch(
         &self,
         txs: &[Bytes],
@@ -448,8 +474,7 @@ impl TxAllowlistFilter {
             return Ok(validated);
         }
 
-        let results: Vec<Result<ValidatedTx, FilterRejection>> =
-            txs.par_iter().map(|tx| self.validate_tx(tx)).collect();
+        let results = self.validate_each(txs);
         let mut validated = Vec::with_capacity(results.len());
         for (idx, res) in results.into_iter().enumerate() {
             match res {
@@ -1072,6 +1097,10 @@ impl ChunkStageStore {
             write_seq: AtomicU64::new(1),
             tracker: Mutex::new(tracker),
         })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
 
     pub fn tracked_counts(&self) -> (usize, u64) {

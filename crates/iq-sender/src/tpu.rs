@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -31,11 +33,20 @@ use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tokio::sync::{Mutex, Notify, Semaphore, watch};
 
 use crate::config::{TpuConfig, TpuMode};
-use crate::metrics::GatewayMetrics;
+use crate::sink::{StageSink, StageSinkHealth, StageableChunk};
 use crate::tx_filter::{
-    ChunkStageStore, FilterRejectReason, FilterRejection, MAX_TX_V1_SIZE, PostChunkPayload,
-    RecentSigDedup, TxAllowlistFilter, ValidatedTx,
+    FilterRejectReason, FilterRejection, MAX_TX_V1_SIZE, RecentSigDedup, TxAllowlistFilter,
+    ValidatedTx,
 };
+
+#[derive(Debug, Default)]
+pub struct TpuMetrics {
+    pub batches_total: AtomicU64,
+    pub txs_blasted_total: AtomicU64,
+    pub txs_rejected_total: AtomicU64,
+    pub txs_deduped_total: AtomicU64,
+    pub txs_staged_total: AtomicU64,
+}
 
 const JSONRPC_ERR_PARSE: i64 = -32700;
 const JSONRPC_ERR_INVALID_REQUEST: i64 = -32600;
@@ -89,15 +100,25 @@ fn solana_crypto_provider() -> Arc<CryptoProvider> {
     Arc::new(provider)
 }
 
+const MAX_KEYPAIR_FILE_BYTES: u64 = 4096;
+
 #[derive(Clone)]
-struct QuicIdentity {
+pub struct QuicIdentity {
     cert_der: Vec<u8>,
     pkcs8_der: Vec<u8>,
+    pubkey_bs58: String,
+}
+
+impl fmt::Debug for QuicIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QuicIdentity")
+            .field("pubkey_bs58", &self.pubkey_bs58)
+            .finish_non_exhaustive()
+    }
 }
 
 impl QuicIdentity {
-    fn generate_random() -> Self {
-        let signing_key = SigningKey::generate(&mut OsRng);
+    fn from_signing_key(signing_key: &SigningKey) -> Self {
         let secret = signing_key.to_bytes();
         let pubkey = signing_key.verifying_key().to_bytes();
 
@@ -114,10 +135,78 @@ impl QuicIdentity {
         Self {
             cert_der,
             pkcs8_der,
+            pubkey_bs58: bs58::encode(pubkey).into_string(),
         }
     }
 
-    fn build_client_crypto(&self) -> Result<QuicClientConfig, String> {
+    pub fn generate_random() -> Self {
+        let signing_key = SigningKey::generate(&mut OsRng);
+        Self::from_signing_key(&signing_key)
+    }
+
+    /// Builds a Solana QUIC Ed25519 client identity from standard 64-byte Solana keypair bytes
+    /// (`[0..32]` Ed25519 seed, `[32..64]` public key), rejecting mismatched public keys.
+    pub fn from_solana_keypair_bytes(bytes: &[u8; 64]) -> Result<Self, String> {
+        let seed: [u8; 32] = bytes[..32]
+            .try_into()
+            .map_err(|_| "invalid Solana keypair seed slice".to_string())?;
+        let expected_pubkey: [u8; 32] = bytes[32..64]
+            .try_into()
+            .map_err(|_| "invalid Solana keypair public key slice".to_string())?;
+        let signing_key = SigningKey::from_bytes(&seed);
+        let derived_pubkey = signing_key.verifying_key().to_bytes();
+        if derived_pubkey != expected_pubkey {
+            return Err(
+                "Solana keypair public key bytes [32..64] do not match derived Ed25519 public key"
+                    .to_string(),
+            );
+        }
+        Ok(Self::from_signing_key(&signing_key))
+    }
+
+    /// Loads a standard `solana-keygen` 64-byte JSON integer array keypair file for staked swQoS.
+    pub fn from_solana_keypair_file(path: &Path) -> Result<Self, String> {
+        let meta = fs::metadata(path)
+            .map_err(|e| format!("read TPU identity keypair metadata {}: {e}", path.display()))?;
+        if !meta.is_file() {
+            return Err(format!(
+                "TPU identity keypair path {} is not a regular file",
+                path.display()
+            ));
+        }
+        if meta.len() > MAX_KEYPAIR_FILE_BYTES {
+            return Err(format!(
+                "TPU identity keypair file {} exceeds {MAX_KEYPAIR_FILE_BYTES} bytes",
+                path.display()
+            ));
+        }
+        let raw = fs::read_to_string(path)
+            .map_err(|e| format!("read TPU identity keypair file {}: {e}", path.display()))?;
+        let parsed: Vec<u8> = serde_json::from_str(raw.trim()).map_err(|_| {
+            format!(
+                "invalid JSON in TPU identity keypair file {} (expected 64-byte integer array)",
+                path.display()
+            )
+        })?;
+        let keypair_bytes: [u8; 64] = parsed.try_into().map_err(|v: Vec<u8>| {
+            format!(
+                "invalid Solana keypair length in {}: expected 64 bytes, got {}",
+                path.display(),
+                v.len()
+            )
+        })?;
+        Self::from_solana_keypair_bytes(&keypair_bytes)
+    }
+
+    pub fn pubkey_bs58(&self) -> &str {
+        &self.pubkey_bs58
+    }
+
+    pub fn cert_der(&self) -> &[u8] {
+        &self.cert_der
+    }
+
+    pub fn build_client_crypto(&self) -> Result<QuicClientConfig, String> {
         let provider = solana_crypto_provider();
         let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])
@@ -287,7 +376,12 @@ struct TpuQuicPool {
 }
 
 impl TpuQuicPool {
-    fn new(num_endpoints: usize, bind_ip: IpAddr, local_mode: bool) -> Result<Arc<Self>, String> {
+    fn new(
+        num_endpoints: usize,
+        bind_ip: IpAddr,
+        local_mode: bool,
+        staked_identity: Option<&QuicIdentity>,
+    ) -> Result<Arc<Self>, String> {
         let count = num_endpoints.max(1);
         let mut transport = TransportConfig::default();
         transport.datagram_receive_buffer_size(None);
@@ -310,8 +404,10 @@ impl TpuQuicPool {
 
         let mut endpoints = Vec::with_capacity(count);
         for _ in 0..count {
-            let identity = QuicIdentity::generate_random();
-            let crypto = identity.build_client_crypto()?;
+            let crypto = match staked_identity {
+                Some(identity) => identity.build_client_crypto()?,
+                None => QuicIdentity::generate_random().build_client_crypto()?,
+            };
             let mut client_cfg = ClientConfig::new(Arc::new(crypto));
             client_cfg.transport_config(Arc::clone(&transport));
 
@@ -918,14 +1014,15 @@ struct AcceptedRpcTx {
 
 /// In-process native TPU QUIC relay mounted directly on Axum (`/tpu/blast`, `/tpu/rpc`, `/tpu/health`)
 /// with zero sidecar hop, strict IQLabs Ed25519 filtering, bounded dedup/concurrency,
-/// and optional atomic chunk staging shared with Verified Staged Ingest.
+/// optional staked swQoS client identity, and pluggable `StageSink` (local disk staging or remote handoff).
 pub struct TpuRelay {
     backend: RelayBackend,
     pool: Arc<TpuQuicPool>,
     filter: TxAllowlistFilter,
     dedup: RecentSigDedup,
-    stage_store: Option<Arc<ChunkStageStore>>,
-    metrics: Arc<GatewayMetrics>,
+    stage_sink: Option<Arc<dyn StageSink>>,
+    metrics: Arc<TpuMetrics>,
+    quic_identity_pubkey: Option<String>,
     fanout: usize,
     max_batch: usize,
     max_body_bytes: usize,
@@ -939,22 +1036,29 @@ pub struct TpuRelay {
 impl TpuRelay {
     pub async fn start(
         cfg: &TpuConfig,
-        stage_dir: Option<PathBuf>,
-        metrics: Arc<GatewayMetrics>,
+        stage_sink: Option<Arc<dyn StageSink>>,
+        metrics: Arc<TpuMetrics>,
     ) -> Result<Option<Arc<Self>>, String> {
         if matches!(cfg.mode, TpuMode::Disabled) {
             return Ok(None);
         }
 
-        let filter = TxAllowlistFilter::default_iqlabs();
-        let stage_store = match stage_dir {
-            Some(dir) => Some(Arc::new(
-                ChunkStageStore::open(dir, cfg.stage_max_files, cfg.stage_max_bytes)
-                    .map_err(|e| format!("open stage dir: {e}"))?,
-            )),
+        let staked_identity = match cfg.identity_keypair_path.as_deref() {
+            Some(path) => {
+                let id = QuicIdentity::from_solana_keypair_file(path)?;
+                tracing::info!(
+                    "loaded TPU QUIC swQoS identity keypair (pubkey={})",
+                    id.pubkey_bs58()
+                );
+                Some(id)
+            }
             None => None,
         };
+        let quic_identity_pubkey = staked_identity
+            .as_ref()
+            .map(|id| id.pubkey_bs58().to_string());
 
+        let filter = TxAllowlistFilter::default_iqlabs();
         let endpoints = cfg.endpoints.max(1);
         let fanout = cfg.fanout.max(1);
         let concurrency = cfg.concurrency.max(1);
@@ -970,7 +1074,12 @@ impl TpuRelay {
                     validators.push(MockTpuValidator::start(filter.clone())?);
                 }
                 let addrs: Vec<SocketAddr> = validators.iter().map(|v| v.addr).collect();
-                let pool = TpuQuicPool::new(endpoints, IpAddr::V4(Ipv4Addr::LOCALHOST), true)?;
+                let pool = TpuQuicPool::new(
+                    endpoints,
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    true,
+                    staked_identity.as_ref(),
+                )?;
                 let warmed = pool.prewarm_peers(&addrs).await;
                 if warmed == 0 {
                     return Err("failed to pre-warm local mock QUIC leaders".to_string());
@@ -983,7 +1092,12 @@ impl TpuRelay {
                 lookahead_slots,
                 prefer_forwards,
             } => {
-                let pool = TpuQuicPool::new(endpoints, IpAddr::V4(Ipv4Addr::UNSPECIFIED), false)?;
+                let pool = TpuQuicPool::new(
+                    endpoints,
+                    IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                    false,
+                    staked_identity.as_ref(),
+                )?;
                 let topology = Arc::new(ArcSwap::from_pointee(TopologySnapshot::default()));
 
                 let http = reqwest::Client::builder()
@@ -1062,8 +1176,9 @@ impl TpuRelay {
                 cfg.dedup_max_entries,
                 Duration::from_secs(cfg.dedup_ttl_secs),
             ),
-            stage_store,
+            stage_sink,
             metrics,
+            quic_identity_pubkey,
             fanout,
             max_batch: cfg.max_batch.max(1),
             max_body_bytes: cfg.max_body_bytes.max(1024),
@@ -1112,10 +1227,10 @@ impl TpuRelay {
     }
 
     pub fn health(&self) -> Value {
-        let (staged_files, staged_bytes) = self
-            .stage_store
+        let sink_health = self
+            .stage_sink
             .as_ref()
-            .map_or((0, 0), |s| s.tracked_counts());
+            .map_or_else(StageSinkHealth::default, |s| s.health());
         let (mock_valid, mock_invalid) = self.total_mock_received();
         let transport = if cfg!(target_os = "macos") {
             "quinn-udp-fast-apple-datapath-sendmsg_x"
@@ -1130,17 +1245,24 @@ impl TpuRelay {
             "transport": transport,
             "json_rpc_batch": true,
             "rpc_endpoint": "/tpu/rpc",
+            "swqos_identity_configured": self.quic_identity_pubkey.is_some(),
+            "quic_identity_pubkey": self.quic_identity_pubkey,
             "allowlist": self.filter.allowlist_strings(),
             "leaders_warmed": self.leaders_warmed(),
-            "total_batches": self.metrics.tpu_batches_total.load(Ordering::Relaxed),
-            "total_txs_blasted": self.metrics.tpu_txs_blasted_total.load(Ordering::Relaxed),
-            "total_txs_rejected": self.metrics.tpu_txs_rejected_total.load(Ordering::Relaxed),
-            "total_txs_deduped": self.metrics.tpu_txs_deduped_total.load(Ordering::Relaxed),
-            "total_txs_staged": self.metrics.tpu_txs_staged_total.load(Ordering::Relaxed),
+            "total_batches": self.metrics.batches_total.load(Ordering::Relaxed),
+            "total_txs_blasted": self.metrics.txs_blasted_total.load(Ordering::Relaxed),
+            "total_txs_rejected": self.metrics.txs_rejected_total.load(Ordering::Relaxed),
+            "total_txs_deduped": self.metrics.txs_deduped_total.load(Ordering::Relaxed),
+            "total_txs_staged": self.metrics.txs_staged_total.load(Ordering::Relaxed),
             "total_stage_quota_drops": self.total_stage_quota_drops.load(Ordering::Relaxed),
-            "stage_enabled": self.stage_store.is_some(),
-            "staged_files": staged_files,
-            "staged_bytes": staged_bytes,
+            "stage_enabled": sink_health.stage_enabled,
+            "staged_files": sink_health.staged_files,
+            "staged_bytes": sink_health.staged_bytes,
+            "handoff_enabled": sink_health.handoff_enabled,
+            "handoff_enqueued": sink_health.handoff_enqueued,
+            "handoff_sent": sink_health.handoff_sent,
+            "handoff_dropped": sink_health.handoff_dropped,
+            "handoff_errors": sink_health.handoff_errors,
             "total_mock_received": mock_valid,
             "total_mock_invalid": mock_invalid,
             "last_dispatch_tps": f64::from_bits(self.last_dispatch_tps_bits.load(Ordering::Relaxed)),
@@ -1176,7 +1298,7 @@ impl TpuRelay {
             Ok(txs) => txs,
             Err(err) => {
                 self.metrics
-                    .tpu_txs_rejected_total
+                    .txs_rejected_total
                     .fetch_add(1, Ordering::Relaxed);
                 return err;
             }
@@ -1187,7 +1309,7 @@ impl TpuRelay {
             Ok(v) => v,
             Err((rejected_index, rejection)) => {
                 self.metrics
-                    .tpu_txs_rejected_total
+                    .txs_rejected_total
                     .fetch_add(u64::try_from(txs.len()).unwrap_or(0), Ordering::Relaxed);
                 let status = StatusCode::from_u16(rejection.reason.http_status_code())
                     .unwrap_or(StatusCode::FORBIDDEN);
@@ -1206,9 +1328,7 @@ impl TpuRelay {
 
         // Strict safety gate: mainnet-dry-run validates everything and sends ZERO datagrams / stages ZERO files.
         if self.is_mainnet_dry_run() {
-            self.metrics
-                .tpu_batches_total
-                .fetch_add(1, Ordering::Relaxed);
+            self.metrics.batches_total.fetch_add(1, Ordering::Relaxed);
             return blast_empty(self.backend.mode_name(), 0);
         }
 
@@ -1236,14 +1356,12 @@ impl TpuRelay {
         }
         if txs_deduped > 0 {
             self.metrics
-                .tpu_txs_deduped_total
+                .txs_deduped_total
                 .fetch_add(u64::try_from(txs_deduped).unwrap_or(0), Ordering::Relaxed);
         }
 
         if to_dispatch.is_empty() {
-            self.metrics
-                .tpu_batches_total
-                .fetch_add(1, Ordering::Relaxed);
+            self.metrics.batches_total.fetch_add(1, Ordering::Relaxed);
             return blast_empty(self.backend.mode_name(), txs_deduped);
         }
 
@@ -1410,7 +1528,7 @@ impl TpuRelay {
 
         if rejected_count > 0 {
             self.metrics
-                .tpu_txs_rejected_total
+                .txs_rejected_total
                 .fetch_add(rejected_count, Ordering::Relaxed);
         }
 
@@ -1420,9 +1538,7 @@ impl TpuRelay {
 
         // Strict safety gate: mainnet-dry-run validates everything and sends ZERO datagrams / stages ZERO files.
         if self.is_mainnet_dry_run() {
-            self.metrics
-                .tpu_batches_total
-                .fetch_add(1, Ordering::Relaxed);
+            self.metrics.batches_total.fetch_add(1, Ordering::Relaxed);
             for item in accepted {
                 if let Some(slot) = responses.get_mut(item.slot_index) {
                     *slot = Some(jsonrpc_result(item.id, item.meta.tx_sig_bs58));
@@ -1464,14 +1580,12 @@ impl TpuRelay {
         }
         if txs_deduped > 0 {
             self.metrics
-                .tpu_txs_deduped_total
+                .txs_deduped_total
                 .fetch_add(u64::try_from(txs_deduped).unwrap_or(0), Ordering::Relaxed);
         }
 
         if to_dispatch.is_empty() {
-            self.metrics
-                .tpu_batches_total
-                .fetch_add(1, Ordering::Relaxed);
+            self.metrics.batches_total.fetch_add(1, Ordering::Relaxed);
             return (StatusCode::OK, finalize_rpc_responses(is_batch, responses));
         }
 
@@ -1527,9 +1641,7 @@ impl TpuRelay {
         to_dispatch: Vec<(Bytes, ValidatedTx)>,
         mainnet_targets: Option<Vec<SocketAddr>>,
     ) -> DispatchOutcome {
-        let txs_staged = self.stage_post_chunks(&to_dispatch).await;
-        let txs: Vec<Bytes> = to_dispatch.into_iter().map(|(raw, _)| raw).collect();
-        let txs_count = txs.len();
+        let txs_count = to_dispatch.len();
         let mut per_tx_ok = vec![false; txs_count];
 
         match &self.backend {
@@ -1549,7 +1661,7 @@ impl TpuRelay {
 
                 let t0 = Instant::now();
                 let mut handles = Vec::with_capacity(txs_count * effective_fanout);
-                for (tx_idx, tx) in txs.into_iter().enumerate() {
+                for (tx_idx, (tx, _)) in to_dispatch.iter().enumerate() {
                     for f in 0..effective_fanout {
                         let v_idx = (tx_idx + f) % addrs.len();
                         let peer = addrs[v_idx];
@@ -1607,6 +1719,7 @@ impl TpuRelay {
                     })
                     .sum();
 
+                let txs_staged = self.stage_post_chunks(&to_dispatch, &per_tx_ok).await;
                 self.record_blast_stats(txs_count, dispatch_tps);
                 DispatchOutcome {
                     txs_blasted: txs_count,
@@ -1626,7 +1739,7 @@ impl TpuRelay {
                 let targets = mainnet_targets.unwrap_or_default();
                 let t0 = Instant::now();
                 let mut handles = Vec::with_capacity(txs_count * targets.len());
-                for (tx_idx, tx) in txs.into_iter().enumerate() {
+                for (tx_idx, (tx, _)) in to_dispatch.iter().enumerate() {
                     for &peer in &targets {
                         let Ok(permit) = Arc::clone(&self.stream_sem).acquire_owned().await else {
                             continue;
@@ -1657,6 +1770,7 @@ impl TpuRelay {
                 let elapsed = t0.elapsed();
                 let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
                 let dispatch_tps = (txs_count as f64) / elapsed.as_secs_f64().max(1e-9);
+                let txs_staged = self.stage_post_chunks(&to_dispatch, &per_tx_ok).await;
                 self.record_blast_stats(txs_count, dispatch_tps);
                 DispatchOutcome {
                     txs_blasted: txs_count,
@@ -1685,57 +1799,57 @@ impl TpuRelay {
         }
     }
 
-    async fn stage_post_chunks(&self, to_dispatch: &[(Bytes, ValidatedTx)]) -> usize {
-        let Some(store) = self.stage_store.as_ref().map(Arc::clone) else {
+    async fn stage_post_chunks(
+        &self,
+        to_dispatch: &[(Bytes, ValidatedTx)],
+        per_tx_ok: &[bool],
+    ) -> usize {
+        let Some(sink) = self.stage_sink.as_ref().map(Arc::clone) else {
             return 0;
         };
-        let stage_items: Vec<(PostChunkPayload, Bytes)> = to_dispatch
+        let stage_items: Vec<StageableChunk> = to_dispatch
             .iter()
-            .filter_map(|(raw, meta)| meta.post_chunk.as_ref().map(|pc| (pc.clone(), raw.clone())))
+            .zip(per_tx_ok.iter().copied())
+            .filter_map(|((raw, meta), ok)| {
+                if !ok {
+                    return None;
+                }
+                let post_chunk = meta.post_chunk.clone()?;
+                Some(StageableChunk {
+                    signature: meta.tx_sig_bs58.clone(),
+                    raw_tx: raw.clone(),
+                    post_chunk,
+                })
+            })
             .collect();
         if stage_items.is_empty() {
             return 0;
         }
 
-        let (staged, quota_drops) = tokio::task::spawn_blocking(move || {
-            let mut staged = 0usize;
-            let mut quota_drops = 0u64;
-            for (pc, raw) in &stage_items {
-                match store.stage_tx(pc, raw) {
-                    Ok(true) => staged += 1,
-                    Ok(false) => quota_drops += 1,
-                    Err(e) => {
-                        tracing::warn!(
-                            "failed staging chunk {}/{}: {e}",
-                            pc.session_pda_bs58,
-                            pc.index
-                        );
-                    }
-                }
-            }
-            (staged, quota_drops)
-        })
-        .await
-        .unwrap_or((0, 0));
+        let stats = if sink.is_blocking() {
+            tokio::task::spawn_blocking(move || sink.on_verified_batch(&stage_items))
+                .await
+                .unwrap_or_default()
+        } else {
+            sink.on_verified_batch(&stage_items)
+        };
 
-        if staged > 0 {
+        if stats.staged > 0 {
             self.metrics
-                .tpu_txs_staged_total
-                .fetch_add(u64::try_from(staged).unwrap_or(0), Ordering::Relaxed);
+                .txs_staged_total
+                .fetch_add(u64::try_from(stats.staged).unwrap_or(0), Ordering::Relaxed);
         }
-        if quota_drops > 0 {
+        if stats.quota_drops > 0 {
             self.total_stage_quota_drops
-                .fetch_add(quota_drops, Ordering::Relaxed);
+                .fetch_add(stats.quota_drops, Ordering::Relaxed);
         }
-        staged
+        stats.staged
     }
 
     fn record_blast_stats(&self, txs_count: usize, dispatch_tps: f64) {
+        self.metrics.batches_total.fetch_add(1, Ordering::Relaxed);
         self.metrics
-            .tpu_batches_total
-            .fetch_add(1, Ordering::Relaxed);
-        self.metrics
-            .tpu_txs_blasted_total
+            .txs_blasted_total
             .fetch_add(u64::try_from(txs_count).unwrap_or(0), Ordering::Relaxed);
         self.last_dispatch_tps_bits
             .store(dispatch_tps.to_bits(), Ordering::Relaxed);
@@ -1743,6 +1857,9 @@ impl TpuRelay {
 
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
+        if let Some(ref sink) = self.stage_sink {
+            sink.shutdown();
+        }
         self.pool.close_all();
         if let RelayBackend::LocalMock { validators, .. } = &self.backend {
             for v in validators {

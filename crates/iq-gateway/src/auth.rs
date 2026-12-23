@@ -40,3 +40,25 @@ pub fn authenticate_admin_header(
         None
     }
 }
+
+/// Constant-time verification for `IQ_HANDOFF_TOKEN` on `POST /tpu/handoff`.
+/// Fails closed unless `Authorization: Bearer <token>` or `x-iq-handoff-token: <token>`
+/// matches the configured non-empty secret.
+pub fn authenticate_handoff_header(expected: &str, headers: &HeaderMap) -> bool {
+    if let Some(presented) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        && constant_time_token_eq(expected, presented)
+    {
+        return true;
+    }
+    if let Some(presented) = headers
+        .get("x-iq-handoff-token")
+        .and_then(|v| v.to_str().ok())
+        && constant_time_token_eq(expected, presented)
+    {
+        return true;
+    }
+    false
+}

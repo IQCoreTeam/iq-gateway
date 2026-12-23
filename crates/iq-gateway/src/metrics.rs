@@ -6,6 +6,7 @@ use axum::extract::{Request, State};
 use axum::http::HeaderValue;
 use axum::middleware::Next;
 use axum::response::Response;
+use iq_sender::TpuMetrics;
 
 #[derive(Debug, Default)]
 pub struct GatewayMetrics {
@@ -32,11 +33,7 @@ pub struct GatewayMetrics {
     pub prewarm_scheduled_total: AtomicU64,
     pub prewarm_completed_total: AtomicU64,
     pub prewarm_dropped_total: AtomicU64,
-    pub tpu_batches_total: AtomicU64,
-    pub tpu_txs_blasted_total: AtomicU64,
-    pub tpu_txs_rejected_total: AtomicU64,
-    pub tpu_txs_deduped_total: AtomicU64,
-    pub tpu_txs_staged_total: AtomicU64,
+    pub tpu: Arc<TpuMetrics>,
 }
 
 impl GatewayMetrics {
@@ -245,31 +242,31 @@ impl GatewayMetrics {
             &mut out,
             "iq_gateway_tpu_batches_total",
             "Total in-process TPU QUIC batches processed.",
-            self.tpu_batches_total.load(Ordering::Relaxed),
+            self.tpu.batches_total.load(Ordering::Relaxed),
         );
         push_counter(
             &mut out,
             "iq_gateway_tpu_txs_blasted_total",
             "Total IQLabs transactions dispatched over in-process TPU QUIC.",
-            self.tpu_txs_blasted_total.load(Ordering::Relaxed),
+            self.tpu.txs_blasted_total.load(Ordering::Relaxed),
         );
         push_counter(
             &mut out,
             "iq_gateway_tpu_txs_rejected_total",
             "Total transactions rejected by the in-process IQLabs allowlist/Ed25519 filter.",
-            self.tpu_txs_rejected_total.load(Ordering::Relaxed),
+            self.tpu.txs_rejected_total.load(Ordering::Relaxed),
         );
         push_counter(
             &mut out,
             "iq_gateway_tpu_txs_deduped_total",
             "Total duplicate transactions suppressed by RecentSigDedup.",
-            self.tpu_txs_deduped_total.load(Ordering::Relaxed),
+            self.tpu.txs_deduped_total.load(Ordering::Relaxed),
         );
         push_counter(
             &mut out,
             "iq_gateway_tpu_txs_staged_total",
             "Total verified post_chunk raw transactions staged atomically to disk.",
-            self.tpu_txs_staged_total.load(Ordering::Relaxed),
+            self.tpu.txs_staged_total.load(Ordering::Relaxed),
         );
         out
     }

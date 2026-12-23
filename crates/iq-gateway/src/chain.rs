@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::http::StatusCode;
@@ -421,6 +421,7 @@ pub struct ChainClient {
     solana_rr: AtomicUsize,
     metrics: Arc<GatewayMetrics>,
     verified: Arc<VerifiedControllers>,
+    effective_stage_dir: OnceLock<PathBuf>,
     staged_stats: StagedIngestCounters,
     blockzilla: Option<BlockzillaGetBlockClient>,
     hedge_wins_backup: AtomicU64,
@@ -443,6 +444,10 @@ impl ChainClient {
             )?),
             None => None,
         };
+        let effective_stage_dir = OnceLock::new();
+        if let Some(ref dir) = config.staged_chunk_dir {
+            let _ = effective_stage_dir.set(dir.clone());
+        }
         Ok(Self {
             http,
             config,
@@ -450,10 +455,42 @@ impl ChainClient {
             solana_rr: AtomicUsize::new(0),
             metrics,
             verified,
+            effective_stage_dir,
             staged_stats: StagedIngestCounters::default(),
             blockzilla,
             hedge_wins_backup: AtomicU64::new(0),
         })
+    }
+
+    pub fn enable_stage_dir(&self, dir: PathBuf) {
+        let _ = self.effective_stage_dir.set(dir);
+    }
+
+    /// Issues ONE batched `getSignatureStatuses` RPC call (`searchTransactionHistory: true`)
+    /// and returns which signatures are confirmed or finalized with `err == null`.
+    pub async fn check_confirmed_signatures(
+        &self,
+        signatures: &[String],
+    ) -> Result<Vec<bool>, String> {
+        if signatures.is_empty() {
+            return Ok(Vec::new());
+        }
+        let res = self
+            .solana_rpc(
+                "getSignatureStatuses",
+                json!([signatures, { "searchTransactionHistory": true }]),
+            )
+            .await?;
+        let statuses = res
+            .get("value")
+            .and_then(Value::as_array)
+            .or_else(|| res.as_array())
+            .ok_or_else(|| "getSignatureStatuses returned unexpected payload".to_string())?;
+        Ok(signatures
+            .iter()
+            .enumerate()
+            .map(|(idx, _)| statuses.get(idx).is_some_and(is_confirmed_rpc_status))
+            .collect())
     }
 
     pub fn blockzilla_getblock_health(&self) -> Value {
@@ -483,7 +520,7 @@ impl ChainClient {
 
     pub fn staged_ingest_snapshot(&self) -> StagedIngestSnapshot {
         StagedIngestSnapshot {
-            enabled: self.config.staged_chunk_dir.is_some(),
+            enabled: self.effective_stage_dir.get().is_some(),
             attempts: self.staged_stats.attempts.load(Ordering::Relaxed),
             verified: self.staged_stats.verified.load(Ordering::Relaxed),
             fallbacks: self.staged_stats.fallbacks.load(Ordering::Relaxed),
@@ -2913,7 +2950,7 @@ impl ChainClient {
         patches: Option<&HashMap<usize, String>>,
         expected_total_chunks: Option<usize>,
     ) -> Option<VerifiedStagedSession> {
-        let stage_dir = self.config.staged_chunk_dir.as_deref()?;
+        let stage_dir = self.effective_stage_dir.get()?.as_path();
         self.staged_stats.attempts.fetch_add(1, Ordering::Relaxed);
 
         let src_tx = match self
@@ -3082,17 +3119,11 @@ impl ChainClient {
                 .cloned()
                 .collect();
             for batch in unconfirmed_sigs.chunks(STATUS_BATCH_SIZE) {
-                let mut status_res = None;
+                let mut confirmed_flags = None;
                 for attempt in 0..4usize {
-                    match self
-                        .solana_rpc(
-                            "getSignatureStatuses",
-                            json!([batch, { "searchTransactionHistory": true }]),
-                        )
-                        .await
-                    {
-                        Ok(val) => {
-                            status_res = Some(val);
+                    match self.check_confirmed_signatures(batch).await {
+                        Ok(flags) => {
+                            confirmed_flags = Some(flags);
                             break;
                         }
                         Err(_) if attempt + 1 < 4 => {
@@ -3102,7 +3133,7 @@ impl ChainClient {
                         Err(_) => break,
                     }
                 }
-                let Some(res) = status_res else {
+                let Some(flags) = confirmed_flags else {
                     eprintln!(
                         "[stagedIngest] getSignatureStatuses failed after retries at batch {status_batches} (remaining_staged={})",
                         remaining_staged.len()
@@ -3113,15 +3144,8 @@ impl ChainClient {
                 self.staged_stats
                     .total_status_batches
                     .fetch_add(1, Ordering::Relaxed);
-                let statuses = res
-                    .get("value")
-                    .and_then(Value::as_array)
-                    .or_else(|| res.as_array());
-                let Some(statuses) = statuses else {
-                    break;
-                };
-                for (sig, status) in batch.iter().zip(statuses.iter()) {
-                    if is_confirmed_rpc_status(status) {
+                for (sig, confirmed) in batch.iter().zip(flags) {
+                    if confirmed {
                         if landed_sigs.insert(sig.clone()) {
                             landed_sigs_order.push(sig.clone());
                         }

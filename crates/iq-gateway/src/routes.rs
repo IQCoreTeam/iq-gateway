@@ -1,6 +1,6 @@
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
@@ -10,11 +10,22 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use bytes::Bytes;
 use futures_util::{StreamExt, stream};
+use iq_sender::http::{handle_tpu_blast, handle_tpu_health, handle_tpu_rpc, read_bounded_body};
+use iq_sender::sink::{
+    HANDOFF_MAX_BATCH, HANDOFF_MAX_BODY_BYTES, HandoffBatchPayload, HandoffResponsePayload,
+    StageSink, StageableChunk,
+};
+use iq_sender::tpu::TpuRelay;
+use iq_sender::tx_filter::{ChunkStageStore, TxAllowlistFilter, ValidatedTx};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 
-use crate::auth::authenticate_admin_header;
+use crate::auth::{authenticate_admin_header, authenticate_handoff_header};
 use crate::blockzilla::{BackfillRequest, BlockzillaBackfillManager};
 use crate::cache::{
     CacheEntryType, CacheError, CacheStore, MediaDiskRecord, ReadOutcome, RefIndexRecord,
@@ -46,12 +57,13 @@ use crate::site_chunked::{
 };
 use crate::sse::SseHub;
 use crate::torrent::{BtPublicAddrResolver, BtRegistry, TorrentMeta};
-use crate::tpu::TpuRelay;
 use crate::ui;
 use crate::verified::{
     SiteRequestDecisionInput, VerifiedControllers, VerifiedHostClass, VerifiedPathClass,
     VerifiedRangeOutcome, cache_control_value, csp_header_value,
 };
+
+const HANDOFF_MAX_INFLIGHT: usize = 16;
 
 pub struct AppState {
     pub config: GatewayConfig,
@@ -70,6 +82,9 @@ pub struct AppState {
     pub evm_backfill_abort_at: std::sync::Mutex<HashMap<String, Instant>>,
     pub prewarm: Arc<MediaPrewarmQueue>,
     pub sse: Arc<SseHub>,
+    pub stage_store: OnceLock<Arc<ChunkStageStore>>,
+    stage_store_init_lock: tokio::sync::Mutex<()>,
+    pub handoff_sem: Arc<Semaphore>,
     pub tpu: Option<Arc<TpuRelay>>,
     pub verified_objects: Arc<VerifiedObjectDiskCache>,
     pub blockzilla_backfill: Arc<BlockzillaBackfillManager>,
@@ -110,13 +125,22 @@ impl AppState {
             config.sse_max_global,
             Arc::clone(&metrics),
         ));
-        let tpu = TpuRelay::start(
-            &config.tpu,
-            config.staged_chunk_dir.clone(),
-            Arc::clone(&metrics),
-        )
-        .await
-        .map_err(std::io::Error::other)?;
+        let stage_store = OnceLock::new();
+        let tpu_sink: Option<Arc<dyn StageSink>> = match config.staged_chunk_dir.clone() {
+            Some(dir) => {
+                let store = Arc::new(ChunkStageStore::open(
+                    dir,
+                    config.tpu.stage_max_files,
+                    config.tpu.stage_max_bytes,
+                )?);
+                let _ = stage_store.set(Arc::clone(&store));
+                Some(store as Arc<dyn StageSink>)
+            }
+            None => None,
+        };
+        let tpu = TpuRelay::start(&config.tpu, tpu_sink, Arc::clone(&metrics.tpu))
+            .await
+            .map_err(std::io::Error::other)?;
         let verified_objects = Arc::new(
             VerifiedObjectDiskCache::new(
                 verified_objects_dir(&config.cache_dir),
@@ -150,12 +174,43 @@ impl AppState {
             evm_backfill_abort_at: std::sync::Mutex::new(HashMap::new()),
             prewarm,
             sse,
+            stage_store,
+            stage_store_init_lock: tokio::sync::Mutex::new(()),
+            handoff_sem: Arc::new(Semaphore::new(HANDOFF_MAX_INFLIGHT)),
             tpu,
             verified_objects,
             blockzilla_backfill,
             bt_registry,
             bt_public_addr_resolver,
         }))
+    }
+
+    pub async fn get_or_open_stage_store(&self) -> Result<Arc<ChunkStageStore>, String> {
+        if let Some(store) = self.stage_store.get() {
+            return Ok(Arc::clone(store));
+        }
+        let _guard = self.stage_store_init_lock.lock().await;
+        if let Some(store) = self.stage_store.get() {
+            return Ok(Arc::clone(store));
+        }
+        let dir = self
+            .config
+            .staged_chunk_dir
+            .clone()
+            .unwrap_or_else(|| self.config.cache_dir.join("staged"));
+        let max_files = self.config.tpu.stage_max_files;
+        let max_bytes = self.config.tpu.stage_max_bytes;
+        let dir_bg = dir.clone();
+        let store = tokio::task::spawn_blocking(move || {
+            ChunkStageStore::open(dir_bg, max_files, max_bytes)
+        })
+        .await
+        .map_err(|e| format!("stage store open worker failed: {e}"))?
+        .map_err(|e| format!("open stage store: {e}"))?;
+        let store = Arc::new(store);
+        self.chain.enable_stage_dir(dir);
+        let _ = self.stage_store.set(Arc::clone(&store));
+        Ok(store)
     }
 }
 
@@ -205,6 +260,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/dedup/{sha256}", get(dedup_handler))
         .route("/tpu/blast", post(tpu_blast_handler))
         .route("/tpu/rpc", post(tpu_rpc_handler))
+        .route("/tpu/handoff", post(tpu_handoff_handler))
         .route("/tpu/health", get(tpu_health_handler))
         .route("/img/{id}", get(img_handler))
         .route("/view/{id}", get(view_handler))
@@ -319,7 +375,7 @@ async fn cors_preserving_site_policy(req: Request, next: Next) -> Response {
         insert_header(
             res.headers_mut(),
             "access-control-allow-headers",
-            "Authorization, Content-Type, Range, If-None-Match, X-Cache-Snapshot-Token",
+            "Authorization, Content-Type, Range, If-None-Match, X-Cache-Snapshot-Token, X-Iq-Handoff-Token",
         );
         return res;
     }
@@ -2324,33 +2380,7 @@ async fn dedup_handler(
 }
 
 async fn tpu_health_handler(State(state): State<Arc<AppState>>) -> Response {
-    let Some(ref relay) = state.tpu else {
-        return (
-            StatusCode::NOT_IMPLEMENTED,
-            Json(json!({
-                "ok": false,
-                "enabled": false,
-                "mode": "disabled",
-                "error": "in-process TPU QUIC relay is not configured",
-            })),
-        )
-            .into_response();
-    };
-    (StatusCode::OK, Json(relay.health())).into_response()
-}
-
-fn tpu_payload_too_large(message: String) -> Response {
-    let mut res = (
-        StatusCode::PAYLOAD_TOO_LARGE,
-        Json(json!({
-            "ok": false,
-            "error": message,
-            "reason": "PayloadTooLarge",
-        })),
-    )
-        .into_response();
-    insert_header(res.headers_mut(), "connection", "close");
-    res
+    handle_tpu_health(state.tpu.as_deref())
 }
 
 async fn tpu_blast_handler(
@@ -2358,61 +2388,7 @@ async fn tpu_blast_handler(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let Some(ref relay) = state.tpu else {
-        return (
-            StatusCode::NOT_IMPLEMENTED,
-            Json(json!({
-                "ok": false,
-                "error": "in-process TPU QUIC relay is not configured",
-                "reason": "TpuDisabled",
-            })),
-        )
-            .into_response();
-    };
-
-    let max_bytes = relay.max_body_bytes();
-    if let Some(cl) = headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        && cl > max_bytes
-    {
-        return tpu_payload_too_large(format!(
-            "request body size {cl} exceeds max_body_bytes {max_bytes}"
-        ));
-    }
-
-    let raw_body = match axum::body::to_bytes(body, max_bytes).await {
-        Ok(b) => b,
-        Err(_) => {
-            return tpu_payload_too_large(format!(
-                "request body exceeds max_body_bytes {max_bytes}"
-            ));
-        }
-    };
-
-    let content_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok());
-    let (status, payload) = relay.blast(content_type, &raw_body).await;
-    (status, Json(payload)).into_response()
-}
-
-fn tpu_rpc_payload_too_large(message: String) -> Response {
-    let mut res = (
-        StatusCode::PAYLOAD_TOO_LARGE,
-        Json(json!({
-            "jsonrpc": "2.0",
-            "id": Value::Null,
-            "error": {
-                "code": -32600,
-                "message": message,
-            },
-        })),
-    )
-        .into_response();
-    insert_header(res.headers_mut(), "connection", "close");
-    res
+    handle_tpu_blast(state.tpu.as_deref(), &headers, body).await
 }
 
 async fn tpu_rpc_handler(
@@ -2420,45 +2396,211 @@ async fn tpu_rpc_handler(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let Some(ref relay) = state.tpu else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "jsonrpc": "2.0",
-                "id": Value::Null,
-                "error": {
-                    "code": -32005,
-                    "message": "in-process TPU QUIC relay is disabled",
-                },
-            })),
-        )
-            .into_response();
-    };
+    handle_tpu_rpc(state.tpu.as_deref(), &headers, body).await
+}
 
-    let max_bytes = relay.max_body_bytes();
-    if let Some(cl) = headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        && cl > max_bytes
-    {
-        return tpu_rpc_payload_too_large(format!(
-            "request body size {cl} exceeds max_body_bytes {max_bytes}"
-        ));
+async fn tpu_handoff_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let Some(expected_token) = state.config.handoff_token.as_deref() else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "handoff endpoint is disabled (configure IQ_HANDOFF_TOKEN to enable)",
+        );
+    };
+    if !authenticate_handoff_header(expected_token, &headers) {
+        return json_error(StatusCode::UNAUTHORIZED, "invalid or missing handoff token");
     }
 
-    let raw_body = match axum::body::to_bytes(body, max_bytes).await {
+    let Ok(_permit) = Arc::clone(&state.handoff_sem).try_acquire_owned() else {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "handoff saturated: too many concurrent requests",
+        );
+    };
+
+    if let Some(ct) = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    {
+        let media_type = ct
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !media_type.is_empty() && media_type != "application/json" {
+            return json_error(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "unsupported Content-Type: expected application/json",
+            );
+        }
+    }
+
+    let raw_body = match read_bounded_body(&headers, body, HANDOFF_MAX_BODY_BYTES).await {
         Ok(b) => b,
-        Err(_) => {
-            return tpu_rpc_payload_too_large(format!(
-                "request body exceeds max_body_bytes {max_bytes}"
-            ));
+        Err(msg) => {
+            let mut res = json_error(StatusCode::PAYLOAD_TOO_LARGE, msg);
+            res.headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
+            return res;
         }
     };
 
-    let content_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok());
-    let (status, payload) = relay.rpc(content_type, &raw_body).await;
-    (status, Json(payload)).into_response()
+    let parsed: HandoffBatchPayload = match serde_json::from_slice(&raw_body) {
+        Ok(req) => req,
+        Err(e) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!("invalid handoff JSON body: {e}"),
+            );
+        }
+    };
+
+    if parsed.transactions.is_empty() || parsed.transactions.len() > HANDOFF_MAX_BATCH {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "transactions batch must contain between 1 and {HANDOFF_MAX_BATCH} items (got {})",
+                parsed.transactions.len()
+            ),
+        );
+    }
+
+    let mut rejected = 0usize;
+    let mut decoded_entries: Vec<(String, Bytes)> = Vec::with_capacity(parsed.transactions.len());
+    for item in parsed.transactions {
+        match BASE64_STD.decode(item.raw_tx.trim()) {
+            Ok(raw) => {
+                decoded_entries.push((item.signature.trim().to_string(), Bytes::from(raw)));
+            }
+            Err(_) => {
+                rejected += 1;
+            }
+        }
+    }
+
+    let filter = TxAllowlistFilter::default_iqlabs();
+    let raws: Vec<Bytes> = decoded_entries.iter().map(|(_, r)| r.clone()).collect();
+    let validations = if raws.len() >= 16 {
+        match tokio::task::spawn_blocking(move || filter.validate_each(&raws)).await {
+            Ok(v) => v,
+            Err(e) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("transaction verification worker failed: {e}"),
+                );
+            }
+        }
+    } else {
+        filter.validate_each(&raws)
+    };
+
+    let mut locally_verified: Vec<(Bytes, ValidatedTx)> = Vec::with_capacity(decoded_entries.len());
+    let mut seen_sigs: HashSet<String> = HashSet::with_capacity(decoded_entries.len());
+    for ((claimed_sig, raw), res) in decoded_entries.into_iter().zip(validations) {
+        match res {
+            Ok(validated) if validated.tx_sig_bs58 == claimed_sig => {
+                if seen_sigs.insert(validated.tx_sig_bs58.clone()) {
+                    locally_verified.push((raw, validated));
+                }
+            }
+            _ => {
+                rejected += 1;
+            }
+        }
+    }
+
+    if locally_verified.is_empty() {
+        return (
+            StatusCode::OK,
+            Json(HandoffResponsePayload {
+                rejected,
+                ..HandoffResponsePayload::default()
+            }),
+        )
+            .into_response();
+    }
+
+    let unique_sigs: Vec<String> = locally_verified
+        .iter()
+        .map(|(_, meta)| meta.tx_sig_bs58.clone())
+        .collect();
+
+    let confirmed_flags = match state.chain.check_confirmed_signatures(&unique_sigs).await {
+        Ok(flags) => flags,
+        Err(err) => {
+            return json_error(
+                StatusCode::BAD_GATEWAY,
+                format!("failed verifying transaction statuses via Solana RPC: {err}"),
+            );
+        }
+    };
+
+    let mut accepted = 0usize;
+    let mut unconfirmed_signatures = Vec::new();
+    let mut stage_items: Vec<StageableChunk> = Vec::new();
+    for ((raw, meta), confirmed) in locally_verified.into_iter().zip(confirmed_flags) {
+        if confirmed {
+            accepted += 1;
+            if let Some(post_chunk) = meta.post_chunk {
+                stage_items.push(StageableChunk {
+                    signature: meta.tx_sig_bs58,
+                    raw_tx: raw,
+                    post_chunk,
+                });
+            }
+        } else {
+            unconfirmed_signatures.push(meta.tx_sig_bs58);
+        }
+    }
+    let unconfirmed = unconfirmed_signatures.len();
+
+    let staged = if stage_items.is_empty() {
+        0
+    } else {
+        let store = match state.get_or_open_stage_store().await {
+            Ok(s) => s,
+            Err(e) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed opening gateway stage store: {e}"),
+                );
+            }
+        };
+        let stats = match tokio::task::spawn_blocking(move || store.on_verified_batch(&stage_items))
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("chunk staging worker failed: {e}"),
+                );
+            }
+        };
+        if stats.staged > 0 {
+            state
+                .metrics
+                .tpu
+                .txs_staged_total
+                .fetch_add(u64::try_from(stats.staged).unwrap_or(0), Ordering::Relaxed);
+        }
+        stats.staged
+    };
+
+    (
+        StatusCode::OK,
+        Json(HandoffResponsePayload {
+            accepted,
+            staged,
+            unconfirmed,
+            rejected,
+            rpc_calls: 1,
+            unconfirmed_signatures,
+        }),
+    )
+        .into_response()
 }

@@ -1,5 +1,5 @@
 [workspace]
-members = ["gen", "crates/iq-gateway"]
+members = ["gen", "crates/iq-sender", "crates/iq-gateway"]
 default-members = ["crates/iq-gateway"]
 resolver = "3"
 

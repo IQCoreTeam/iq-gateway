@@ -20,10 +20,9 @@ pub mod site;
 pub mod site_chunked;
 pub mod sse;
 pub mod torrent;
-pub mod tpu;
-pub mod tx_filter;
 pub mod ui;
 pub mod verified;
 
 pub use config::{GatewayConfig, NetworkMode, TpuConfig, TpuMode};
+pub use iq_sender::{tpu, tx_filter};
 pub use routes::{AppState, build_router};

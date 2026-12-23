@@ -1222,7 +1222,6 @@ checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 name = "iq-gateway"
 version = "2.0.0"
 dependencies = [
- "arc-swap",
  "axum",
  "base64 0.22.1",
  "blockzilla-compact-v2-reader",
@@ -1234,18 +1233,14 @@ dependencies = [
  "futures-util",
  "hex",
  "http-body-util",
+ "iq-sender",
  "iq_gateway_rust_gen",
- "quinn",
- "quinn-udp",
  "rand 0.8.8",
- "rayon",
  "reqwest",
  "rusqlite",
- "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "socket2",
  "subtle",
  "tar",
  "tempfile",
@@ -1253,6 +1248,34 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-util",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "iq-sender"
+version = "2.0.0"
+dependencies = [
+ "arc-swap",
+ "axum",
+ "base64 0.22.1",
+ "bs58",
+ "bytes",
+ "ed25519-dalek 2.2.0",
+ "http-body-util",
+ "quinn",
+ "quinn-udp",
+ "rand 0.8.8",
+ "rayon",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "socket2",
+ "tempfile",
+ "tokio",
  "tower",
  "tower-http",
  "tracing",
