@@ -80,6 +80,7 @@ pub struct AppState {
     pub inflight_evm_backfill: Arc<InflightFetches<()>>,
     pub head_refresh_at: std::sync::Mutex<HashMap<String, Instant>>,
     pub evm_backfill_abort_at: std::sync::Mutex<HashMap<String, Instant>>,
+    pub sns_tls_miss_window: std::sync::Mutex<(Instant, u32)>,
     pub prewarm: Arc<MediaPrewarmQueue>,
     pub sse: Arc<SseHub>,
     pub stage_store: OnceLock<Arc<ChunkStageStore>>,
@@ -172,6 +173,7 @@ impl AppState {
             inflight_evm_backfill,
             head_refresh_at: std::sync::Mutex::new(HashMap::new()),
             evm_backfill_abort_at: std::sync::Mutex::new(HashMap::new()),
+            sns_tls_miss_window: std::sync::Mutex::new((Instant::now(), 0)),
             prewarm,
             sse,
             stage_store,
@@ -684,6 +686,21 @@ pub(crate) struct NetworkQuery {
     pub(crate) network: Option<String>,
 }
 
+pub(crate) fn allow_fresh_bypass(
+    state: &AppState,
+    net: NetworkMode,
+    headers: &HeaderMap,
+    fresh_param: Option<&str>,
+) -> bool {
+    if !matches!(fresh_param, Some("1" | "true")) {
+        return false;
+    }
+    if net != NetworkMode::Solana {
+        return true;
+    }
+    authenticate_admin_header(state.config.admin_token.as_deref(), headers).is_some()
+}
+
 pub(crate) fn resolve_validated_tx_network(
     state: &AppState,
     id: &str,
@@ -736,7 +753,7 @@ async fn data_handler(
         Err(resp) => return resp,
     };
 
-    let fresh = matches!(query.fresh.as_deref(), Some("1" | "true"));
+    let fresh = allow_fresh_bypass(&state, net, &headers, query.fresh.as_deref());
     let outcome = match load_asset_read_through(&state, net, &id, fresh).await {
         Ok(o) => o,
         Err(CacheError::Blocked451(reason)) => return blocked_451_response(&id, &reason),
@@ -819,7 +836,7 @@ async fn meta_handler(
         Ok(n) => n,
         Err(resp) => return resp,
     };
-    let fresh = matches!(query.fresh.as_deref(), Some("1" | "true"));
+    let fresh = allow_fresh_bypass(&state, net, &headers, query.fresh.as_deref());
     let cache_key = format!("{}:{id}", net.as_str());
 
     match state.cache.is_blocked(id) {
@@ -1082,7 +1099,7 @@ async fn img_handler(
         Err(resp) => return resp,
     };
 
-    let fresh = matches!(query.fresh.as_deref(), Some("1" | "true"));
+    let fresh = allow_fresh_bypass(&state, net, &headers, query.fresh.as_deref());
     let outcome = match load_asset_read_through(&state, net, id, fresh).await {
         Ok(o) => o,
         Err(CacheError::Blocked451(reason)) => return blocked_451_response(id, &reason),
@@ -1162,7 +1179,7 @@ async fn view_handler(
         Err(resp) => return resp,
     };
 
-    let fresh = matches!(query.fresh.as_deref(), Some("1" | "true"));
+    let fresh = allow_fresh_bypass(&state, net, &headers, query.fresh.as_deref());
     let outcome = match load_asset_read_through(&state, net, id, fresh).await {
         Ok(o) => o,
         Err(CacheError::Blocked451(reason)) => return blocked_451_response(id, &reason),

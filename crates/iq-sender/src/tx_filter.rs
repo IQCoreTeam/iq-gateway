@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
@@ -1058,7 +1058,29 @@ struct StagedEntry {
     path: PathBuf,
     bytes: u64,
     staged_at: Instant,
+    stale_on_scan: bool,
     seq: u64,
+}
+
+fn staged_at_from_mtime(
+    modified: Option<SystemTime>,
+    sys_now: SystemTime,
+    inst_now: Instant,
+) -> (Instant, bool) {
+    let Some(mtime) = modified else {
+        return (inst_now, false);
+    };
+    match sys_now.duration_since(mtime) {
+        Ok(age) => {
+            let stale = age >= STAGE_STALE_TTL;
+            let staged_at = inst_now
+                .checked_sub(age)
+                .or_else(|| inst_now.checked_sub(STAGE_STALE_TTL))
+                .unwrap_or(inst_now);
+            (staged_at, stale)
+        }
+        Err(_) => (inst_now, false),
+    }
 }
 
 struct StageTracker {
@@ -1164,6 +1186,7 @@ impl ChunkStageStore {
                     path: final_path.clone(),
                     bytes: new_bytes,
                     staged_at: now,
+                    stale_on_scan: false,
                     seq,
                 },
             );
@@ -1229,9 +1252,11 @@ impl ChunkStageStore {
 
     fn scan_existing(root: &Path, tracker: &mut StageTracker) {
         let now = Instant::now();
+        let sys_now = SystemTime::now();
         let Ok(sessions) = fs::read_dir(root) else {
             return;
         };
+        let mut scanned: Vec<((String, u32), StagedEntry)> = Vec::new();
         for session_entry in sessions.flatten() {
             let session_path = session_entry.path();
             if !session_path.is_dir() {
@@ -1260,22 +1285,35 @@ impl ChunkStageStore {
                 let Ok(index) = idx_str.parse::<u32>() else {
                     continue;
                 };
-                let bytes = file_entry.metadata().map(|m| m.len()).unwrap_or(0);
-                let seq = tracker.next_seq;
-                tracker.next_seq = tracker.next_seq.wrapping_add(1);
-                tracker.total_bytes = tracker.total_bytes.saturating_add(bytes);
-                let key = (session_name.clone(), index);
-                tracker.entries.insert(
-                    key.clone(),
+                let meta = file_entry.metadata().ok();
+                let bytes = meta.as_ref().map_or(0, std::fs::Metadata::len);
+                let modified = meta.and_then(|m| m.modified().ok());
+                let (staged_at, stale_on_scan) = staged_at_from_mtime(modified, sys_now, now);
+                scanned.push((
+                    (session_name.clone(), index),
                     StagedEntry {
                         path,
                         bytes,
-                        staged_at: now,
-                        seq,
+                        staged_at,
+                        stale_on_scan,
+                        seq: 0,
                     },
-                );
-                tracker.order.push_back((key, seq));
+                ));
             }
+        }
+        // Sort oldest / already-stale entries first so FIFO reclamation always evicts stale files first.
+        scanned.sort_by(|a, b| {
+            b.1.stale_on_scan
+                .cmp(&a.1.stale_on_scan)
+                .then_with(|| a.1.staged_at.cmp(&b.1.staged_at))
+        });
+        for (key, mut entry) in scanned {
+            let seq = tracker.next_seq;
+            tracker.next_seq = tracker.next_seq.wrapping_add(1);
+            tracker.total_bytes = tracker.total_bytes.saturating_add(entry.bytes);
+            entry.seq = seq;
+            tracker.entries.insert(key.clone(), entry);
+            tracker.order.push_back((key, seq));
         }
     }
 
@@ -1298,12 +1336,16 @@ impl ChunkStageStore {
                     tracker.order.pop_front();
                 }
                 Some(entry)
-                    if now.saturating_duration_since(entry.staged_at) >= STAGE_STALE_TTL =>
+                    if entry.stale_on_scan
+                        || now.saturating_duration_since(entry.staged_at) >= STAGE_STALE_TTL =>
                 {
                     tracker.order.pop_front();
                     if let Some(removed) = tracker.entries.remove(&front_key) {
                         tracker.total_bytes = tracker.total_bytes.saturating_sub(removed.bytes);
                         let _ = fs::remove_file(&removed.path);
+                        if let Some(parent) = removed.path.parent() {
+                            let _ = fs::remove_dir(parent);
+                        }
                     }
                 }
                 Some(_) => break,

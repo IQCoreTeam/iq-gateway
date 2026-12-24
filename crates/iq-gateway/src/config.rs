@@ -28,6 +28,18 @@ pub const DEFAULT_BSC_DEPLOY_BLOCK: u64 = 140_027_903;
 pub const DEFAULT_EVM_LOGS_SPAN: u64 = 50_000;
 pub const DEFAULT_EVM_LOGS_MIN_SPAN: u64 = 50;
 pub const DEFAULT_EVM_LOGS_MAX_CHUNKS: usize = 400;
+pub const DEFAULT_RPC_HEDGE_DELAY_MS: u64 = 800;
+
+fn is_public_solana_rpc(url: &str) -> bool {
+    let normalized = url.trim().trim_end_matches('/').to_ascii_lowercase();
+    matches!(
+        normalized.as_str(),
+        "https://api.mainnet-beta.solana.com"
+            | "https://api.devnet.solana.com"
+            | "https://api.testnet.solana.com"
+            | "https://solana-rpc.publicnode.com"
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum NetworkMode {
@@ -267,7 +279,7 @@ impl Default for GatewayConfig {
             site_sandbox_domain: None,
             solana_rpc_endpoints: vec![DEFAULT_SOLANA_RPC.to_string()],
             solana_backup_rpc_url: None,
-            rpc_hedge_delay_ms: 0,
+            rpc_hedge_delay_ms: DEFAULT_RPC_HEDGE_DELAY_MS,
             helius_enabled: false,
             blockzilla_getblock_url: None,
             blockzilla_timeout_ms: DEFAULT_BLOCKZILLA_TIMEOUT_MS,
@@ -381,27 +393,30 @@ impl GatewayConfig {
                 }
             }
         }
-        if let Some(list) = get_env("SOLANA_RPC_ENDPOINTS") {
+        let mut demoted_public_backup: Option<String> = None;
+        if let Some(list) = get_env("SOLANA_RPC_ENDPOINTS").filter(|s| !s.trim().is_empty()) {
             for url in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                 push_unique(url.to_string());
             }
         } else if let Some(single) = get_env("SOLANA_RPC_ENDPOINT")
             && !single.trim().is_empty()
         {
-            push_unique(single);
+            if cfg.helius_enabled && is_public_solana_rpc(&single) {
+                demoted_public_backup = Some(single.trim().to_string());
+            } else {
+                push_unique(single);
+            }
         }
         if !solana_urls.is_empty() {
             cfg.solana_rpc_endpoints = solana_urls;
         }
-        cfg.tpu = TpuConfig::from_env_with(
-            &mut get_env,
-            cfg.solana_rpc_endpoints.first().map(String::as_str),
-            false,
-        );
+        cfg.tpu = TpuConfig::from_env_with(&mut get_env, Some(DEFAULT_SOLANA_RPC), false);
         if let Some(backup) = get_env("SOLANA_BACKUP_RPC_URL")
             && !backup.trim().is_empty()
         {
             cfg.solana_backup_rpc_url = Some(backup.trim().to_string());
+        } else if let Some(demoted) = demoted_public_backup {
+            cfg.solana_backup_rpc_url = Some(demoted);
         }
         if let Some(delay_str) = get_env("RPC_HEDGE_DELAY_MS")
             && let Ok(ms) = delay_str.trim().parse::<u64>()
@@ -595,7 +610,6 @@ impl GatewayConfig {
                             explicit_dry_run = normalized == "mainnet-dry-run";
                             let rpc_url = tpu_rpc_override
                                 .clone()
-                                .or_else(|| self.solana_rpc_endpoints.first().cloned())
                                 .unwrap_or_else(|| DEFAULT_SOLANA_RPC.to_string());
                             self.tpu.mode = TpuMode::Mainnet {
                                 rpc_url,

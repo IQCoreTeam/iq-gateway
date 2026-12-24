@@ -271,6 +271,20 @@ async fn mock_rpc_handler(
                 Value::Null
             }
         }
+        "getAccountInfo" => {
+            let addr = params.first().and_then(Value::as_str).unwrap_or("");
+            if mock.sigs_for_addr.lock().await.contains_key(addr) {
+                json!({
+                    "value": {
+                        "owner": iq_gateway::tx_filter::IQLABS_PROGRAM_ID_STR,
+                        "lamports": 1,
+                        "data": ["", "base64"]
+                    }
+                })
+            } else {
+                json!({ "value": Value::Null })
+            }
+        }
         "getSignaturesForAddress" => {
             mock.gsfa_calls.fetch_add(1, Ordering::SeqCst);
             let addr = params.first().and_then(Value::as_str).unwrap_or("");

@@ -550,3 +550,175 @@ async fn test_standalone_sender_router_post_chunk_filter_unconfirmed_retry_and_b
     flood_sink.shutdown();
     Ok(())
 }
+
+#[tokio::test]
+async fn test_tpu_idle_active_backoff_and_no_1600ms_idle_spin() -> TestResult {
+    use iq_sender::tpu::{
+        TPU_ACTIVE_POLL_INTERVAL, TPU_ACTIVE_WINDOW, TPU_CLUSTER_NODES_REFRESH_INTERVAL,
+        TPU_ERROR_BACKOFF_MAX, TPU_IDLE_POLL_INTERVAL, is_tpu_active, tpu_poll_delay,
+    };
+
+    assert_eq!(TPU_ACTIVE_POLL_INTERVAL, Duration::from_millis(1600));
+    assert_eq!(TPU_IDLE_POLL_INTERVAL, Duration::from_secs(20));
+    assert_eq!(TPU_ACTIVE_WINDOW, Duration::from_secs(60));
+    assert_eq!(TPU_CLUSTER_NODES_REFRESH_INTERVAL, Duration::from_secs(300));
+    assert_eq!(TPU_ERROR_BACKOFF_MAX, Duration::from_secs(60));
+
+    // Never blasted (0) is idle; <= 60s since blast is active; > 60s returns to idle.
+    assert!(!is_tpu_active(0, 0));
+    assert!(!is_tpu_active(0, 5_000));
+    assert!(is_tpu_active(1_000, 1_000));
+    assert!(is_tpu_active(1_000, 61_000));
+    assert!(!is_tpu_active(1_000, 61_001));
+
+    // Active vs idle cadence and exponential error backoff capped at 60s.
+    assert_eq!(tpu_poll_delay(true, 0), Duration::from_millis(1600));
+    assert_eq!(tpu_poll_delay(true, 1), Duration::from_millis(3200));
+    assert_eq!(tpu_poll_delay(true, 2), Duration::from_millis(6400));
+    assert_eq!(tpu_poll_delay(true, 3), Duration::from_millis(12_800));
+    assert_eq!(tpu_poll_delay(true, 6), Duration::from_secs(60));
+    assert_eq!(tpu_poll_delay(true, 99), Duration::from_secs(60));
+
+    assert_eq!(tpu_poll_delay(false, 0), Duration::from_secs(20));
+    assert_eq!(tpu_poll_delay(false, 1), Duration::from_secs(40));
+    assert_eq!(tpu_poll_delay(false, 2), Duration::from_secs(60));
+
+    // Verify a live Mainnet TpuRelay stays idle (zero 1.6s spins) when no blasts arrive.
+    #[derive(Default)]
+    struct RpcCounts {
+        cluster_nodes: AtomicUsize,
+        slot: AtomicUsize,
+        slot_leaders: AtomicUsize,
+    }
+    let counts = Arc::new(RpcCounts::default());
+    let rpc_router = Router::new()
+        .route(
+            "/",
+            post(
+                |State(c): State<Arc<RpcCounts>>, Json(body): Json<Value>| async move {
+                    let id = body.get("id").cloned().unwrap_or_else(|| json!(1));
+                    let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                    let result = match method {
+                        "getClusterNodes" => {
+                            c.cluster_nodes.fetch_add(1, Ordering::SeqCst);
+                            json!([{
+                                "pubkey": "Leader1111111111111111111111111111111111111",
+                                "tpuQuic": "127.0.0.1:9001",
+                                "tpuForwardsQuic": "127.0.0.1:9002"
+                            }])
+                        }
+                        "getSlot" => {
+                            c.slot.fetch_add(1, Ordering::SeqCst);
+                            json!(1000u64)
+                        }
+                        "getSlotLeaders" => {
+                            c.slot_leaders.fetch_add(1, Ordering::SeqCst);
+                            json!(["Leader1111111111111111111111111111111111111"])
+                        }
+                        _ => Value::Null,
+                    };
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "jsonrpc": "2.0", "id": id, "result": result })),
+                    )
+                },
+            ),
+        )
+        .with_state(Arc::clone(&counts));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, rpc_router).await;
+    });
+
+    let cfg = TpuConfig {
+        mode: TpuMode::Mainnet {
+            rpc_url: format!("http://{addr}"),
+            confirm_mainnet_send: false,
+            lookahead_slots: 8,
+            prefer_forwards: false,
+        },
+        endpoints: 1,
+        fanout: 1,
+        ..TpuConfig::default()
+    };
+    let relay = TpuRelay::start(&cfg, None, Arc::new(TpuMetrics::default()))
+        .await?
+        .ok_or("expected mainnet TpuRelay")?;
+
+    assert_eq!(counts.cluster_nodes.load(Ordering::SeqCst), 1);
+    assert_eq!(counts.slot.load(Ordering::SeqCst), 1);
+    assert_eq!(counts.slot_leaders.load(Ordering::SeqCst), 1);
+
+    // Wait > 1.6s (old unconditional tick): idle relay must stay quiet (20s idle poll interval).
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    assert_eq!(counts.cluster_nodes.load(Ordering::SeqCst), 1);
+    assert_eq!(counts.slot.load(Ordering::SeqCst), 1);
+    assert_eq!(counts.slot_leaders.load(Ordering::SeqCst), 1);
+
+    relay.shutdown();
+    server_task.abort();
+    Ok(())
+}
+
+#[test]
+fn test_chunk_stage_store_scan_existing_uses_mtime_and_clamps_future() -> TestResult {
+    use iq_sender::tx_filter::ChunkStageStore;
+    use std::time::SystemTime;
+
+    let tmp = tempfile::tempdir()?;
+    let session_pda = bs58::encode([9u8; 32]).into_string();
+    let session_dir = tmp.path().join(&session_pda);
+    std::fs::create_dir_all(&session_dir)?;
+
+    // 0.tx: stale on disk (mtime 20 min ago, past 15 min STAGE_STALE_TTL)
+    let stale_path = session_dir.join("0.tx");
+    {
+        let file = std::fs::File::create(&stale_path)?;
+        std::fs::write(&stale_path, b"stale-chunk-bytes")?;
+        if let Some(old_time) = SystemTime::now().checked_sub(Duration::from_secs(20 * 60)) {
+            file.set_modified(old_time)?;
+        }
+    }
+
+    // 1.tx: fresh on disk (current mtime)
+    let fresh_path = session_dir.join("1.tx");
+    std::fs::write(&fresh_path, b"fresh-chunk-bytes")?;
+
+    // 2.tx: future mtime (clock skew) must clamp safely to Instant::now() without panic or eviction
+    let future_path = session_dir.join("2.tx");
+    {
+        let file = std::fs::File::create(&future_path)?;
+        std::fs::write(&future_path, b"future-chunk-bytes")?;
+        if let Some(future_time) = SystemTime::now().checked_add(Duration::from_secs(600)) {
+            file.set_modified(future_time)?;
+        }
+    }
+
+    // Open store at exact capacity (max_files = 3).
+    let store = ChunkStageStore::open(tmp.path().to_path_buf(), 3, 1024 * 1024)?;
+    assert_eq!(store.tracked_counts().0, 3);
+
+    // Staging chunk 3 triggers reclaim: stale 0.tx expires and is deleted; fresh 1.tx & future 2.tx stay.
+    let new_chunk = PostChunkPayload {
+        user_bs58: bs58::encode([1u8; 32]).into_string(),
+        session_pda_bs58: session_pda.clone(),
+        index: 3,
+        chunk: "new".to_string(),
+    };
+    let staged = store.stage_tx(&new_chunk, b"new-chunk-bytes")?;
+    assert!(staged, "stale mtime file should be reclaimed to free quota");
+    assert!(
+        !stale_path.exists(),
+        "stale 0.tx must be removed from disk on reclaim"
+    );
+    assert!(fresh_path.exists(), "fresh 1.tx must remain on disk");
+    assert!(
+        future_path.exists(),
+        "future-clamped 2.tx must remain on disk"
+    );
+    assert!(session_dir.join("3.tx").exists());
+    assert_eq!(store.tracked_counts().0, 3);
+    Ok(())
+}

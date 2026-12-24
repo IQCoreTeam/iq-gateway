@@ -58,6 +58,29 @@ const MAX_ENCODED_BASE58_TX_LEN: usize = 8192;
 
 const SOLANA_TPU_ALPN: &[u8] = b"solana-tpu";
 const MOCK_DELIVERY_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+pub const TPU_ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(1600);
+pub const TPU_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(20);
+pub const TPU_ACTIVE_WINDOW: Duration = Duration::from_secs(60);
+pub const TPU_CLUSTER_NODES_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
+pub const TPU_ERROR_BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+/// Returns whether a blast was observed within `TPU_ACTIVE_WINDOW` (`last_blast_at_ms == 0` is idle).
+pub fn is_tpu_active(last_blast_at_ms: u64, now_offset_ms: u64) -> bool {
+    let window_ms = u64::try_from(TPU_ACTIVE_WINDOW.as_millis()).unwrap_or(60_000);
+    last_blast_at_ms > 0 && now_offset_ms.saturating_sub(last_blast_at_ms) <= window_ms
+}
+
+/// Computes the next TPU leader-schedule poll delay with idle slowdown and capped exponential error backoff.
+pub fn tpu_poll_delay(is_active: bool, consecutive_errors: u32) -> Duration {
+    let base = if is_active {
+        TPU_ACTIVE_POLL_INTERVAL
+    } else {
+        TPU_IDLE_POLL_INTERVAL
+    };
+    let shift = consecutive_errors.min(6);
+    base.saturating_mul(1u32 << shift)
+        .min(TPU_ERROR_BACKOFF_MAX)
+}
 const BUFFER_SIZE_LADDER: [usize; 4] = [
     8 * 1024 * 1024,
     7 * 1024 * 1024,
@@ -1030,6 +1053,9 @@ pub struct TpuRelay {
     stream_sem: Arc<Semaphore>,
     total_stage_quota_drops: AtomicU64,
     last_dispatch_tps_bits: AtomicU64,
+    started_at: Instant,
+    last_blast_at_ms: Arc<AtomicU64>,
+    poll_wake: Arc<Notify>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -1064,6 +1090,9 @@ impl TpuRelay {
         let concurrency = cfg.concurrency.max(1);
         let max_inflight = cfg.max_inflight_requests.max(1);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let started_at = Instant::now();
+        let last_blast_at_ms = Arc::new(AtomicU64::new(0));
+        let poll_wake = Arc::new(Notify::new());
 
         let (pool, backend) = match &cfg.mode {
             TpuMode::Disabled => return Ok(None),
@@ -1123,36 +1152,66 @@ impl TpuRelay {
                 let bg_lookahead = *lookahead_slots;
                 let bg_fanout = fanout + 2;
                 let bg_prefer_fwd = *prefer_forwards;
+                let bg_last_blast_at = Arc::clone(&last_blast_at_ms);
+                let bg_wake = Arc::clone(&poll_wake);
                 let mut bg_shutdown = shutdown_rx;
 
                 tokio::spawn(async move {
                     let mut cached_nodes = initial_nodes;
                     let mut last_nodes_refresh = Instant::now();
-                    let mut interval = tokio::time::interval(Duration::from_millis(1600));
-                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    let mut consecutive_errors: u32 = u32::from(cached_nodes.is_empty());
                     loop {
+                        let now_ms =
+                            u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        let active =
+                            is_tpu_active(bg_last_blast_at.load(Ordering::Relaxed), now_ms);
+                        let delay = tpu_poll_delay(active, consecutive_errors);
+                        let wake_on_activity = !active && consecutive_errors == 0;
                         tokio::select! {
                             _ = bg_shutdown.changed() => {
                                 if *bg_shutdown.borrow() {
                                     break;
                                 }
                             }
-                            _ = interval.tick() => {
-                                if (cached_nodes.is_empty() || last_nodes_refresh.elapsed() >= Duration::from_secs(60))
-                                    && let Ok(fresh) = fetch_cluster_nodes(&http, &bg_url).await
-                                {
+                            _ = tokio::time::sleep(delay) => {}
+                            _ = bg_wake.notified(), if wake_on_activity => {}
+                        }
+                        if *bg_shutdown.borrow() {
+                            break;
+                        }
+                        let mut tick_ok = true;
+                        let need_nodes = cached_nodes.is_empty()
+                            || last_nodes_refresh.elapsed() >= TPU_CLUSTER_NODES_REFRESH_INTERVAL;
+                        if need_nodes {
+                            match fetch_cluster_nodes(&http, &bg_url).await {
+                                Ok(fresh) if !fresh.is_empty() => {
                                     cached_nodes = fresh;
                                     last_nodes_refresh = Instant::now();
                                 }
-                                if !cached_nodes.is_empty()
-                                    && let Ok(snap) = refresh_topology(&http, &bg_url, &cached_nodes, bg_lookahead).await
-                                {
+                                Ok(_) | Err(_) => {
+                                    tick_ok = false;
+                                }
+                            }
+                        }
+                        if !cached_nodes.is_empty() {
+                            match refresh_topology(&http, &bg_url, &cached_nodes, bg_lookahead)
+                                .await
+                            {
+                                Ok(snap) => {
                                     let targets = snap.target_addrs(bg_fanout, bg_prefer_fwd);
                                     bg_topo.store(Arc::new(snap));
                                     bg_pool.prune_closed().await;
                                     let _ = bg_pool.prewarm_peers(&targets).await;
                                 }
+                                Err(_) => {
+                                    tick_ok = false;
+                                }
                             }
+                        }
+                        if tick_ok {
+                            consecutive_errors = 0;
+                        } else {
+                            consecutive_errors = consecutive_errors.saturating_add(1);
                         }
                     }
                 });
@@ -1186,6 +1245,9 @@ impl TpuRelay {
             stream_sem: Arc::new(Semaphore::new(concurrency)),
             total_stage_quota_drops: AtomicU64::new(0),
             last_dispatch_tps_bits: AtomicU64::new(0.0_f64.to_bits()),
+            started_at,
+            last_blast_at_ms,
+            poll_wake,
             shutdown_tx,
         })))
     }
@@ -1332,6 +1394,7 @@ impl TpuRelay {
             return blast_empty(self.backend.mode_name(), 0);
         }
 
+        self.record_blast_activity();
         let mainnet_targets = match self.resolve_mainnet_targets() {
             Ok(targets) => targets,
             Err(msg) => {
@@ -1547,6 +1610,7 @@ impl TpuRelay {
             return (StatusCode::OK, finalize_rpc_responses(is_batch, responses));
         }
 
+        self.record_blast_activity();
         let mainnet_targets = match self.resolve_mainnet_targets() {
             Ok(targets) => targets,
             Err(msg) => {
@@ -1846,7 +1910,18 @@ impl TpuRelay {
         stats.staged
     }
 
+    fn record_blast_activity(&self) {
+        let now_ms = u64::try_from(self.started_at.elapsed().as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let prev = self.last_blast_at_ms.swap(now_ms, Ordering::Relaxed);
+        if !is_tpu_active(prev, now_ms) {
+            self.poll_wake.notify_one();
+        }
+    }
+
     fn record_blast_stats(&self, txs_count: usize, dispatch_tps: f64) {
+        self.record_blast_activity();
         self.metrics.batches_total.fetch_add(1, Ordering::Relaxed);
         self.metrics
             .txs_blasted_total

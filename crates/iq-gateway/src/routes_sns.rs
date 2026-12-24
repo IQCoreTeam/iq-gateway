@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::{Path, Query, Request, State};
@@ -8,10 +9,13 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
-use crate::cache::{CacheEntryType, ReadOutcome};
+use crate::cache::{CacheEntryType, ReadOutcome, TTL_SNS_SECS};
 use crate::config::is_valid_solana_signature;
 use crate::routes::{AppState, insert_header, json_error, serve_site_request};
 use crate::site::{is_safe_site_path, is_well_known_path, normalize_host_header};
+
+const SNS_TLS_MISS_WINDOW: Duration = Duration::from_secs(60);
+const SNS_TLS_MISS_LIMIT_PER_WINDOW: u32 = 30;
 
 const TLS_CHECK_STATIC_ALLOWLIST: &[&str] = &[
     "sns.solanainternet.com",
@@ -126,9 +130,30 @@ fn parse_query_map(uri: &Uri) -> HashMap<String, String> {
     map
 }
 
+fn sns_cache_control() -> String {
+    format!("public, max-age={TTL_SNS_SECS}")
+}
+
+fn consume_sns_tls_miss_budget(window: &std::sync::Mutex<(Instant, u32)>) -> bool {
+    let now = Instant::now();
+    let mut guard = window
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if now.saturating_duration_since(guard.0) >= SNS_TLS_MISS_WINDOW {
+        *guard = (now, 1);
+        return true;
+    }
+    if guard.1 >= SNS_TLS_MISS_LIMIT_PER_WINDOW {
+        return false;
+    }
+    guard.1 += 1;
+    true
+}
+
 async fn resolve_sns_pointer(
     state: &AppState,
     raw_name: &str,
+    miss_budget: Option<&std::sync::Mutex<(Instant, u32)>>,
 ) -> Result<(String, String, bool), (StatusCode, String)> {
     let Some(label) = normalize_sns_label(raw_name) else {
         return Err((
@@ -158,6 +183,15 @@ async fn resolve_sns_pointer(
             }
             ReadOutcome::TransientError(_) => {}
         }
+    }
+
+    if let Some(budget) = miss_budget
+        && !consume_sns_tls_miss_budget(budget)
+    {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "SNS TLS lookup miss rate limit exceeded".to_string(),
+        ));
     }
 
     match state.chain.resolve_sns_txt_tree_sig(&label).await {
@@ -210,14 +244,14 @@ pub(crate) async fn sns_tls_check_handler(
             })),
         )
             .into_response();
-        insert_header(res.headers_mut(), "cache-control", "public, max-age=300");
+        insert_header(res.headers_mut(), "cache-control", &sns_cache_control());
         return res;
     }
 
     if let Some(label) = domain.strip_suffix(".sol.site")
         && is_valid_sns_label(label)
     {
-        return match resolve_sns_pointer(&state, label).await {
+        return match resolve_sns_pointer(&state, label, Some(&state.sns_tls_miss_window)).await {
             Ok((norm_label, sig, _)) => {
                 let mut res = (
                     StatusCode::OK,
@@ -229,7 +263,7 @@ pub(crate) async fn sns_tls_check_handler(
                     })),
                 )
                     .into_response();
-                insert_header(res.headers_mut(), "cache-control", "public, max-age=300");
+                insert_header(res.headers_mut(), "cache-control", &sns_cache_control());
                 res
             }
             Err(_) => {
@@ -265,7 +299,7 @@ pub(crate) async fn sns_pointer_handler(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
 ) -> Response {
-    match resolve_sns_pointer(&state, &name).await {
+    match resolve_sns_pointer(&state, &name, None).await {
         Ok((label, sig, _)) => {
             let mut res = (
                 StatusCode::OK,
@@ -276,7 +310,7 @@ pub(crate) async fn sns_pointer_handler(
                 })),
             )
                 .into_response();
-            insert_header(res.headers_mut(), "cache-control", "public, max-age=300");
+            insert_header(res.headers_mut(), "cache-control", &sns_cache_control());
             res
         }
         Err((status, msg)) => json_error(status, msg),
@@ -287,7 +321,7 @@ pub(crate) async fn sns_record_handler(
     State(state): State<Arc<AppState>>,
     Path(domain): Path<String>,
 ) -> Response {
-    match resolve_sns_pointer(&state, &domain).await {
+    match resolve_sns_pointer(&state, &domain, None).await {
         Ok((label, sig, cached)) => {
             let mut res = (
                 StatusCode::OK,
@@ -301,7 +335,7 @@ pub(crate) async fn sns_record_handler(
                 })),
             )
                 .into_response();
-            insert_header(res.headers_mut(), "cache-control", "public, max-age=300");
+            insert_header(res.headers_mut(), "cache-control", &sns_cache_control());
             res
         }
         Err((status, msg)) => json_error(status, msg),
@@ -327,7 +361,7 @@ pub(crate) async fn host_site_routing_middleware(
     if !is_safe_site_path(&path) {
         return json_error(StatusCode::BAD_REQUEST, "unsafe site path");
     }
-    let (_, tree_sig, _) = match resolve_sns_pointer(&state, &label).await {
+    let (_, tree_sig, _) = match resolve_sns_pointer(&state, &label, None).await {
         Ok(res) => res,
         Err((status, msg)) => return json_error(status, msg),
     };

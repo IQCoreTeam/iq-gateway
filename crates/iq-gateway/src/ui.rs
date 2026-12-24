@@ -478,10 +478,11 @@ const SETUP_HTML: &str = r#"<!doctype html>
     if (profile === 'prod' || profile === 'soltube') {
       envLines.push('HELIUS_API_KEY=REPLACE_WITH_DEDICATED_REVOCABLE_HELIUS_KEY');
       envLines.push('SOLANA_BACKUP_RPC_URL=https://solana-rpc.publicnode.com');
-      envLines.push('RPC_HEDGE_DELAY_MS=350');
+      envLines.push('RPC_HEDGE_DELAY_MS=800');
     }
     if (profile === 'soltube') {
       envLines.push('IQ_STAGED_CHUNK_DIR=/app/cache/staged');
+      envLines.push('IQ_TPU_RPC_URL=https://api.mainnet-beta.solana.com');
       envLines.push('IQ_TPU_MODE=mainnet');
       envLines.push('IQ_TPU_CONFIRM_MAINNET_SEND=1');
     }

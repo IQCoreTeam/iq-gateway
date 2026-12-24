@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use base64::Engine;
@@ -54,6 +54,12 @@ const CHUNK_RPC_MAX_RETRIES: usize = 3;
 const SESSION_FETCH_CONCURRENCY_PUBLIC: usize = 6;
 const SESSION_FETCH_CONCURRENCY_HELIUS: usize = 16;
 const SESSION_RPC_BATCH_FLUSH: usize = 64;
+const RPC_429_COOLDOWN: Duration = Duration::from_secs(60);
+const GTFA_MIN_CHUNKS: usize = 10;
+const GTFA_PAGE_LIMIT: usize = 1000;
+const PDA_OWNER_CACHE_MAX_ENTRIES: usize = 4096;
+const PDA_OWNER_POSITIVE_TTL: Duration = Duration::from_secs(3600);
+const PDA_OWNER_NEGATIVE_TTL: Duration = Duration::from_secs(crate::cache::TTL_PERMANENT_MISS_SECS);
 
 #[derive(Debug, Default)]
 pub struct StagedIngestCounters {
@@ -425,6 +431,9 @@ pub struct ChainClient {
     staged_stats: StagedIngestCounters,
     blockzilla: Option<BlockzillaGetBlockClient>,
     hedge_wins_backup: AtomicU64,
+    rpc_429_cooldown_until: std::sync::Mutex<HashMap<String, Instant>>,
+    iq_pda_owner_cache: std::sync::Mutex<HashMap<String, (bool, Instant)>>,
+    solana_table_meta_unsupported: AtomicBool,
 }
 
 impl ChainClient {
@@ -459,6 +468,9 @@ impl ChainClient {
             staged_stats: StagedIngestCounters::default(),
             blockzilla,
             hedge_wins_backup: AtomicU64::new(0),
+            rpc_429_cooldown_until: std::sync::Mutex::new(HashMap::new()),
+            iq_pda_owner_cache: std::sync::Mutex::new(HashMap::new()),
+            solana_table_meta_unsupported: AtomicBool::new(false),
         })
     }
 
@@ -550,6 +562,52 @@ impl ChainClient {
         }
     }
 
+    fn is_endpoint_rate_limited(&self, url: &str) -> bool {
+        let now = Instant::now();
+        let mut map = self
+            .rpc_429_cooldown_until
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match map.get(url) {
+            Some(&until) if now < until => true,
+            Some(_) => {
+                map.remove(url);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn trip_endpoint_429_cooldown(&self, url: &str) {
+        let mut map = self
+            .rpc_429_cooldown_until
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.insert(url.to_string(), Instant::now() + RPC_429_COOLDOWN);
+    }
+
+    fn clear_endpoint_429_cooldown(&self, url: &str) {
+        let mut map = self
+            .rpc_429_cooldown_until
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.remove(url);
+    }
+
+    fn has_uncooled_solana_endpoint(&self) -> bool {
+        let primary_ready = self
+            .config
+            .solana_rpc_endpoints
+            .iter()
+            .any(|u| !self.is_endpoint_rate_limited(u));
+        let backup_ready = self
+            .config
+            .solana_backup_rpc_url
+            .as_deref()
+            .is_some_and(|u| !self.is_endpoint_rate_limited(u));
+        primary_ready || backup_ready
+    }
+
     async fn solana_rpc_single(
         &self,
         url: &str,
@@ -577,6 +635,9 @@ impl ChainClient {
             })?;
         let status = resp.status();
         if status.as_u16() == 429 || status.is_server_error() {
+            if status.as_u16() == 429 {
+                self.trip_endpoint_429_cooldown(url);
+            }
             self.metrics
                 .rpc_errors_total
                 .fetch_add(1, Ordering::Relaxed);
@@ -589,11 +650,27 @@ impl ChainClient {
             format!("solana rpc json decode error: {e}")
         })?;
         if let Some(err) = body.get("error") {
+            let err_code = err.get("code").and_then(Value::as_i64);
+            let err_msg_lower = err
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let is_rate_limited = matches!(err_code, Some(429 | -32429))
+                || err_msg_lower.contains("max usage reached")
+                || err_msg_lower.contains("too many requests");
+            if is_rate_limited {
+                self.trip_endpoint_429_cooldown(url);
+            }
             self.metrics
                 .rpc_errors_total
                 .fetch_add(1, Ordering::Relaxed);
+            if is_rate_limited {
+                return Err(format!("solana rpc http 429: {err}"));
+            }
             return Err(format!("solana rpc error: {err}"));
         }
+        self.clear_endpoint_429_cooldown(url);
         Ok(body.get("result").cloned().unwrap_or(Value::Null))
     }
 
@@ -604,26 +681,73 @@ impl ChainClient {
         }
         let start = self.solana_rr.fetch_add(1, Ordering::Relaxed) % endpoints.len();
         let mut last_err = String::from("solana rpc request failed");
+        let mut tried_any = false;
 
         for offset in 0..endpoints.len() {
             let idx = (start + offset) % endpoints.len();
             let Some(url) = endpoints.get(idx) else {
                 continue;
             };
+            if self.is_endpoint_rate_limited(url) {
+                continue;
+            }
+            tried_any = true;
             match self.solana_rpc_single(url, method, params).await {
                 Ok(v) => return Ok(v),
                 Err(err) => last_err = err,
             }
         }
+        if !tried_any {
+            // If a single primary endpoint has no backup configured, allow a single probe
+            // so transient 429 bursts can recover on subsequent client retries.
+            if self.config.solana_backup_rpc_url.is_none()
+                && endpoints.len() == 1
+                && let Some(url) = endpoints.first()
+            {
+                return self.solana_rpc_single(url, method, params).await;
+            }
+            return Err("solana rpc http 429 (all primary endpoints in cooldown)".to_string());
+        }
         Err(last_err)
     }
 
     async fn solana_rpc(&self, method: &str, params: Value) -> Result<Value, String> {
-        let Some(ref backup_url) = self.config.solana_backup_rpc_url else {
+        let backup_url = self.config.solana_backup_rpc_url.as_deref();
+        let all_primaries_cooled = !self.config.solana_rpc_endpoints.is_empty()
+            && self
+                .config
+                .solana_rpc_endpoints
+                .iter()
+                .all(|u| self.is_endpoint_rate_limited(u));
+
+        if all_primaries_cooled
+            && let Some(backup) = backup_url
+            && !self.is_endpoint_rate_limited(backup)
+        {
+            return match self.solana_rpc_single(backup, method, &params).await {
+                Ok(v) => {
+                    self.hedge_wins_backup.fetch_add(1, Ordering::Relaxed);
+                    Ok(v)
+                }
+                Err(err) => Err(err),
+            };
+        }
+
+        let Some(backup_url) = backup_url else {
             return self.solana_rpc_pool(method, &params).await;
         };
-        if self.config.rpc_hedge_delay_ms == 0 {
-            return self.solana_rpc_pool(method, &params).await;
+        if self.config.rpc_hedge_delay_ms == 0 || self.is_endpoint_rate_limited(backup_url) {
+            let res = self.solana_rpc_pool(method, &params).await;
+            if res.is_ok() || self.is_endpoint_rate_limited(backup_url) {
+                return res;
+            }
+            return match self.solana_rpc_single(backup_url, method, &params).await {
+                Ok(v) => {
+                    self.hedge_wins_backup.fetch_add(1, Ordering::Relaxed);
+                    Ok(v)
+                }
+                Err(_) => res,
+            };
         }
         let delay = Duration::from_millis(self.config.rpc_hedge_delay_ms);
         let primary_fut = self.solana_rpc_pool(method, &params);
@@ -632,6 +756,9 @@ impl ChainClient {
         tokio::select! {
             res = &mut primary_fut => {
                 if res.is_ok() {
+                    return res;
+                }
+                if self.is_endpoint_rate_limited(backup_url) {
                     return res;
                 }
                 match self.solana_rpc_single(backup_url, method, &params).await {
@@ -766,7 +893,8 @@ impl ChainClient {
             match self.solana_rpc(method, params.clone()).await {
                 Ok(v) => return Ok(v),
                 Err(err) => {
-                    let retryable = err.contains("http 429")
+                    let retryable = (err.contains("http 429")
+                        && self.has_uncooled_solana_endpoint())
                         || err.contains("http 5")
                         || err.contains("transport error");
                     last_err = err;
@@ -1287,19 +1415,26 @@ impl ChainClient {
             return ReadOutcome::Found(total);
         }
 
-        // Helius fast path: bulk `getTransactionsForAddress` fetches 100 full txs per RPC call.
-        if self.config.helius_enabled {
-            self.try_fetch_session_via_helius_gtfa(
-                session_pda,
-                writer_pubkey,
-                resolved_total,
-                &mut present,
-            )
-            .await;
+        // Helius fast path: bulk `getTransactionsForAddress` fetches up to 1000 full txs per RPC
+        // call (10-credit floor, so skip small 1..9 chunk sessions).
+        if self.config.helius_enabled && resolved_total.is_none_or(|t| t >= GTFA_MIN_CHUNKS) {
+            let gtfa_rate_limited = self
+                .try_fetch_session_via_helius_gtfa(
+                    session_pda,
+                    writer_pubkey,
+                    resolved_total,
+                    &mut present,
+                )
+                .await;
             if let Some(total) = resolved_total
                 && present.len() == total
             {
                 return ReadOutcome::Found(total);
+            }
+            if gtfa_rate_limited && !self.has_uncooled_solana_endpoint() {
+                return ReadOutcome::TransientError(format!(
+                    "helius getTransactionsForAddress rate limited (429) for session {session_pda}"
+                ));
             }
         }
 
@@ -1510,7 +1645,7 @@ impl ChainClient {
         writer_pubkey: &str,
         resolved_total: Option<usize>,
         present: &mut HashSet<u32>,
-    ) {
+    ) -> bool {
         let helius_urls: Vec<&str> = self
             .config
             .solana_rpc_endpoints
@@ -1519,38 +1654,54 @@ impl ChainClient {
             .filter(|u| u.contains("helius-rpc.com") || u.contains("helius.dev"))
             .collect();
         if helius_urls.is_empty() {
-            return;
+            return false;
         }
 
         const GTFA_PAGE_MAX_ATTEMPTS: usize = 4;
         let mut pagination_token: Option<String> = None;
-        let max_pages = resolved_total.map_or(1000, |t| {
-            t.div_ceil(100).saturating_mul(2).saturating_add(100)
+        let max_pages = resolved_total.map_or(200, |t| {
+            t.div_ceil(GTFA_PAGE_LIMIT)
+                .saturating_mul(2)
+                .saturating_add(20)
         });
         let mut endpoint_cursor = 0usize;
         for _ in 0..max_pages {
             let mut opts = json!({
-                "limit": 100,
+                "limit": GTFA_PAGE_LIMIT,
                 "transactionDetails": "full",
                 "maxSupportedTransactionVersion": 1,
+                "filters": { "status": "succeeded" },
             });
             if let Some(ref tok) = pagination_token {
                 opts["paginationToken"] = Value::String(tok.clone());
             }
             let params = json!([session_pda, opts]);
             let mut page_res: Option<Value> = None;
+            let mut saw_rate_limit = false;
             for attempt in 0..GTFA_PAGE_MAX_ATTEMPTS {
-                let url = helius_urls[(endpoint_cursor + attempt) % helius_urls.len()];
+                let Some(next_idx) = (0..helius_urls.len())
+                    .map(|off| (endpoint_cursor + off) % helius_urls.len())
+                    .find(|&i| !self.is_endpoint_rate_limited(helius_urls[i]))
+                else {
+                    saw_rate_limit = true;
+                    break;
+                };
+                let url = helius_urls[next_idx];
                 match self
                     .solana_rpc_single(url, "getTransactionsForAddress", &params)
                     .await
                 {
                     Ok(v) => {
-                        endpoint_cursor = (endpoint_cursor + attempt) % helius_urls.len();
+                        endpoint_cursor = next_idx;
                         page_res = Some(v);
                         break;
                     }
                     Err(e) => {
+                        if e.contains("http 429") {
+                            saw_rate_limit = true;
+                            endpoint_cursor = (next_idx + 1) % helius_urls.len();
+                            continue;
+                        }
                         let non_retryable = e.contains("-32601")
                             || e.contains("Method not found")
                             || e.contains("solana rpc http 401")
@@ -1564,10 +1715,10 @@ impl ChainClient {
                 }
             }
             let Some(res) = page_res else {
-                return;
+                return saw_rate_limit;
             };
             let Some(data) = res.get("data").and_then(Value::as_array) else {
-                return;
+                return false;
             };
             let mut batch = Vec::new();
             for tx in data {
@@ -1613,6 +1764,7 @@ impl ChainClient {
             }
             pagination_token = next_token;
         }
+        false
     }
 
     async fn read_solana_send_code_chain(
@@ -2803,9 +2955,24 @@ impl ChainClient {
         table_pda: &str,
         wallet: &str,
     ) -> Result<Option<GateCheckOutput>, String> {
-        let meta = self
-            .solana_rpc("iq_getTableMeta", json!([table_pda]))
-            .await?;
+        if self.solana_table_meta_unsupported.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let meta = match self
+            .solana_rpc_pool("iq_getTableMeta", &json!([table_pda]))
+            .await
+        {
+            Ok(v) => v,
+            Err(err)
+                if err.contains("-32601")
+                    || err.to_ascii_lowercase().contains("method not found") =>
+            {
+                self.solana_table_meta_unsupported
+                    .store(true, Ordering::Relaxed);
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
         if meta.is_null() {
             return Ok(None);
         }
@@ -2876,8 +3043,61 @@ impl ChainClient {
         }))
     }
 
+    async fn verify_iq_program_owner(&self, pda: &str) -> Result<bool, String> {
+        let now = Instant::now();
+        {
+            let mut cache = self
+                .iq_pda_owner_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(&(is_iq, expires_at)) = cache.get(pda) {
+                if now < expires_at {
+                    return Ok(is_iq);
+                }
+                cache.remove(pda);
+            }
+        }
+
+        let res = self
+            .solana_rpc(
+                "getAccountInfo",
+                json!([pda, { "encoding": "base64", "dataSlice": { "offset": 0, "length": 0 } }]),
+            )
+            .await?;
+        let is_iq = res
+            .pointer("/value/owner")
+            .and_then(Value::as_str)
+            .is_some_and(|owner| owner == IQLABS_PROGRAM_ID_STR);
+        let ttl = if is_iq {
+            PDA_OWNER_POSITIVE_TTL
+        } else {
+            PDA_OWNER_NEGATIVE_TTL
+        };
+        let expires_at = Instant::now() + ttl;
+        let mut cache = self
+            .iq_pda_owner_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.len() >= PDA_OWNER_CACHE_MAX_ENTRIES && !cache.contains_key(pda) {
+            let now_evict = Instant::now();
+            cache.retain(|_, (_, exp)| now_evict < *exp);
+            if cache.len() >= PDA_OWNER_CACHE_MAX_ENTRIES
+                && let Some(oldest_key) = cache
+                    .iter()
+                    .min_by_key(|(_, (_, exp))| *exp)
+                    .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest_key);
+            }
+        }
+        cache.insert(pda.to_string(), (is_iq, expires_at));
+        Ok(is_iq)
+    }
+
     /// Scans recent confirmed Solana signatures for `table_pda` via `getSignaturesForAddress`
     /// (optionally older than `before`) and verifies any unseen rows via `verify_solana_notify_tx`.
+    /// Verifies IQ program ownership on uncached PDAs, caches non-row/failed signatures in SQLite,
+    /// and passes `until` with a high-water signature cursor so head refreshes never re-scan old sigs.
     pub async fn fetch_recent_solana_table_rows(
         &self,
         table_pda: &str,
@@ -2885,11 +3105,30 @@ impl ChainClient {
         before: Option<&str>,
         known_tx_ids: &HashSet<String>,
     ) -> Result<Vec<(String, Value, Option<String>, Option<i64>)>, String> {
-        let mut cfg = serde_json::Map::new();
-        cfg.insert("limit".to_string(), json!(limit.clamp(1, 100)));
-        if let Some(before_sig) = before.map(str::trim).filter(|s| !s.is_empty()) {
-            cfg.insert("before".to_string(), json!(before_sig));
+        let sync_state = self
+            .cache
+            .get_solana_table_sync_state(table_pda)
+            .ok()
+            .flatten();
+        if known_tx_ids.is_empty()
+            && sync_state.is_none()
+            && !self.verify_iq_program_owner(table_pda).await?
+        {
+            return Ok(Vec::new());
         }
+
+        let effective_limit = limit.clamp(1, 100);
+        let before_trimmed = before.map(str::trim).filter(|s| !s.is_empty());
+        let mut cfg = serde_json::Map::new();
+        cfg.insert("limit".to_string(), json!(effective_limit));
+        if let Some(before_sig) = before_trimmed {
+            cfg.insert("before".to_string(), json!(before_sig));
+        } else if let Some((ref head_sig, scanned_limit)) = sync_state
+            && effective_limit <= scanned_limit
+        {
+            cfg.insert("until".to_string(), json!(head_sig));
+        }
+
         let res = self
             .solana_rpc(
                 "getSignaturesForAddress",
@@ -2899,25 +3138,61 @@ impl ChainClient {
         let Some(entries) = res.as_array() else {
             return Ok(Vec::new());
         };
+        let non_row_sigs = self
+            .cache
+            .list_solana_table_non_row_sigs(table_pda)
+            .unwrap_or_default();
+
         let mut discovered = Vec::new();
+        let mut new_non_row_sigs = Vec::new();
+        let mut first_sig: Option<String> = None;
+        let mut had_transient_error = false;
         for entry in entries {
-            if entry.get("err").is_some_and(|e| !e.is_null()) {
-                continue;
-            }
             let Some(sig) = entry.get("signature").and_then(Value::as_str) else {
                 continue;
             };
-            if known_tx_ids.contains(sig) {
+            if first_sig.is_none() {
+                first_sig = Some(sig.to_string());
+            }
+            if entry.get("err").is_some_and(|e| !e.is_null()) {
+                if !non_row_sigs.contains(sig) {
+                    new_non_row_sigs.push(sig.to_string());
+                }
                 continue;
             }
-            if let NotifyVerification::Verified {
-                row,
-                signer,
-                block_time,
-            } = self.verify_solana_notify_tx(table_pda, sig).await
-            {
-                discovered.push((sig.to_string(), row, signer, block_time));
+            if known_tx_ids.contains(sig) || non_row_sigs.contains(sig) {
+                continue;
             }
+            match self.verify_solana_notify_tx(table_pda, sig).await {
+                NotifyVerification::Verified {
+                    row,
+                    signer,
+                    block_time,
+                } => {
+                    discovered.push((sig.to_string(), row, signer, block_time));
+                }
+                NotifyVerification::FailedOnChain(_) | NotifyVerification::ForeignTable(_) => {
+                    new_non_row_sigs.push(sig.to_string());
+                }
+                NotifyVerification::Unindexed | NotifyVerification::TransientRpcError(_) => {
+                    had_transient_error = true;
+                }
+            }
+        }
+        if !new_non_row_sigs.is_empty() {
+            let _ = self
+                .cache
+                .record_solana_table_non_row_sigs(table_pda, &new_non_row_sigs);
+        }
+        if before_trimmed.is_none()
+            && !had_transient_error
+            && let Some(head_sig) = first_sig
+        {
+            let new_scanned =
+                sync_state.map_or(effective_limit, |(_, prev)| prev.max(effective_limit));
+            let _ = self
+                .cache
+                .set_solana_table_sync_state(table_pda, &head_sig, new_scanned);
         }
         Ok(discovered)
     }
@@ -4242,8 +4517,8 @@ mod tests {
                                             st.gtfa_page2_attempts.fetch_add(1, Ordering::SeqCst);
                                         if n == 0 {
                                             return (
-                                                StatusCode::TOO_MANY_REQUESTS,
-                                                axum::Json(json!({ "error": "429" })),
+                                                StatusCode::SERVICE_UNAVAILABLE,
+                                                axum::Json(json!({ "error": "503" })),
                                             );
                                         }
                                         // Return chunk 1 only so chunk 2 exercises the cached-sig-skipping fallback
@@ -4358,11 +4633,11 @@ mod tests {
         };
 
         let outcome = client
-            .ensure_session_chunks_in_cache(&session, &writer, Some(3))
+            .ensure_session_chunks_in_cache(&session, &writer, None)
             .await;
         assert!(matches!(outcome, ReadOutcome::Found(3)));
 
-        // Page 2 had to retry once after 429 (2 attempts total) despite short page 1 (< 100 items)
+        // Page 2 had to retry once after 503 (2 attempts total) despite short page 1 (< 1000 items)
         assert_eq!(mock_state.gtfa_page2_attempts.load(Ordering::SeqCst), 2);
         // Chunks 0 and 1 were cached by gTFA, so fallback getTransaction MUST ONLY fetch sig2!
         let fetched = mock_state

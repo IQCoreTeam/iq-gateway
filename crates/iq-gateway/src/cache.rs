@@ -23,12 +23,14 @@ pub const MAX_SEARCH_TOKENS: usize = 16;
 pub const VACUUM_BUSY_TIMEOUT_MS: i64 = 5_000;
 
 /// Explicit per-type cache TTLs in seconds.
-pub const TTL_ROWS_SECS: u64 = 60;
+pub const TTL_ROWS_SECS: u64 = 300;
 pub const TTL_INDEX_SECS: u64 = 120;
-pub const TTL_SNS_SECS: u64 = 300;
+pub const TTL_SNS_SECS: u64 = 1800;
 pub const TTL_ENS_SECS: u64 = 300;
 pub const TTL_USER_SECS: u64 = 120;
-pub const TTL_PERMANENT_MISS_SECS: u64 = 30;
+pub const TTL_PERMANENT_MISS_SECS: u64 = 300;
+const MEM_CACHE_MAX_ENTRIES: usize = 2048;
+const MAX_NON_ROW_SIGS_PER_TABLE: i64 = 2_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CacheEntryType {
@@ -304,6 +306,7 @@ enum MemValue {
 struct MemEntry {
     value: MemValue,
     expires_at: Option<i64>,
+    last_used: u64,
 }
 
 pub struct CacheStore {
@@ -312,6 +315,7 @@ pub struct CacheStore {
     max_bytes: u64,
     conn: Mutex<Connection>,
     mem: Mutex<HashMap<String, MemEntry>>,
+    mem_clock: AtomicU64,
     tracked_bytes: AtomicU64,
     tracked_entries: AtomicU64,
     media_write_seq: AtomicU64,
@@ -370,6 +374,22 @@ impl CacheStore {
             );
             CREATE INDEX IF NOT EXISTS idx_durable_rows_table
                 ON durable_row_index(network, dbroot, table_name, block_time DESC);
+
+            CREATE TABLE IF NOT EXISTS solana_table_non_row_sigs (
+                table_pda TEXT NOT NULL,
+                tx_sig TEXT NOT NULL,
+                recorded_at INTEGER NOT NULL,
+                PRIMARY KEY (table_pda, tx_sig)
+            );
+            CREATE INDEX IF NOT EXISTS idx_solana_table_non_row_recorded
+                ON solana_table_non_row_sigs(table_pda, recorded_at DESC);
+
+            CREATE TABLE IF NOT EXISTS solana_table_sync_state (
+                table_pda TEXT PRIMARY KEY,
+                head_sig TEXT NOT NULL,
+                scanned_limit INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
 
             CREATE TABLE IF NOT EXISTS evm_table_sync_state (
                 network TEXT NOT NULL,
@@ -506,6 +526,7 @@ impl CacheStore {
             max_bytes: max_bytes.max(1024),
             conn: Mutex::new(conn),
             mem: Mutex::new(HashMap::new()),
+            mem_clock: AtomicU64::new(1),
             tracked_bytes: AtomicU64::new(u64::try_from(initial_bytes).unwrap_or(0)),
             tracked_entries: AtomicU64::new(u64::try_from(initial_entries).unwrap_or(0)),
             media_write_seq: AtomicU64::new(1),
@@ -705,17 +726,18 @@ impl CacheStore {
         let full_key = format!("{}:{key}", entry_type.as_str());
 
         if let Ok(mut mem) = self.mem.lock()
-            && let Some(entry) = mem.get(&full_key).cloned()
+            && let Some(entry) = mem.get_mut(&full_key)
         {
             if entry.expires_at.is_some_and(|exp| now >= exp) {
                 mem.remove(&full_key);
             } else {
-                return match entry.value {
+                entry.last_used = self.mem_clock.fetch_add(1, Ordering::Relaxed);
+                return match &entry.value {
                     MemValue::Bytes(bytes) => {
                         self.metrics
                             .cache_hits_total
                             .fetch_add(1, Ordering::Relaxed);
-                        Ok(Some(ReadOutcome::Found(bytes)))
+                        Ok(Some(ReadOutcome::Found(bytes.clone())))
                     }
                     MemValue::PermanentMiss => {
                         self.metrics
@@ -751,15 +773,12 @@ impl CacheStore {
                     );
                 }
                 if let Ok(mut mem) = self.mem.lock() {
-                    if mem.len() > 2048 {
-                        mem.clear();
-                    }
-                    mem.insert(
+                    self.insert_mem_bounded(
+                        &mut mem,
                         full_key,
-                        MemEntry {
-                            value: MemValue::Bytes(bytes.clone()),
-                            expires_at,
-                        },
+                        MemValue::Bytes(bytes.clone()),
+                        expires_at,
+                        now,
                     );
                 }
                 self.metrics
@@ -775,21 +794,47 @@ impl CacheStore {
         Ok(None)
     }
 
+    fn insert_mem_bounded(
+        &self,
+        mem: &mut HashMap<String, MemEntry>,
+        key: String,
+        value: MemValue,
+        expires_at: Option<i64>,
+        now: i64,
+    ) {
+        if !mem.contains_key(&key) && mem.len() >= MEM_CACHE_MAX_ENTRIES {
+            mem.retain(|_, entry| !entry.expires_at.is_some_and(|exp| now >= exp));
+            while mem.len() >= MEM_CACHE_MAX_ENTRIES {
+                let Some(lru_key) = mem
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                mem.remove(&lru_key);
+            }
+        }
+        let last_used = self.mem_clock.fetch_add(1, Ordering::Relaxed);
+        mem.insert(
+            key,
+            MemEntry {
+                value,
+                expires_at,
+                last_used,
+            },
+        );
+    }
+
     /// Persists a `PermanentMiss` into short-lived negative L1 memory cache ONLY.
     /// `TransientError` is structurally excluded from this method so transient RPC
     /// outages (429/503/timeout) can NEVER poison the cache.
     pub fn record_permanent_miss(&self, entry_type: CacheEntryType, key: &str) {
         let now = now_unix_secs();
         let full_key = format!("{}:{key}", entry_type.as_str());
-        let exp = now.saturating_add(i64::try_from(TTL_PERMANENT_MISS_SECS).unwrap_or(30));
+        let exp = now.saturating_add(i64::try_from(TTL_PERMANENT_MISS_SECS).unwrap_or(300));
         if let Ok(mut mem) = self.mem.lock() {
-            mem.insert(
-                full_key,
-                MemEntry {
-                    value: MemValue::PermanentMiss,
-                    expires_at: Some(exp),
-                },
-            );
+            self.insert_mem_bounded(&mut mem, full_key, MemValue::PermanentMiss, Some(exp), now);
         }
     }
 
@@ -917,15 +962,12 @@ impl CacheStore {
         );
 
         if let Ok(mut mem) = self.mem.lock() {
-            if mem.len() > 2048 {
-                mem.clear();
-            }
-            mem.insert(
+            self.insert_mem_bounded(
+                &mut mem,
                 full_key,
-                MemEntry {
-                    value: MemValue::Bytes(bytes.to_vec()),
-                    expires_at,
-                },
+                MemValue::Bytes(bytes.to_vec()),
+                expires_at,
+                now,
             );
         }
 
@@ -1453,6 +1495,103 @@ impl CacheStore {
             )
             .optional()?;
         Ok(found.is_some())
+    }
+
+    pub fn list_solana_table_non_row_sigs(
+        &self,
+        table_pda: &str,
+    ) -> Result<HashSet<String>, CacheError> {
+        let conn = self.conn.lock().map_err(|_| CacheError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT tx_sig FROM solana_table_non_row_sigs
+             WHERE table_pda = ?1
+             ORDER BY recorded_at DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![table_pda, MAX_NON_ROW_SIGS_PER_TABLE], |r| {
+            r.get::<_, String>(0)
+        })?;
+        let mut out = HashSet::new();
+        for row in rows {
+            out.insert(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn record_solana_table_non_row_sigs(
+        &self,
+        table_pda: &str,
+        sigs: &[String],
+    ) -> Result<(), CacheError> {
+        if sigs.is_empty() {
+            return Ok(());
+        }
+        let now = now_unix_secs();
+        let mut conn = self.conn.lock().map_err(|_| CacheError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO solana_table_non_row_sigs(table_pda, tx_sig, recorded_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(table_pda, tx_sig) DO UPDATE SET recorded_at = excluded.recorded_at",
+            )?;
+            for sig in sigs {
+                stmt.execute(params![table_pda, sig, now])?;
+            }
+        }
+        tx.execute(
+            "DELETE FROM solana_table_non_row_sigs
+             WHERE table_pda = ?1
+               AND tx_sig NOT IN (
+                   SELECT tx_sig FROM solana_table_non_row_sigs
+                   WHERE table_pda = ?1
+                   ORDER BY recorded_at DESC, tx_sig DESC
+                   LIMIT ?2
+               )",
+            params![table_pda, MAX_NON_ROW_SIGS_PER_TABLE],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_solana_table_sync_state(
+        &self,
+        table_pda: &str,
+    ) -> Result<Option<(String, usize)>, CacheError> {
+        let conn = self.conn.lock().map_err(|_| CacheError::LockPoisoned)?;
+        let found = conn
+            .query_row(
+                "SELECT head_sig, scanned_limit FROM solana_table_sync_state WHERE table_pda = ?1",
+                params![table_pda],
+                |r| {
+                    let sig: String = r.get(0)?;
+                    let limit_raw: i64 = r.get(1)?;
+                    Ok((sig, usize::try_from(limit_raw).unwrap_or(0)))
+                },
+            )
+            .optional()?;
+        Ok(found)
+    }
+
+    pub fn set_solana_table_sync_state(
+        &self,
+        table_pda: &str,
+        head_sig: &str,
+        scanned_limit: usize,
+    ) -> Result<(), CacheError> {
+        let now = now_unix_secs();
+        let limit_i64 = i64::try_from(scanned_limit).unwrap_or(100);
+        let conn = self.conn.lock().map_err(|_| CacheError::LockPoisoned)?;
+        conn.execute(
+            "INSERT INTO solana_table_sync_state(table_pda, head_sig, scanned_limit, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(table_pda) DO UPDATE SET
+               head_sig = excluded.head_sig,
+               scanned_limit = excluded.scanned_limit,
+               updated_at = excluded.updated_at",
+            params![table_pda, head_sig, limit_i64, now],
+        )?;
+        Ok(())
     }
 
     pub fn get_evm_table_sync_state(

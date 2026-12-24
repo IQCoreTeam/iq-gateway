@@ -17,7 +17,7 @@ Use this skill whenever a human asks you to deploy, upgrade, migrate, or verify 
    - **Local Dev / Mainnet Read-Only Test** (zero spend, runs on `localhost:3000`).
 2. **Which RPC & speed profile do you want?**
    - **Free / \$0 RPC Mode (Great for starting):** Uses Solana Foundation's free public Blockzilla R2 archive for 0-RPC historical backfill + public Solana RPC (`https://api.mainnet-beta.solana.com`) for live reads.
-   - **Fast Production Mode (Recommended):** Dedicated revocable **Helius API key** (`HELIUS_API_KEY`) + backup hedged RPC (`SOLANA_BACKUP_RPC_URL` + `RPC_HEDGE_DELAY_MS=350`) + optional Blockzilla `getBlock` fallback (`BLOCKZILLA_GETBLOCK_URL`).
+   - **Fast Production Mode (Recommended):** Dedicated revocable **Helius API key** (`HELIUS_API_KEY`) + backup hedged RPC (`SOLANA_BACKUP_RPC_URL` + `RPC_HEDGE_DELAY_MS=800`) + optional Blockzilla `getBlock` fallback (`BLOCKZILLA_GETBLOCK_URL`).
    - **Full SolTube Upload Node:** Production Mode + **Embedded QUIC TPU Relay** (`IQ_TPU_MODE=mainnet` + `IQ_TPU_CONFIRM_MAINNET_SEND=1`) + **Verified Staged Ingest** (`IQ_STAGED_CHUNK_DIR=/app/cache/staged`) → `0` `getTransaction` chunk reads on big video uploads.
 3. **Domain & Isolation:**
    - Custom domain (e.g. `gateway.yourdomain.com`) behind Cloudflare (`Full (Strict)` SSL) or direct Caddy HTTPS.
@@ -59,7 +59,7 @@ SOLANA_RPC_ENDPOINT=https://api.mainnet-beta.solana.com
 # Recommended for production: dedicated revocable Helius key + hedged backup RPC
 # HELIUS_API_KEY=<REVOCABLE_KEY>
 # SOLANA_BACKUP_RPC_URL=https://solana-rpc.publicnode.com
-# RPC_HEDGE_DELAY_MS=350
+# RPC_HEDGE_DELAY_MS=800
 
 # Blockzilla 0-RPC historical archive (Solana Foundation free public R2)
 BLOCKZILLA_ARCHIVE_URL=https://pub-97348740d6ef467aa2f1b4b62daa98dc.r2.dev/compact-v2/blockzilla-20261004
@@ -68,6 +68,7 @@ BLOCKZILLA_ARCHIVE_URL=https://pub-97348740d6ef467aa2f1b4b62daa98dc.r2.dev/compa
 
 # Optional: Verified Staged Ingest + Embedded QUIC TPU (Rust v2 single binary)
 # IQ_STAGED_CHUNK_DIR=/app/cache/staged
+# IQ_TPU_RPC_URL=https://api.mainnet-beta.solana.com
 # IQ_TPU_MODE=mainnet
 # IQ_TPU_CONFIRM_MAINNET_SEND=1
 
@@ -161,7 +162,7 @@ services:
       - SOLANA_CLUSTER=mainnet-beta
       - SOLANA_RPC_ENDPOINT=https://api.mainnet-beta.solana.com
       - SOLANA_BACKUP_RPC_URL=https://solana-rpc.publicnode.com
-      - RPC_HEDGE_DELAY_MS=350
+      - RPC_HEDGE_DELAY_MS=800
       - BLOCKZILLA_ARCHIVE_URL=https://pub-97348740d6ef467aa2f1b4b62daa98dc.r2.dev/compact-v2/blockzilla-20261004
       # Add dedicated revocable HELIUS_API_KEY and ADMIN_TOKEN in Akash Console only (never commit!)
     params:

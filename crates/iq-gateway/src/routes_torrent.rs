@@ -14,8 +14,8 @@ use crate::chain::ChainAsset;
 use crate::config::NetworkMode;
 use crate::media::{extract_media_data_url, parse_session_patch_v1, stream_media_to_disk};
 use crate::routes::{
-    AppState, DataQuery, blocked_451_response, insert_header, json_error, load_asset_read_through,
-    resolve_validated_tx_network,
+    AppState, DataQuery, allow_fresh_bypass, blocked_451_response, insert_header, json_error,
+    load_asset_read_through, resolve_validated_tx_network,
 };
 use crate::routes_media::{load_media_read_through, try_parse_disk_record_patch_manifest};
 use crate::site_chunked::{ChunkedSiteFile, parse_chunk_object_ref, parse_chunked_site_file};
@@ -618,7 +618,7 @@ pub(crate) async fn torrent_handler(
         Err(resp) => return resp,
     };
 
-    let fresh = matches!(query.fresh.as_deref(), Some("1" | "true"));
+    let fresh = allow_fresh_bypass(&state, net, &headers, query.fresh.as_deref());
     let meta = match resolve_torrent_meta(&state, net, sig, fresh).await {
         Ok(m) => m,
         Err(resp) => return resp,

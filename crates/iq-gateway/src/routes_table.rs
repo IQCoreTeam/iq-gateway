@@ -476,7 +476,7 @@ fn spawn_solana_head_refresh(
     limit: usize,
     include_index_fields: bool,
 ) {
-    if !should_refresh_head(&state, &page_key) {
+    if !should_refresh_head(&state, &pda) {
         return;
     }
     tokio::spawn(async move {
@@ -485,10 +485,10 @@ fn spawn_solana_head_refresh(
         let page_key_ref = page_key.clone();
         let _ = state
             .inflight_head_refresh
-            .run(&page_key, move || async move {
+            .run(&pda, move || async move {
                 let known: HashSet<String> = state_ref
                     .cache
-                    .list_durable_rows("solana", "", &pda_ref, limit)
+                    .list_durable_rows("solana", "", &pda_ref, limit.max(100))
                     .map(|recs| recs.into_iter().map(|r| r.tx_id).collect())
                     .unwrap_or_default();
                 let Ok(discovered) = state_ref
@@ -502,6 +502,9 @@ fn spawn_solana_head_refresh(
                     return;
                 }
                 persist_discovered_solana_rows(&state_ref.cache, &pda_ref, discovered);
+                state_ref
+                    .cache
+                    .invalidate_prefix(CacheEntryType::Rows, &format!("solana:{pda_ref}"));
                 if let Ok(records) = state_ref
                     .cache
                     .list_durable_rows("solana", "", &pda_ref, limit)
@@ -613,13 +616,18 @@ async fn serve_solana_table_page(
         }
     }
 
+    let known_limit = if before_cursor.is_none() {
+        limit.max(100)
+    } else {
+        limit
+    };
     let existing = match state.cache.list_durable_rows_filtered(
         "solana",
         "",
         &pda,
         None,
         before_cursor.as_deref(),
-        limit,
+        known_limit,
     ) {
         Ok(r) => r,
         Err(err) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
@@ -630,6 +638,13 @@ async fn serve_solana_table_page(
         .fetch_recent_solana_table_rows(&pda, limit.min(100), before_cursor.as_deref(), &known)
         .await
     {
+        if before_cursor.is_none() {
+            let mut map = state
+                .head_refresh_at
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.insert(pda.clone(), Instant::now());
+        }
         persist_discovered_solana_rows(&state.cache, &pda, discovered);
     }
 
