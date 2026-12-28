@@ -1,4 +1,4 @@
-export { readAsset, declaredEncodedSize, listUserAssets, listUserSessions, readUserState, fetchUserConnections, fetchSignatureIndex, readRowsBySignatures, fetchRecentSignatures, readSingleRow, readMultipleRows, generateETag, decodeAssetData, detectImageType, parseRecord, getRpcMetrics } from "./reader";
+export { readAsset, declaredEncodedSize, declaredMediaMeta, listUserAssets, listUserSessions, readUserState, fetchUserConnections, fetchSignatureIndex, readRowsBySignatures, fetchRecentSignatures, readSingleRow, readMultipleRows, generateETag, decodeAssetData, detectImageType, parseRecord, getRpcMetrics } from "./reader";
 export { isHeliusEnabled, HELIUS_RPC, heliusGetTransactionsForAddress, heliusGetTransactionsForAddressPage } from "./helius";
 export { getSignerSigs } from "./signer-index";
 export { readTableMeta, getTableMetaCached } from "./meta";
