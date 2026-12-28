@@ -293,6 +293,13 @@ fn test_tpu_and_sender_env_and_cli_config_parsing() -> TestResult {
         TpuConfig::from_env_with(|k| bad_sleep.get(k).map(|v| (*v).to_string()), None, true);
     assert_eq!(cfg_bad_sleep.idle_sleep_secs, 60);
 
+    let inflight = BTreeMap::from([("IQ_TPU_MAX_INFLIGHT", "64")]);
+    assert_eq!(
+        TpuConfig::from_env_with(|k| inflight.get(k).map(|v| (*v).to_string()), None, true)
+            .max_inflight_requests,
+        64
+    );
+
     let sender_env = BTreeMap::from([
         ("BIND_ADDR", "127.0.0.1:3999"),
         ("IQ_TPU_MODE", "local-mock"),

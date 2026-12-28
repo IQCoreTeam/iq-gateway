@@ -109,6 +109,12 @@ impl TpuConfig {
         {
             cfg.stage_max_bytes = bytes;
         }
+        if let Some(raw) = get_env("IQ_TPU_MAX_INFLIGHT")
+            && let Ok(n) = raw.trim().parse::<usize>()
+            && n > 0
+        {
+            cfg.max_inflight_requests = n;
+        }
         if let Some(raw) = get_env("IQ_TPU_IDLE_SLEEP_SECS")
             && let Ok(secs) = raw.trim().parse::<u64>()
         {

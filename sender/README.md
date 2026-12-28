@@ -67,6 +67,7 @@ docker run --rm -p 3001:3001 \
 | `IQ_TPU_RPC_URL` | `SOLANA_RPC_URL` / `SOLANA_RPC_ENDPOINT` / public mainnet | Solana RPC URL used for `getClusterNodes`, `getSlot`, and `getSlotLeaders` |
 | `SOLANA_RPC_URL` | unset | Fallback RPC URL if `IQ_TPU_RPC_URL` is unset |
 | `IQ_TPU_IDLE_SLEEP_SECS` | `60` | Seconds of inactivity before clearing topology and sleeping with 0 RPC calls; set to `0` for always-warm 24/7 polling |
+| `IQ_TPU_MAX_INFLIGHT` | `16` | HTTP requests handled at once; further requests are refused so the caller falls back to RPC |
 | `IQ_TPU_LOOKAHEAD_SLOTS` | `16` | Leader schedule lookahead window in slots (minimum `4`) |
 | `IQ_TPU_PREFER_FORWARDS` | `0` | Prefer `tpuForwardsQuic` addresses over `tpuQuic` when available |
 | `TPU_IDENTITY_KEYPAIR_PATH` | unset | Path to a 64-byte `solana-keygen` JSON keypair for staked swQoS QUIC client auth (CLI flag: `--tpu-identity-keypair`) |
