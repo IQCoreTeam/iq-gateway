@@ -165,15 +165,14 @@ export async function readAsset(txSig: string) {
 // The encoded length and declared filetype an inscription records in its own
 // finalize transaction, read before any of its chunks. Rebuilding a large file
 // reads thousands of chunks on this single thread, so /media checks this first
-// to reject non-media blobs (e.g. .gguf / application/octet-stream, text/html)
-// before queuing them ahead of real videos.
+// to reject active or non-binary web payloads (e.g. text/html, application/javascript,
+// image/svg+xml, text/plain, application/json, text/css) before queuing them ahead
+// of media and binary model downloads.
 // null when the transaction does not say (a table row, an inline write).
 const CHUNK_CHARS = { v1: 3600, legacy: 850 }; // the SDK's chunk sizes per transaction version
-export interface DeclaredMediaMeta {
-  encodedBytes: number | null;
-  filetype?: string;
-}
-export async function declaredMediaMeta(txSig: string): Promise<DeclaredMediaMeta | null> {
+export async function declaredMediaMeta(
+  txSig: string,
+): Promise<{ encodedBytes: number | null; filetype?: string } | null> {
   try {
     const [{ metadata }, tx] = await Promise.all([
       iqlabs.reader.readInventoryMetadata(txSig),

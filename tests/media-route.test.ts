@@ -1,4 +1,5 @@
 import { test, expect } from "bun:test";
+import { createHash } from "node:crypto";
 import "./helpers/cache-fixture";
 import { Hono } from "hono";
 import bs58 from "bs58";
@@ -199,9 +200,25 @@ test("a size the file declares never refuses it", async () => {
   expect((await app.request(`/media/${id}`)).status).toBe(200);
 });
 
-test("large non-media inscriptions return 415 immediately without entering the rebuild queue", async () => {
-  const modelId = bs58.encode(Buffer.alloc(64, 240));
-  const videoId = bs58.encode(Buffer.alloc(64, 241));
+test("large active/non-binary web payloads return 415 immediately while binary model shards queue and serve cleanly", async () => {
+  const htmlId = bs58.encode(Buffer.alloc(64, 240));
+  const jsonId = bs58.encode(Buffer.alloc(64, 241));
+  const textId = bs58.encode(Buffer.alloc(64, 242));
+  const jsId = bs58.encode(Buffer.alloc(64, 243));
+  const svgId = bs58.encode(Buffer.alloc(64, 244));
+  const cssId = bs58.encode(Buffer.alloc(64, 245));
+  const modelId = bs58.encode(Buffer.alloc(64, 246));
+  const videoId = bs58.encode(Buffer.alloc(64, 247));
+  const metaTypes = new Map<string, { encodedBytes: number; filetype: string }>([
+    [htmlId, { encodedBytes: 30 * 1024 * 1024, filetype: "text/html" }],
+    [jsonId, { encodedBytes: 30 * 1024 * 1024, filetype: "application/json" }],
+    [textId, { encodedBytes: 30 * 1024 * 1024, filetype: "text/plain" }],
+    [jsId, { encodedBytes: 30 * 1024 * 1024, filetype: "application/javascript" }],
+    [svgId, { encodedBytes: 30 * 1024 * 1024, filetype: "image/svg+xml" }],
+    [cssId, { encodedBytes: 30 * 1024 * 1024, filetype: "text/css" }],
+    [modelId, { encodedBytes: 1_270_000_000, filetype: ".gguf" }],
+    [videoId, { encodedBytes: 25 * 1024 * 1024, filetype: "video/mp4" }],
+  ]);
   let metaCalls = 0;
   const readCalls: string[] = [];
   const app = new Hono();
@@ -211,11 +228,11 @@ test("large non-media inscriptions return 415 immediately without entering the r
       network: "solana",
       declaredMediaMeta: async (id: string) => {
         metaCalls++;
-        if (id === modelId) return { encodedBytes: 1_270_000_000, filetype: "application/octet-stream" };
-        return { encodedBytes: 25 * 1024 * 1024, filetype: "video/mp4" };
+        return metaTypes.get(id) ?? null;
       },
       readSingleRow: async (id: string) => {
         readCalls.push(id);
+        if (id === modelId) return { body: "data:application/octet-stream;name=qwen.gguf;base64,AQIDBA==" };
         return { body: "data:video/mp4;base64,AQIDBA==" };
       },
     });
@@ -223,32 +240,194 @@ test("large non-media inscriptions return 415 immediately without entering the r
   });
   app.route("/media", mediaRouter);
 
-  // Non-media binary blob is rejected at once and never invokes readSingleRow
-  expect((await app.request(`/media/${modelId}`)).status).toBe(415);
+  // Active and non-binary web payloads are rejected at once and never invoke readSingleRow
+  for (const rejectedId of [htmlId, jsonId, textId, jsId, svgId, cssId]) {
+    expect((await app.request(`/media/${rejectedId}`)).status).toBe(415);
+  }
   expect(readCalls).toEqual([]);
   // Subsequent requests hit the cached refusal without touching chain metadata again
   const callsAfterFirst = metaCalls;
-  expect((await app.request(`/media/${modelId}`)).status).toBe(415);
+  expect((await app.request(`/media/${htmlId}`)).status).toBe(415);
+  expect((await app.request(`/media/${jsonId}`, { method: "HEAD" })).status).toBe(415);
   expect(metaCalls).toBe(callsAfterFirst);
 
-  // Real video immediately queues and finishes without waiting behind the model
+  // Large binary model shard (.gguf / application/octet-stream) queues cleanly, supports HEAD, and serves as sandboxed attachment
+  const modelHeadPreparing = await app.request(`/media/${modelId}`, { method: "HEAD" });
+  expect(modelHeadPreparing.status).toBe(202);
+  expect(modelHeadPreparing.headers.get("Retry-After")).toBe("5");
+  expect((await modelHeadPreparing.arrayBuffer()).byteLength).toBe(0);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+
+  const digest = createHash("sha256").update(Buffer.from([1, 2, 3, 4])).digest();
+  const modelHeadReady = await app.request(`/media/${modelId}`, { method: "HEAD" });
+  expect(modelHeadReady.status).toBe(200);
+  expect(modelHeadReady.headers.get("Content-Type")).toBe("application/octet-stream");
+  expect(modelHeadReady.headers.get("Content-Disposition")).toBe("attachment");
+  expect(modelHeadReady.headers.get("X-Content-Type-Options")).toBe("nosniff");
+  expect(modelHeadReady.headers.get("Content-Security-Policy")).toBe("default-src 'none'; sandbox");
+  expect(modelHeadReady.headers.get("Content-Length")).toBe("4");
+  expect(modelHeadReady.headers.get("Repr-Digest")).toBe(`sha-256=:${digest.toString("base64")}:`);
+  expect(modelHeadReady.headers.get("X-IQ-Digest")).toBe(`sha256=${digest.toString("hex")}`);
+  expect((await modelHeadReady.arrayBuffer()).byteLength).toBe(0);
+
+  // Real video also queues and serves without Content-Disposition
   expect((await app.request(`/media/${videoId}`)).status).toBe(202);
   await new Promise((resolve) => setTimeout(resolve, 30));
-  expect((await app.request(`/media/${videoId}`)).status).toBe(200);
-  expect(readCalls).toEqual([videoId]);
+  const videoRes = await app.request(`/media/${videoId}`);
+  expect(videoRes.status).toBe(200);
+  expect(videoRes.headers.get("Content-Disposition")).toBeNull();
+  expect(readCalls).toEqual([modelId, videoId]);
 });
 
-test("isDeclaredNonMedia rejects binary/active types while allowing media and JSON/text envelopes", () => {
-  expect(isDeclaredNonMedia("application/octet-stream")).toBe(true);
-  expect(isDeclaredNonMedia("text/html; charset=utf-8")).toBe(true);
-  expect(isDeclaredNonMedia("image/svg+xml")).toBe(true);
-  expect(isDeclaredNonMedia("application/pdf")).toBe(true);
-  expect(isDeclaredNonMedia("video/mp4")).toBe(false);
-  expect(isDeclaredNonMedia("image/webp")).toBe(false);
-  expect(isDeclaredNonMedia("audio/wav")).toBe(false);
-  expect(isDeclaredNonMedia("json")).toBe(false);
-  expect(isDeclaredNonMedia("application/json")).toBe(false);
-  expect(isDeclaredNonMedia("text/plain")).toBe(false);
-  expect(isDeclaredNonMedia(undefined)).toBe(false);
-  expect(isDeclaredNonMedia("")).toBe(false);
+test("application/octet-stream serves sandboxed attachment headers, Range, HEAD, and streaming SHA-256 digests", async () => {
+  const payload = Buffer.from("<script>alert(1)</script>\x00binary-weights");
+  const digest = createHash("sha256").update(payload).digest();
+  const expectedRepr = `sha-256=:${digest.toString("base64")}:`;
+  const expectedIq = `sha256=${digest.toString("hex")}`;
+
+  for (const kind of ["solana", "evm"] as const) {
+    const f = fixture(kind, {
+      body: `data:APPLICATION/OCTET-STREAM;name=evil.html;base64,${payload.toString("base64")}`,
+    });
+
+    const full = await f.app.request(`/media/${f.id}`);
+    expect(full.status).toBe(200);
+    expect(full.headers.get("Content-Type")).toBe("application/octet-stream");
+    expect(full.headers.get("Content-Disposition")).toBe("attachment");
+    expect(full.headers.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(full.headers.get("Content-Security-Policy")).toBe("default-src 'none'; sandbox");
+    expect(full.headers.get("Content-Length")).toBe(String(payload.length));
+    expect(full.headers.get("Repr-Digest")).toBe(expectedRepr);
+    expect(full.headers.get("X-IQ-Digest")).toBe(expectedIq);
+    expect(full.headers.get("Access-Control-Expose-Headers")).toContain("Repr-Digest");
+    expect(full.headers.get("Access-Control-Expose-Headers")).toContain("X-IQ-Digest");
+    expect(full.headers.get("Access-Control-Expose-Headers")).toContain("Content-Disposition");
+    expect(Buffer.from(await full.arrayBuffer()).equals(payload)).toBe(true);
+
+    // Partial 206 keeps Repr-Digest for the full representation and omits X-IQ-Digest
+    const part = await f.app.request(`/media/${f.id}`, { headers: { Range: "bytes=0-7" } });
+    expect(part.status).toBe(206);
+    expect(part.headers.get("Content-Disposition")).toBe("attachment");
+    expect(part.headers.get("Content-Range")).toBe(`bytes 0-7/${payload.length}`);
+    expect(part.headers.get("Content-Length")).toBe("8");
+    expect(part.headers.get("Repr-Digest")).toBe(expectedRepr);
+    expect(part.headers.get("X-IQ-Digest")).toBeNull();
+    expect(Buffer.from(await part.arrayBuffer()).equals(payload.subarray(0, 8))).toBe(true);
+
+    // HEAD full and HEAD Range return empty bodies with exact metadata and digests
+    const headFull = await f.app.request(`/media/${f.id}`, { method: "HEAD" });
+    expect(headFull.status).toBe(200);
+    expect(headFull.headers.get("Content-Disposition")).toBe("attachment");
+    expect(headFull.headers.get("Content-Length")).toBe(String(payload.length));
+    expect(headFull.headers.get("Repr-Digest")).toBe(expectedRepr);
+    expect(headFull.headers.get("X-IQ-Digest")).toBe(expectedIq);
+    expect((await headFull.arrayBuffer()).byteLength).toBe(0);
+
+    const headPart = await f.app.request(`/media/${f.id}`, { method: "HEAD", headers: { Range: "bytes=8-15" } });
+    expect(headPart.status).toBe(206);
+    expect(headPart.headers.get("Content-Range")).toBe(`bytes 8-15/${payload.length}`);
+    expect(headPart.headers.get("Content-Length")).toBe("8");
+    expect(headPart.headers.get("Repr-Digest")).toBe(expectedRepr);
+    expect(headPart.headers.get("X-IQ-Digest")).toBeNull();
+    expect((await headPart.arrayBuffer()).byteLength).toBe(0);
+
+    const badRange = await f.app.request(`/media/${f.id}`, { method: "HEAD", headers: { Range: "bytes=9999-" } });
+    expect(badRange.status).toBe(416);
+    expect(badRange.headers.get("Content-Disposition")).toBe("attachment");
+    expect(badRange.headers.get("Repr-Digest")).toBe(expectedRepr);
+    expect(badRange.headers.get("X-IQ-Digest")).toBeNull();
+
+    expect(f.reads()).toBe(1);
+  }
+});
+
+test("multi-chunk binary shard computes streaming SHA-256 on cold cache HEAD without buffering whole file", async () => {
+  const bytes = Buffer.alloc(7 * 1024 * 1024 + 5);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 29 + (i >> 7)) & 255;
+  const digest = createHash("sha256").update(bytes).digest();
+  const f = fixture("solana", { body: "data:application/octet-stream;name=shard.onnx_data;base64," + bytes.toString("base64") });
+
+  const initial = await f.app.request(`/media/${f.id}`, { method: "HEAD" });
+  expect(initial.status).toBe(200);
+  expect(initial.headers.get("Content-Length")).toBe(String(bytes.length));
+  expect(initial.headers.get("Repr-Digest")).toBe(`sha-256=:${digest.toString("base64")}:`);
+  expect(initial.headers.get("X-IQ-Digest")).toBe(`sha256=${digest.toString("hex")}`);
+  expect((await initial.arrayBuffer()).byteLength).toBe(0);
+
+  mediaCache.clear(); // simulate restart with disk cache warm
+  const afterRestart = await Promise.all(
+    Array.from({ length: 5 }, () => f.app.request(`/media/${f.id}`, { method: "HEAD" })),
+  );
+  for (const res of afterRestart) {
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Content-Disposition")).toBe("attachment");
+    expect(res.headers.get("Content-Length")).toBe(String(bytes.length));
+    expect(res.headers.get("Repr-Digest")).toBe(`sha-256=:${digest.toString("base64")}:`);
+    expect(res.headers.get("X-IQ-Digest")).toBe(`sha256=${digest.toString("hex")}`);
+    expect((await res.arrayBuffer()).byteLength).toBe(0);
+  }
+  expect(f.reads()).toBe(1);
+});
+
+test("rejects spoofed active or non-binary data URLs even when declared filetype looks binary", async () => {
+  let idx = 150;
+  for (const mime of ["text/html", "application/javascript", "image/svg+xml", "text/plain", "application/json", "text/css"]) {
+    const id = bs58.encode(Buffer.alloc(64, idx++));
+    const app = new Hono();
+    app.use("*", async (c, next) => {
+      c.set("chain", {
+        kind: "solana",
+        network: "solana",
+        declaredMediaMeta: async () => ({ encodedBytes: 1024, filetype: ".gguf" }),
+        readSingleRow: async () => ({ body: `data:${mime};base64,AQIDBA==` }),
+      });
+      await next();
+    });
+    app.route("/media", mediaRouter);
+    expect((await app.request(`/media/${id}`)).status).toBe(415);
+    expect(await getDiskCache("media", id)).toBeNull();
+  }
+});
+
+test("isDeclaredNonMedia allows passive media and binary model filetypes while rejecting active/non-binary web payloads", () => {
+  for (const allowed of [
+    "application/octet-stream",
+    "application/octet-stream; charset=binary",
+    "octet-stream",
+    "bin",
+    ".bin",
+    "gguf",
+    ".gguf",
+    ".GGUF",
+    "onnx",
+    ".onnx",
+    "onnx_data",
+    ".onnx_data",
+    "safetensors",
+    ".safetensors",
+    "video/mp4",
+    "image/webp",
+    "audio/wav",
+    undefined,
+    "",
+  ]) {
+    expect(isDeclaredNonMedia(allowed)).toBe(false);
+  }
+  for (const rejected of [
+    "text/html",
+    "text/html; charset=utf-8",
+    "application/javascript",
+    "text/javascript",
+    "image/svg+xml",
+    "text/plain",
+    "text/plain; charset=utf-8",
+    "application/json",
+    "json",
+    "text/css",
+    "application/pdf",
+    ".html",
+    ".js",
+  ]) {
+    expect(isDeclaredNonMedia(rejected)).toBe(true);
+  }
 });
