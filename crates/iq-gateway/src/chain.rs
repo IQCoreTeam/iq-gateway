@@ -799,81 +799,116 @@ impl ChainClient {
         }
     }
 
+    fn should_failover_evm_rpc_error(err: &EvmRpcError) -> bool {
+        let msg_lower = err.message.to_ascii_lowercase();
+        if msg_lower.contains("execution reverted") {
+            return false;
+        }
+        // Transport errors, non-2xx HTTP statuses, and provider/archive/rate JSON-RPC errors
+        // should fail over to the next configured EVM RPC endpoint when one exists.
+        err.http_status.is_some()
+            || err.code.is_none()
+            || matches!(
+                err.code,
+                Some(-32602 | -32603 | -32005 | -32000 | -32001 | -32011 | 4444 | 429)
+            )
+            || msg_lower.contains("archive")
+            || msg_lower.contains("pruned")
+            || msg_lower.contains("limit")
+            || msg_lower.contains("timeout")
+            || msg_lower.contains("unavailable")
+    }
+
     async fn evm_rpc_raw(
         &self,
         net: NetworkMode,
         method: &str,
         params: Value,
     ) -> Result<Value, EvmRpcError> {
-        let url = self.config.evm_rpc_url(net).ok_or_else(|| EvmRpcError {
-            code: None,
-            http_status: None,
-            message: format!("no EVM RPC configured for {}", net.as_str()),
-        })?;
-        self.metrics.rpc_calls_total.fetch_add(1, Ordering::Relaxed);
+        let urls = self.config.evm_rpc_urls(net);
+        if urls.is_empty() {
+            return Err(EvmRpcError {
+                code: None,
+                http_status: None,
+                message: format!("no EVM RPC configured for {}", net.as_str()),
+            });
+        }
         let payload = json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": method,
             "params": params,
         });
-        let resp = self
-            .http
-            .post(url)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| {
-                self.metrics
-                    .rpc_errors_total
-                    .fetch_add(1, Ordering::Relaxed);
-                EvmRpcError {
+        let mut last_err: Option<EvmRpcError> = None;
+
+        for (idx, url) in urls.iter().enumerate() {
+            self.metrics.rpc_calls_total.fetch_add(1, Ordering::Relaxed);
+            let attempt = async {
+                let resp = self
+                    .http
+                    .post(url)
+                    .json(&payload)
+                    .send()
+                    .await
+                    .map_err(|e| EvmRpcError {
+                        code: None,
+                        http_status: None,
+                        message: format!("evm rpc transport error: {e}"),
+                    })?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let code_num = status.as_u16();
+                    return Err(EvmRpcError {
+                        code: None,
+                        http_status: Some(code_num),
+                        message: format!("evm rpc http {code_num}"),
+                    });
+                }
+                let body = resp.json::<Value>().await.map_err(|e| EvmRpcError {
                     code: None,
                     http_status: None,
-                    message: format!("evm rpc transport error: {e}"),
+                    message: format!("evm rpc json decode error: {e}"),
+                })?;
+                if let Some(err) = body.get("error")
+                    && !err.is_null()
+                {
+                    let code = err.get("code").and_then(Value::as_i64);
+                    let message = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| err.to_string());
+                    return Err(EvmRpcError {
+                        code,
+                        http_status: None,
+                        message,
+                    });
                 }
-            })?;
-        let status = resp.status();
-        if !status.is_success() {
-            self.metrics
-                .rpc_errors_total
-                .fetch_add(1, Ordering::Relaxed);
-            let code_num = status.as_u16();
-            return Err(EvmRpcError {
-                code: None,
-                http_status: Some(code_num),
-                message: format!("evm rpc http {code_num}"),
-            });
-        }
-        let body = resp.json::<Value>().await.map_err(|e| {
-            self.metrics
-                .rpc_errors_total
-                .fetch_add(1, Ordering::Relaxed);
-            EvmRpcError {
-                code: None,
-                http_status: None,
-                message: format!("evm rpc json decode error: {e}"),
+                Ok(body.get("result").cloned().unwrap_or(Value::Null))
             }
-        })?;
-        if let Some(err) = body.get("error")
-            && !err.is_null()
-        {
-            self.metrics
-                .rpc_errors_total
-                .fetch_add(1, Ordering::Relaxed);
-            let code = err.get("code").and_then(Value::as_i64);
-            let message = err
-                .get("message")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| err.to_string());
-            return Err(EvmRpcError {
-                code,
-                http_status: None,
-                message,
-            });
+            .await;
+
+            match attempt {
+                Ok(val) => return Ok(val),
+                Err(err) => {
+                    self.metrics
+                        .rpc_errors_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    let has_more = idx + 1 < urls.len();
+                    if has_more && Self::should_failover_evm_rpc_error(&err) {
+                        last_err = Some(err);
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
         }
-        Ok(body.get("result").cloned().unwrap_or(Value::Null))
+
+        Err(last_err.unwrap_or_else(|| EvmRpcError {
+            code: None,
+            http_status: None,
+            message: format!("all EVM RPC endpoints failed for {}", net.as_str()),
+        }))
     }
 
     async fn evm_rpc(

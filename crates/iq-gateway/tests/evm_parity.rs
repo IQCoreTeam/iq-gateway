@@ -1286,3 +1286,171 @@ async fn test_evm_network_isolated_signer_index_and_profile_parity() -> TestResu
     assert_eq!(posts_bsc_after_block["txHashes"], json!([]));
     Ok(())
 }
+
+#[tokio::test]
+async fn test_bsc_rpc_failover_recovers_from_502_and_non_archive_errors() -> TestResult {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Default BSC config exposes primary + 4 public Binance/BNB fallbacks; custom override stays isolated
+    let default_cfg = GatewayConfig::default();
+    let default_bsc_urls = default_cfg.evm_rpc_urls(NetworkMode::Bsc);
+    assert!(
+        default_bsc_urls.len() >= 5,
+        "expected default BSC RPC pool with fallbacks, got {default_bsc_urls:?}"
+    );
+    assert_eq!(default_bsc_urls[0], "https://bsc-dataseed.bnbchain.org");
+    assert_eq!(
+        default_cfg.evm_rpc_url(NetworkMode::Bsc),
+        Some("https://bsc-dataseed.bnbchain.org")
+    );
+
+    let custom_cfg = GatewayConfig::from_env_with(|k| match k {
+        "IQETH_RPC_BSC" => Some("http://127.0.0.1:9991".to_string()),
+        "IQETH_BACKUP_RPC_BSC" => Some("http://127.0.0.1:9992, http://127.0.0.1:9991".to_string()),
+        _ => None,
+    });
+    assert_eq!(
+        custom_cfg.evm_rpc_urls(NetworkMode::Bsc),
+        vec![
+            "http://127.0.0.1:9991".to_string(),
+            "http://127.0.0.1:9992".to_string()
+        ]
+    );
+    assert_eq!(
+        custom_cfg.evm_rpc_url(NetworkMode::Bsc),
+        Some("http://127.0.0.1:9991")
+    );
+
+    // 2. Live failover: primary BSC RPC alternates HTTP 502 and -32602 non-archive error;
+    //    backup mock BSC RPC serves clean null (404) for missing tx and valid data (200) for real tx.
+    let primary_hits = Arc::new(AtomicUsize::new(0));
+    let primary_hits_clone = Arc::clone(&primary_hits);
+    let primary_router = Router::new().route(
+        "/",
+        post(move || {
+            let hits = Arc::clone(&primary_hits_clone);
+            async move {
+                let n = hits.fetch_add(1, Ordering::SeqCst);
+                if n.is_multiple_of(2) {
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({ "error": "upstream 502" })),
+                    )
+                } else {
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "error": {
+                                "code": -32602,
+                                "message": "Archive requests require a personal token."
+                            }
+                        })),
+                    )
+                }
+            }
+        }),
+    );
+    let primary_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let primary_addr = primary_listener.local_addr()?;
+    tokio::spawn(async move {
+        let _ = axum::serve(primary_listener, primary_router).await;
+    });
+
+    let backup_state = Arc::new(MockEvmChainState::default());
+    let bsc_contract = evm_network_spec(NetworkMode::Bsc)
+        .ok_or("missing bsc spec")?
+        .contract_address;
+    let chunk_tx = make_evm_tx_hash(200);
+    let found_tx = make_evm_tx_hash(201);
+    let missing_tx = make_evm_tx_hash(202);
+    insert_mock_tx(
+        &backup_state,
+        &chunk_tx,
+        bsc_contract,
+        TEST_SIGNER,
+        encode_send_code(&["hello bsc failover"], "Genesis", 0, 0),
+        142_000_000,
+        1_770_100_000,
+        "0x1",
+    )
+    .await;
+    insert_mock_tx(
+        &backup_state,
+        &found_tx,
+        bsc_contract,
+        TEST_SIGNER,
+        encode_user_inventory_code_in("bsc-ok.txt", &chunk_tx, "text/plain", "0", ""),
+        142_000_001,
+        1_770_100_001,
+        "0x1",
+    )
+    .await;
+
+    let backup_router = Router::new()
+        .route("/", post(mock_evm_rpc))
+        .with_state(Arc::clone(&backup_state));
+    let backup_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let backup_addr = backup_listener.local_addr()?;
+    tokio::spawn(async move {
+        let _ = axum::serve(backup_listener, backup_router).await;
+    });
+
+    let tmp = tempfile::tempdir()?;
+    let mut evm_rpcs = BTreeMap::new();
+    evm_rpcs.insert(
+        NetworkMode::Bsc,
+        format!("http://{primary_addr}/,http://{backup_addr}/"),
+    );
+
+    let cfg = GatewayConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        cache_dir: tmp.path().to_path_buf(),
+        max_cache_bytes: 16 * 1024 * 1024,
+        admin_token: Some(ADMIN_TOKEN.to_string()),
+        evm_rpc_endpoints: evm_rpcs,
+        version: "2.0.0-bsc-failover-test".to_string(),
+        ..GatewayConfig::default()
+    };
+    let state = AppState::new(cfg).await?;
+    let app = build_router(Arc::clone(&state));
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let gw_addr = gw_listener.local_addr()?;
+    tokio::spawn(async move {
+        let _ = axum::serve(gw_listener, app).await;
+    });
+
+    let client = Client::builder().timeout(Duration::from_secs(10)).build()?;
+
+    // Missing tx -> primary fails with 502, backup returns null -> clean 404 (not 502!)
+    let miss_data = client
+        .get(format!("http://{gw_addr}/data/{missing_tx}?network=bsc"))
+        .send()
+        .await?;
+    assert_eq!(miss_data.status(), StatusCode::NOT_FOUND);
+
+    // Media missing tx -> primary fails with -32602 archive error, backup returns null -> clean 404
+    let miss_media = client
+        .get(format!("http://{gw_addr}/media/{missing_tx}?network=bsc"))
+        .send()
+        .await?;
+    assert_eq!(miss_media.status(), StatusCode::NOT_FOUND);
+
+    // Real tx -> primary fails with 502 / -32602, backup returns tx + receipt -> clean 200 OK
+    let ok_data = client
+        .get(format!("http://{gw_addr}/data/{found_tx}?network=bsc"))
+        .send()
+        .await?;
+    assert_eq!(ok_data.status(), StatusCode::OK);
+    let body: Value = ok_data.json().await?;
+    assert_eq!(body["chain"], "bsc");
+    assert_eq!(body["data"], "hello bsc failover");
+    assert!(
+        primary_hits.load(Ordering::SeqCst) >= 3,
+        "expected primary RPC to be tried before failover"
+    );
+
+    Ok(())
+}

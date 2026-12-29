@@ -25,6 +25,12 @@ pub const DEFAULT_BLOCKZILLA_TIMEOUT_MS: u64 = 2_500;
 pub const DEFAULT_BLOCKZILLA_ARCHIVE_URL: &str =
     "https://pub-97348740d6ef467aa2f1b4b62daa98dc.r2.dev/compact-v2/blockzilla-20261004";
 pub const DEFAULT_BSC_DEPLOY_BLOCK: u64 = 140_027_903;
+pub const DEFAULT_BSC_FALLBACK_RPCS: &[&str] = &[
+    "https://bsc-dataseed1.binance.org",
+    "https://bsc-dataseed1.defibit.io",
+    "https://bsc-dataseed1.ninicoin.io",
+    "https://1rpc.io/bnb",
+];
 pub const DEFAULT_EVM_LOGS_SPAN: u64 = 50_000;
 pub const DEFAULT_EVM_LOGS_MIN_SPAN: u64 = 50;
 pub const DEFAULT_EVM_LOGS_MAX_CHUNKS: usize = 400;
@@ -447,19 +453,59 @@ impl GatewayConfig {
             .filter(|s| !s.is_empty());
 
         let env_keys = [
-            (NetworkMode::Sepolia, "IQETH_RPC_SEPOLIA"),
-            (NetworkMode::Monad, "IQETH_RPC_MONAD"),
-            (NetworkMode::MonadTestnet, "IQETH_RPC_MONADTESTNET"),
-            (NetworkMode::Robinhood, "IQETH_RPC_ROBINHOOD"),
-            (NetworkMode::Bsc, "IQETH_RPC_BSC"),
+            (
+                NetworkMode::Sepolia,
+                "IQETH_RPC_SEPOLIA",
+                "IQETH_BACKUP_RPC_SEPOLIA",
+            ),
+            (
+                NetworkMode::Monad,
+                "IQETH_RPC_MONAD",
+                "IQETH_BACKUP_RPC_MONAD",
+            ),
+            (
+                NetworkMode::MonadTestnet,
+                "IQETH_RPC_MONADTESTNET",
+                "IQETH_BACKUP_RPC_MONADTESTNET",
+            ),
+            (
+                NetworkMode::Robinhood,
+                "IQETH_RPC_ROBINHOOD",
+                "IQETH_BACKUP_RPC_ROBINHOOD",
+            ),
+            (NetworkMode::Bsc, "IQETH_RPC_BSC", "IQETH_BACKUP_RPC_BSC"),
         ];
-        for (net, key) in env_keys {
+        for (net, key, backup_key) in env_keys {
             if let Some(url) = get_env(key)
                 && !url.trim().is_empty()
             {
                 cfg.evm_rpc_endpoints.insert(net, url.trim().to_string());
             } else if let Some(ref fb) = fallback_evm {
                 cfg.evm_rpc_endpoints.insert(net, fb.clone());
+            }
+            if let Some(backups) = get_env(backup_key)
+                && !backups.trim().is_empty()
+            {
+                let mut combined: Vec<String> = cfg
+                    .evm_rpc_endpoints
+                    .get(&net)
+                    .map(|existing| {
+                        existing
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for url in backups.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if !combined.iter().any(|u| u == url) {
+                        combined.push(url.to_string());
+                    }
+                }
+                if !combined.is_empty() {
+                    cfg.evm_rpc_endpoints.insert(net, combined.join(","));
+                }
             }
         }
 
@@ -539,7 +585,34 @@ impl GatewayConfig {
     }
 
     pub fn evm_rpc_url(&self, net: NetworkMode) -> Option<&str> {
-        self.evm_rpc_endpoints.get(&net).map(String::as_str)
+        self.evm_rpc_endpoints
+            .get(&net)
+            .and_then(|raw| raw.split(',').map(str::trim).find(|s| !s.is_empty()))
+    }
+
+    pub fn evm_rpc_urls(&self, net: NetworkMode) -> Vec<String> {
+        let Some(raw) = self.evm_rpc_endpoints.get(&net) else {
+            return Vec::new();
+        };
+        let mut urls: Vec<String> = Vec::new();
+        for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if !urls.iter().any(|u| u == part) {
+                urls.push(part.to_string());
+            }
+        }
+        // Only append built-in public BSC fallbacks when using the stock default BSC RPC,
+        // never when a caller/test explicitly overrides IQETH_RPC_BSC.
+        if net == NetworkMode::Bsc
+            && urls.len() == 1
+            && evm_network_spec(NetworkMode::Bsc).is_some_and(|spec| urls[0] == spec.default_rpc)
+        {
+            for &fallback in DEFAULT_BSC_FALLBACK_RPCS {
+                if !urls.iter().any(|u| u == fallback) {
+                    urls.push(fallback.to_string());
+                }
+            }
+        }
+        urls
     }
 
     pub fn evm_deploy_block(&self, net: NetworkMode) -> Option<u64> {
