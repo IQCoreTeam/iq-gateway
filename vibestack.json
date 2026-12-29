@@ -1,0 +1,15 @@
+{
+  "defaults": {
+    "lang": "rust",
+    "faces": {
+      "proptest": true
+    }
+  },
+  "stages": {
+    "verify": "none"
+  },
+  "studio": {
+    "dev": "cargo run -p iq-gateway",
+    "build": "cargo build --release"
+  }
+}
